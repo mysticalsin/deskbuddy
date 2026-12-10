@@ -1,19 +1,44 @@
 /**
- * Clicky Proxy Worker
+ * Deskbuddy Proxy Worker
  *
- * Proxies requests to Claude and ElevenLabs APIs so the app never
+ * Proxies requests to Claude, ElevenLabs and AssemblyAI so the app never
  * ships with raw API keys. Keys are stored as Cloudflare secrets.
  *
+ * Every request must carry `X-App-Token` matching the APP_TOKEN secret,
+ * so a deployed worker is not an open proxy for anyone who finds its URL.
+ *
  * Routes:
- *   POST /chat  → Anthropic Messages API (streaming)
- *   POST /tts   → ElevenLabs TTS API
+ *   POST /chat              → Anthropic Messages API (streaming)
+ *   POST /tts               → ElevenLabs TTS API
+ *   POST /transcribe-token  → short-lived AssemblyAI streaming token
  */
 
 interface Env {
+  APP_TOKEN: string;
   ANTHROPIC_API_KEY: string;
   ELEVENLABS_API_KEY: string;
   ELEVENLABS_VOICE_ID: string;
   ASSEMBLYAI_API_KEY: string;
+}
+
+/** Compares two strings in time independent of where they first differ. */
+function constantTimeEqual(left: string, right: string): boolean {
+  const encoder = new TextEncoder();
+  const leftBytes = encoder.encode(left);
+  const rightBytes = encoder.encode(right);
+  let difference = leftBytes.length ^ rightBytes.length;
+  const longestLength = Math.max(leftBytes.length, rightBytes.length);
+  for (let index = 0; index < longestLength; index++) {
+    difference |= (leftBytes[index] ?? 0) ^ (rightBytes[index] ?? 0);
+  }
+  return difference === 0;
+}
+
+function jsonError(message: string, status: number): Response {
+  return new Response(JSON.stringify({ error: message }), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
 }
 
 export default {
@@ -22,6 +47,16 @@ export default {
 
     if (request.method !== "POST") {
       return new Response("Method not allowed", { status: 405 });
+    }
+
+    if (!env.APP_TOKEN) {
+      console.error("APP_TOKEN secret is not configured; refusing all requests");
+      return jsonError("Worker is not configured: set the APP_TOKEN secret", 500);
+    }
+
+    const providedAppToken = request.headers.get("x-app-token") ?? "";
+    if (!constantTimeEqual(providedAppToken, env.APP_TOKEN)) {
+      return jsonError("Unauthorized", 401);
     }
 
     try {

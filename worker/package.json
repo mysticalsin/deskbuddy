@@ -1,9 +1,10 @@
 {
-  "name": "clicky-proxy",
+  "name": "deskbuddy-proxy",
   "private": true,
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "test": "bun test"
   },
   "devDependencies": {
     "wrangler": "^3.0.0"

@@ -1,4 +1,7 @@
-# Clicky - Agent Instructions
+# Deskbuddy - Agent Instructions
+
+<!-- Deskbuddy is built on farzaa/clicky (MIT). Internal type names (ClickyAnalytics, isClickyCursorEnabled, …) are kept from upstream to keep diffs small; user-facing text says Deskbuddy. Specs and the phased plan live in docs/reverse-engineering/. Clean-room rule: build only from those specs; never copy the analysed product's prompts, assets or code. -->
+
 
 <!-- This is the single source of truth for all AI coding agents. CLAUDE.md is a symlink to this file. -->
 <!-- AGENTS.md spec: https://github.com/agentsmd/agents.md — supported by Claude Code, Cursor, Copilot, Gemini CLI, and others. -->
@@ -33,8 +36,23 @@ The app never calls external APIs directly. All requests go through a Cloudflare
 | `POST /tts` | `api.elevenlabs.io/v1/text-to-speech/{voiceId}` | ElevenLabs TTS audio |
 | `POST /transcribe-token` | `streaming.assemblyai.com/v3/token` | Fetches a short-lived (480s) AssemblyAI websocket token |
 
-Worker secrets: `ANTHROPIC_API_KEY`, `ASSEMBLYAI_API_KEY`, `ELEVENLABS_API_KEY`
-Worker vars: `ELEVENLABS_VOICE_ID`
+Worker secrets: `APP_TOKEN`, `ANTHROPIC_API_KEY`, `ASSEMBLYAI_API_KEY`, `ELEVENLABS_API_KEY`
+Worker vars: `ELEVENLABS_VOICE_ID` (defaults to a public ElevenLabs premade voice)
+
+Every worker request must send `X-App-Token` equal to the `APP_TOKEN` secret (constant-time compare). Without `APP_TOKEN` set, the worker refuses all requests (500) instead of acting as an open proxy.
+
+### Runtime Configuration (no URLs or keys in source)
+
+`AppBundleConfiguration` reads each key from UserDefaults first, then Info.plist:
+
+| Key | Purpose | Default |
+|-----|---------|---------|
+| `WorkerBaseURL` | Worker proxy base URL | `http://localhost:8787` (wrangler dev) |
+| `WorkerAppToken` | Sent as `X-App-Token` to the worker | none (worker rejects) |
+| `PostHogAPIKey` / `PostHogHost` | Analytics; off when the key is empty | off |
+| `OnboardingVideoURL` | Optional intro video; without it the demo + prompt run directly | none |
+
+Set per-developer values without committing them, e.g. `defaults write com.deskbuddy.app WorkerAppToken <token>`.
 
 ### Key Architecture Decisions
 
@@ -73,7 +91,7 @@ Worker vars: `ELEVENLABS_VOICE_ID`
 | `DesignSystem.swift` | ~880 | Design system tokens — colors, corner radii, shared styles. All UI references `DS.Colors`, `DS.CornerRadius`, etc. |
 | `ClickyAnalytics.swift` | ~121 | PostHog analytics integration for usage tracking. |
 | `WindowPositionManager.swift` | ~262 | Window placement logic, Screen Recording permission flow, and accessibility permission helpers. |
-| `AppBundleConfiguration.swift` | ~28 | Runtime configuration reader for keys stored in the app bundle Info.plist. |
+| `AppBundleConfiguration.swift` | ~62 | Runtime configuration reader (UserDefaults override, then Info.plist): worker base URL, worker app token header, analytics and onboarding video keys. |
 | `worker/src/index.ts` | ~142 | Cloudflare Worker proxy. Three routes: `/chat` (Claude), `/tts` (ElevenLabs), `/transcribe-token` (AssemblyAI temp token). |
 
 ## Build & Run
@@ -96,7 +114,8 @@ open leanring-buddy.xcodeproj
 cd worker
 npm install
 
-# Add secrets
+# Add secrets (APP_TOKEN: e.g. `openssl rand -hex 32`, same value as the app's WorkerAppToken)
+npx wrangler secret put APP_TOKEN
 npx wrangler secret put ANTHROPIC_API_KEY
 npx wrangler secret put ASSEMBLYAI_API_KEY
 npx wrangler secret put ELEVENLABS_API_KEY
@@ -104,8 +123,11 @@ npx wrangler secret put ELEVENLABS_API_KEY
 # Deploy
 npx wrangler deploy
 
-# Local dev (create worker/.dev.vars with your keys)
+# Local dev (copy worker/.dev.vars.example to worker/.dev.vars and fill it in)
 npx wrangler dev
+
+# Tests (auth + routing, upstream APIs mocked)
+bun test
 ```
 
 ## Code Style & Conventions
