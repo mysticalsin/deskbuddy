@@ -82,10 +82,37 @@ nonisolated enum AgentHarnessRestartBackoff {
 
 // MARK: - Requests
 
+/// An MCP server for a turn: exactly one of `url` (Streamable HTTP) or
+/// `command` (stdio, started by the harness) is set. `nil` fields are left
+/// out of the JSON.
 nonisolated struct AgentHarnessMCPServer: Codable, Equatable, Sendable {
     let name: String
-    let url: String
+    let url: String?
     let headers: [String: String]?
+    /// stdio: argv of the server process.
+    let command: [String]?
+    /// stdio only: merged over the harness's stripped environment.
+    let env: [String: String]?
+}
+
+extension AgentHarnessMCPServer {
+    /// A Streamable HTTP server.
+    init(name: String, url: String, headers: [String: String]?) {
+        self.init(name: name, url: url, headers: headers, command: nil, env: nil)
+    }
+
+    /// A stdio server the harness starts with `command`.
+    init(name: String, command: [String], env: [String: String]?) {
+        self.init(name: name, url: nil, headers: nil, command: command, env: env)
+    }
+}
+
+/// A skill the agent may use. The system prompt lists `name — description
+/// (path)`; the agent reads the SKILL.md (an absolute path) when it is relevant.
+nonisolated struct AgentHarnessSkillReference: Codable, Equatable, Sendable {
+    let name: String
+    let description: String
+    let path: String
 }
 
 /// The worker the harness sends model calls through, with the headers it
@@ -108,6 +135,8 @@ nonisolated struct AgentHarnessTurnRequest: Codable, Equatable, Sendable {
     let mcp: [AgentHarnessMCPServer]?
     let worker: AgentHarnessWorkerConfiguration
     let planTool: Bool?
+    /// Defaults to `nil` so existing call sites need no change.
+    var skills: [AgentHarnessSkillReference]? = nil
 }
 
 nonisolated struct AgentHarnessTurnResponse: Codable, Equatable, Sendable {
@@ -142,6 +171,35 @@ nonisolated struct AgentHarnessPlanStep: Codable, Equatable, Sendable {
     /// Usually `pending`, `in_progress` or `completed`; kept as text so a new
     /// status never breaks decoding.
     let status: String
+
+    init(title: String, status: String) {
+        self.title = title
+        self.status = status
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case title
+        case text
+        case status
+    }
+
+    /// The harness sends each step as `{text, status}`; `title` is still
+    /// accepted so older event logs keep decoding.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let stepText = try container.decodeIfPresent(String.self, forKey: .text) {
+            title = stepText
+        } else {
+            title = try container.decode(String.self, forKey: .title)
+        }
+        status = try container.decodeIfPresent(String.self, forKey: .status) ?? "pending"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(title, forKey: .text)
+        try container.encode(status, forKey: .status)
+    }
 
     var isCompleted: Bool {
         let normalizedStatus = status.lowercased()

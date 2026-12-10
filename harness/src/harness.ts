@@ -12,7 +12,7 @@ import {
   type PersistedTurnRecord,
 } from "./jobPersistence.ts";
 import { createModelProviderViaWorker, isSupportedModelName } from "./modelProviders.ts";
-import type { McpServerConfiguration, ModelProviderFactory, UserContentPart, WorkerConnection } from "./types.ts";
+import type { McpServerConfiguration, ModelProviderFactory, SkillReference, UserContentPart, WorkerConnection } from "./types.ts";
 
 /**
  * Owns every job: creates them on first turn, routes steer/cancel/answer,
@@ -66,18 +66,78 @@ function parseWorkerConnection(rawWorker: any): WorkerConnection {
   return { base: rawWorker.base, authHeaders };
 }
 
+function parseStringRecord(rawRecord: unknown, fieldDescription: string): Record<string, string> {
+  if (rawRecord === undefined || rawRecord === null) return {};
+  if (typeof rawRecord !== "object" || Array.isArray(rawRecord)) throw new HarnessRequestError(400, `${fieldDescription} must be an object of strings`);
+  const parsedRecord: Record<string, string> = {};
+  for (const [recordKey, recordValue] of Object.entries(rawRecord)) {
+    if (typeof recordValue !== "string") throw new HarnessRequestError(400, `${fieldDescription}.${recordKey} must be a string`);
+    parsedRecord[recordKey] = recordValue;
+  }
+  return parsedRecord;
+}
+
+const ENVIRONMENT_VARIABLE_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
 function parseMcpServers(rawMcpServers: unknown): McpServerConfiguration[] {
   if (rawMcpServers === undefined || rawMcpServers === null) return [];
   if (!Array.isArray(rawMcpServers)) throw new HarnessRequestError(400, "`mcp` must be an array");
   return rawMcpServers.map((rawMcpServer: any) => {
-    if (typeof rawMcpServer?.name !== "string" || typeof rawMcpServer?.url !== "string") {
-      throw new HarnessRequestError(400, "each `mcp` entry needs a string `name` and `url`");
+    if (typeof rawMcpServer?.name !== "string" || !rawMcpServer.name.trim()) {
+      throw new HarnessRequestError(400, "each `mcp` entry needs a non-empty string `name`");
     }
-    const headers: Record<string, string> = {};
-    for (const [headerName, headerValue] of Object.entries(rawMcpServer.headers ?? {})) {
-      if (typeof headerValue === "string") headers[headerName] = headerValue;
+    const serverName: string = rawMcpServer.name;
+    const hasUrl = rawMcpServer.url !== undefined && rawMcpServer.url !== null;
+    const hasCommand = rawMcpServer.command !== undefined && rawMcpServer.command !== null;
+    if (hasUrl === hasCommand) {
+      throw new HarnessRequestError(400, `\`mcp\` entry "${serverName}" needs exactly one of \`url\` (Streamable HTTP) or \`command\` (stdio)`);
     }
-    return { name: rawMcpServer.name, url: rawMcpServer.url, headers };
+    if (hasUrl) {
+      if (typeof rawMcpServer.url !== "string" || !/^https?:\/\//.test(rawMcpServer.url)) {
+        throw new HarnessRequestError(400, `\`mcp\` entry "${serverName}": \`url\` must be an http(s) URL`);
+      }
+      // Lenient like before: non-string header values are dropped.
+      const headers: Record<string, string> = {};
+      for (const [headerName, headerValue] of Object.entries(rawMcpServer.headers ?? {})) {
+        if (typeof headerValue === "string") headers[headerName] = headerValue;
+      }
+      return { name: serverName, url: rawMcpServer.url, headers };
+    }
+    const command = rawMcpServer.command;
+    if (!Array.isArray(command) || command.length === 0 || !command.every((commandPart: unknown) => typeof commandPart === "string") || !command[0].trim()) {
+      throw new HarnessRequestError(400, `\`mcp\` entry "${serverName}": \`command\` must be a non-empty array of strings (argv)`);
+    }
+    const environmentOverrides = parseStringRecord(rawMcpServer.env, `\`mcp\` entry "${serverName}": \`env\``);
+    for (const environmentVariableName of Object.keys(environmentOverrides)) {
+      if (!ENVIRONMENT_VARIABLE_NAME_PATTERN.test(environmentVariableName)) {
+        throw new HarnessRequestError(400, `\`mcp\` entry "${serverName}": "${environmentVariableName}" is not a valid environment variable name`);
+      }
+    }
+    return { name: serverName, command: command as string[], env: environmentOverrides };
+  });
+}
+
+export const MAXIMUM_SKILLS_PER_TURN = 200;
+export const MAXIMUM_SKILL_DESCRIPTION_CHARACTERS = 400;
+const SKILL_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const SKILL_FILE_NAME = "SKILL.md";
+
+function parseSkillReferences(rawSkills: unknown): SkillReference[] {
+  if (rawSkills === undefined || rawSkills === null) return [];
+  if (!Array.isArray(rawSkills)) throw new HarnessRequestError(400, "`skills` must be an array");
+  if (rawSkills.length > MAXIMUM_SKILLS_PER_TURN) throw new HarnessRequestError(400, `\`skills\` may list at most ${MAXIMUM_SKILLS_PER_TURN} skills`);
+  return rawSkills.map((rawSkill: any, skillIndex: number) => {
+    if (typeof rawSkill?.name !== "string" || !SKILL_NAME_PATTERN.test(rawSkill.name)) {
+      throw new HarnessRequestError(400, `\`skills[${skillIndex}].name\` must match ${SKILL_NAME_PATTERN.source}`);
+    }
+    if (typeof rawSkill.description !== "string" || rawSkill.description.length > MAXIMUM_SKILL_DESCRIPTION_CHARACTERS) {
+      throw new HarnessRequestError(400, `\`skills[${skillIndex}].description\` must be a string of at most ${MAXIMUM_SKILL_DESCRIPTION_CHARACTERS} characters`);
+    }
+    const skillFilePath = rawSkill.path;
+    if (typeof skillFilePath !== "string" || !path.isAbsolute(skillFilePath) || path.normalize(skillFilePath) !== skillFilePath || path.basename(skillFilePath) !== SKILL_FILE_NAME) {
+      throw new HarnessRequestError(400, `\`skills[${skillIndex}].path\` must be the normalized absolute path of a file named ${SKILL_FILE_NAME}`);
+    }
+    return { name: rawSkill.name, description: rawSkill.description, path: skillFilePath };
   });
 }
 
@@ -116,6 +176,7 @@ export class AgentHarness {
     const images = parseImageDataUrls(rawBody.images);
     const worker = parseWorkerConnection(rawBody.worker);
     const mcpServers = parseMcpServers(rawBody.mcp);
+    const skills = parseSkillReferences(rawBody.skills);
     const instructions = rawBody.instructions === undefined || rawBody.instructions === null ? undefined : requireString(rawBody.instructions, "instructions");
 
     let agentJob = this.jobsByIdentifier.get(jobIdentifier);
@@ -140,6 +201,7 @@ export class AgentHarness {
       mcp: mcpServers,
       worker,
       planTool: rawBody.planTool !== false,
+      skills,
     });
     return { ok: true, after: eventSequenceBeforeTurn, turnRef: turnRecord.turnRef };
   }
@@ -261,6 +323,9 @@ export class AgentHarness {
 
   /** Stops running turns without marking them finished, so the next launch resumes them. */
   shutdown(): void {
-    for (const agentJob of this.jobsByIdentifier.values()) agentJob.abortForShutdown();
+    for (const agentJob of this.jobsByIdentifier.values()) {
+      agentJob.abortForShutdown();
+      agentJob.closeMcpConnections();
+    }
   }
 }

@@ -1,5 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { startHarnessServer } from "./server.ts";
+import { killAllRunningMcpServerProcessGroups } from "./mcpStdioClient.ts";
 import { killAllRunningBashProcessGroups } from "./tools/bashTool.ts";
 
 /**
@@ -24,6 +25,7 @@ process.stdout.write(JSON.stringify({ ready: true, port: runningHarnessServer.po
 function shutDownAndExit(exitCode: number): never {
   runningHarnessServer.stop();
   killAllRunningBashProcessGroups();
+  killAllRunningMcpServerProcessGroups();
   process.exit(exitCode);
 }
 

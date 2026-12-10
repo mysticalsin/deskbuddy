@@ -49,6 +49,15 @@ final class AgentJobsController: ObservableObject {
 
     var onJobFinished: ((AgentJob) -> Void)?
     var onQuestionAsked: ((AgentJob, String) -> Void)?
+    /// Fires when one of a job's turns ends (turn_end or cancel), so the
+    /// browser bridge can close that turn's browser access.
+    var onTurnEnded: ((String) -> Void)?
+
+    /// MCP servers the harness may call during a job's turn (the app's own
+    /// local server, Composio, the user's custom connectors).
+    var mcpServersProvider: (String) async -> [AgentHarnessMCPServer] = { _ in [] }
+    /// Skills listed in the agent's system prompt for every turn.
+    var skillsProvider: () -> [AgentHarnessSkillReference] = { [] }
 
     /// Headers the harness attaches to its worker calls. Defaults to the
     /// app token; swap in the signed-in session token once auth lands.
@@ -169,6 +178,7 @@ final class AgentJobsController: ObservableObject {
     func cancel(jobID: String) {
         guard let existingJob = job(withID: jobID), !existingJob.status.isFinished else { return }
         stopFollowingEvents(jobID: jobID)
+        onTurnEnded?(jobID)
         updateJob(jobID: jobID) { job in
             job.status = .cancelled
             job.pendingQuestion = nil
@@ -251,13 +261,18 @@ final class AgentJobsController: ObservableObject {
     // MARK: - Turns and events
 
     private func sendTurn(jobID: String, text: String, imageDataURLs: [String]) async {
-        guard let existingJob = job(withID: jobID) else { return }
+        guard job(withID: jobID) != nil else { return }
 
         updateJob(jobID: jobID) { job in
             job.status = .queued
             job.errorMessage = nil
             job.finishedAt = nil
         }
+
+        let mcpServersForTurn = await mcpServersProvider(jobID)
+        let skillsForTurn = skillsProvider()
+        // The job may have been removed while the MCP servers were gathered.
+        guard let existingJob = job(withID: jobID) else { return }
 
         let configuredModel = UserDefaults.standard.string(forKey: Self.harnessModelDefaultsKey)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -268,12 +283,13 @@ final class AgentJobsController: ObservableObject {
             workspace: existingJob.workspaceURL.path,
             model: (configuredModel?.isEmpty == false ? configuredModel : nil) ?? Self.defaultHarnessModel,
             instructions: Self.harnessJobInstructions,
-            mcp: nil,
+            mcp: mcpServersForTurn.isEmpty ? nil : mcpServersForTurn,
             worker: AgentHarnessWorkerConfiguration(
                 base: AppBundleConfiguration.workerBaseURL,
                 authHeaders: workerAuthHeadersProvider()
             ),
-            planTool: true
+            planTool: true,
+            skills: skillsForTurn.isEmpty ? nil : skillsForTurn
         )
 
         do {
@@ -361,6 +377,10 @@ final class AgentJobsController: ObservableObject {
 
         replaceJob(jobAfterEvent)
         scheduleSave()
+
+        if case .turnEnd = harnessEvent.kind {
+            onTurnEnded?(jobID)
+        }
 
         if let newQuestion = jobAfterEvent.pendingQuestion,
            newQuestion.questionID != jobBeforeEvent.pendingQuestion?.questionID {

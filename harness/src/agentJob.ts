@@ -10,12 +10,14 @@ import {
   writeJobRecord,
   writeTurnRecords,
 } from "./jobPersistence.ts";
-import { buildMcpToolNameForModel, McpHttpClient, type RegisteredMcpTool } from "./mcpClient.ts";
+import { allocateUniqueMcpToolNameForModel, McpHttpClient, type McpClientBase, type RegisteredMcpTool } from "./mcpClient.ts";
+import { McpStdioClient } from "./mcpStdioClient.ts";
 import { ModelHttpError } from "./modelProviders.ts";
 import { buildAgentSystemPrompt, COMPACTION_INSTRUCTION } from "./systemPrompt.ts";
 import { buildBuiltinTools, createEmptyWorkingMemory, type BuiltinTool, type JobWorkingMemory, type ToolExecutionContext } from "./tools/builtinTools.ts";
 import type {
   ConversationItem,
+  McpServerConfiguration,
   ModelCallResult,
   ModelProvider,
   ModelProviderFactory,
@@ -126,7 +128,10 @@ export class AgentJob {
   private planSteps: PlanStep[] = [];
   private pendingSteerContentParts: UserContentPart[] = [];
   private readonly pendingQuestionsByIdentifier = new Map<string, PendingQuestion>();
-  private readonly mcpClientsByKey = new Map<string, McpHttpClient>();
+  /** One client per MCP server configuration; a stdio client owns at most one server process. */
+  private readonly mcpClientsByKey = new Map<string, McpClientBase>();
+  /** Folders of every skill listed for this job: readable by the file tools, never writable. */
+  private readonly skillDirectories = new Set<string>();
   private currentTurnAbortController: AbortController | undefined;
   private isProcessingTurnQueue = false;
   private estimatedContextTokens = 0;
@@ -214,6 +219,11 @@ export class AgentJob {
     return true;
   }
 
+  /** Stops the job's stdio MCP server processes (they restart on next use). */
+  closeMcpConnections(): void {
+    for (const mcpClient of this.mcpClientsByKey.values()) mcpClient.close();
+  }
+
   /** Stops the running turn because the harness is shutting down; state stays "running" so it resumes on next launch. */
   abortForShutdown(): void {
     this.currentTurnAbortController?.abort("shutdown" satisfies AbortReason);
@@ -253,6 +263,9 @@ export class AgentJob {
         const shutdownRequested = await this.runTurn(nextQueuedTurn);
         if (shutdownRequested) return;
       }
+      // The job has nothing left to run (done, failed or cancelled): stop its MCP server processes.
+      // A follow-up turn starts them again.
+      this.closeMcpConnections();
     } finally {
       this.isProcessingTurnQueue = false;
     }
@@ -332,8 +345,10 @@ export class AgentJob {
         workspaceDirectory,
         workspaceAgentInstructions: readWorkspaceAgentInstructions(workspaceDirectory),
         jobInstructions: turnRecord.instructions,
+        skills: turnRecord.skills,
       });
     }
+    for (const skill of turnRecord.skills ?? []) this.skillDirectories.add(path.dirname(skill.path));
     const builtinTools = buildBuiltinTools(turnRecord.planTool);
     const registeredMcpTools = await this.connectMcpServers(turnRecord, builtinTools, turnAbortSignal);
     const toolDefinitions: ToolDefinition[] = [...builtinTools.map((builtinTool) => builtinTool.definition), ...registeredMcpTools.map((mcpTool) => mcpTool.toolDefinition)];
@@ -366,6 +381,7 @@ export class AgentJob {
         this.eventLog.append("plan", { steps: planSteps });
       },
       fetchImplementation: this.dependencies.fetchImplementation,
+      skillDirectories: [...this.skillDirectories],
     };
 
     let lastVisibleText = "";
@@ -468,21 +484,38 @@ export class AgentJob {
 
   // ── Tools ──────────────────────────────────────────────────────────────
 
+  private createMcpClient(mcpServerConfiguration: McpServerConfiguration, workspaceDirectory: string): McpClientBase {
+    if (mcpServerConfiguration.command) {
+      return new McpStdioClient(mcpServerConfiguration, {
+        workingDirectory: workspaceDirectory,
+        logServerMessage: (logLevel, messageText) => this.eventLog.append("log", { level: logLevel, message: messageText }),
+      });
+    }
+    return new McpHttpClient(mcpServerConfiguration, this.dependencies.fetchImplementation);
+  }
+
   private async connectMcpServers(turnRecord: PersistedTurnRecord, builtinTools: BuiltinTool[], turnAbortSignal: AbortSignal): Promise<RegisteredMcpTool[]> {
     const registeredMcpTools: RegisteredMcpTool[] = [];
     const takenToolNames = new Set(builtinTools.map((builtinTool) => builtinTool.definition.name));
+    const mcpClientKeysForThisTurn = new Set<string>();
     for (const mcpServerConfiguration of turnRecord.mcp) {
-      const mcpClientKey = JSON.stringify([mcpServerConfiguration.name, mcpServerConfiguration.url, mcpServerConfiguration.headers ?? {}]);
+      const mcpClientKey = JSON.stringify([
+        mcpServerConfiguration.name,
+        mcpServerConfiguration.url ?? null,
+        mcpServerConfiguration.headers ?? {},
+        mcpServerConfiguration.command ?? null,
+        mcpServerConfiguration.env ?? {},
+      ]);
+      mcpClientKeysForThisTurn.add(mcpClientKey);
       let mcpClient = this.mcpClientsByKey.get(mcpClientKey);
       if (!mcpClient) {
-        mcpClient = new McpHttpClient(mcpServerConfiguration, this.dependencies.fetchImplementation);
+        mcpClient = this.createMcpClient(mcpServerConfiguration, turnRecord.workspace);
         this.mcpClientsByKey.set(mcpClientKey, mcpClient);
       }
       try {
         const listedTools = await mcpClient.listTools(turnAbortSignal);
         for (const listedTool of listedTools) {
-          const modelToolName = buildMcpToolNameForModel(mcpServerConfiguration.name, listedTool.serverToolName);
-          if (takenToolNames.has(modelToolName)) continue;
+          const modelToolName = allocateUniqueMcpToolNameForModel(mcpServerConfiguration.name, listedTool.serverToolName, takenToolNames);
           takenToolNames.add(modelToolName);
           registeredMcpTools.push({
             modelToolName,
@@ -499,9 +532,16 @@ export class AgentJob {
         this.eventLog.append("log", { level: "info", message: `MCP ${mcpServerConfiguration.name}: ${listedTools.length} tools` });
       } catch (mcpError) {
         if (turnAbortSignal.aborted) throw mcpError;
+        mcpClient.close();
         this.mcpClientsByKey.delete(mcpClientKey);
         this.eventLog.append("log", { level: "warn", message: `MCP ${mcpServerConfiguration.name} unreachable: ${String((mcpError as Error).message ?? mcpError)}` });
       }
+    }
+    // A server dropped or reconfigured since an earlier turn: stop its process so each server has at most one.
+    for (const [mcpClientKey, mcpClient] of this.mcpClientsByKey) {
+      if (mcpClientKeysForThisTurn.has(mcpClientKey)) continue;
+      mcpClient.close();
+      this.mcpClientsByKey.delete(mcpClientKey);
     }
     return registeredMcpTools;
   }

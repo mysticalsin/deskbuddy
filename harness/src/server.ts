@@ -6,7 +6,8 @@ import { AgentHarness, HarnessRequestError, type AgentHarnessOptions } from "./h
  * Localhost HTTP API for the Deskbuddy app. Every route needs
  * `Authorization: Bearer <DESKBUDDY_HARNESS_TOKEN>`.
  *
- *   POST /turn     {job, text, images?, workspace, model?, instructions?, mcp?, worker, planTool?} → {ok, after, turnRef}
+ *   POST /turn     {job, text, images?, workspace, model?, instructions?, mcp?, worker, planTool?, skills?} → {ok, after, turnRef}
+ *                  mcp: [{name, url, headers?} | {name, command: argv, env?}]; skills: [{name, description, path of SKILL.md}]
  *   POST /steer    {job, text?, images?}         → {ok, after, turnRef?}
  *   POST /cancel   {job}                         → {ok, cancelled}
  *   POST /answer   {job, questionId, text}       → {ok}

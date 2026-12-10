@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { McpServerConfiguration, WorkerConnection } from "./types.ts";
+import type { McpServerConfiguration, SkillReference, WorkerConnection } from "./types.ts";
 
 /**
  * On-disk job state: `<state>/<job>/{job.json, turns.json, events.jsonl}`.
@@ -32,6 +32,8 @@ export interface PersistedTurnRecord {
   mcp: McpServerConfiguration[];
   worker: WorkerConnection;
   planTool: boolean;
+  /** Optional so turns.json files written before skills existed still load. */
+  skills?: SkillReference[];
   status: TurnStatus;
   error?: string;
   finalText?: string;

@@ -112,6 +112,28 @@ check(encodedTurnObject?["job"] as? String == "job-1", "turn request encodes job
 check(encodedTurnObject?["instructions"] == nil && encodedTurnObject?["mcp"] == nil, "turn request omits nil optionals")
 check(((encodedTurnObject?["worker"] as? [String: Any])?["authHeaders"] as? [String: String])?["X-App-Token"] == "t",
       "turn request nests worker auth headers")
+check(encodedTurnObject?["skills"] == nil, "turn request omits skills by default")
+
+func encodedJSONObject<Value: Encodable>(_ value: Value) -> [String: Any]? {
+    (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(value))) as? [String: Any]
+}
+let httpServerObject = encodedJSONObject(AgentHarnessMCPServer(name: "deskbuddy", url: "http://127.0.0.1:1/mcp/agent/j", headers: ["Authorization": "Bearer x"]))
+check(httpServerObject?["url"] as? String == "http://127.0.0.1:1/mcp/agent/j" && httpServerObject?["command"] == nil && httpServerObject?["env"] == nil,
+      "HTTP MCP server encodes url and omits command/env")
+let stdioServerObject = encodedJSONObject(AgentHarnessMCPServer(name: "files", command: ["npx", "-y", "files-mcp"], env: ["API_KEY": "k"]))
+check(stdioServerObject?["command"] as? [String] == ["npx", "-y", "files-mcp"] && stdioServerObject?["env"] as? [String: String] == ["API_KEY": "k"]
+      && stdioServerObject?["url"] == nil && stdioServerObject?["headers"] == nil,
+      "stdio MCP server encodes command/env and omits url/headers")
+let turnRequestWithSkills = AgentHarnessTurnRequest(
+    job: "job-1", text: "do it", images: [], workspace: "/tmp/w", model: "claude-sonnet-5-5", instructions: nil,
+    mcp: [AgentHarnessMCPServer(name: "files", command: ["files-mcp"], env: nil)],
+    worker: AgentHarnessWorkerConfiguration(base: "http://localhost:8787", authHeaders: [:]), planTool: true,
+    skills: [AgentHarnessSkillReference(name: "pdf-tools", description: "Work with PDFs", path: "/s/pdf-tools/SKILL.md")]
+)
+let encodedSkills = encodedJSONObject(turnRequestWithSkills)?["skills"] as? [[String: String]]
+check(encodedSkills == [["name": "pdf-tools", "description": "Work with PDFs", "path": "/s/pdf-tools/SKILL.md"]], "turn request encodes skills")
+check((try? JSONDecoder().decode(AgentHarnessTurnRequest.self, from: JSONEncoder().encode(turnRequestWithSkills))) == turnRequestWithSkills,
+      "turn request with skills and a stdio server round-trips")
 let answerObject = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(AgentHarnessAnswerRequest(job: "j", questionId: "q", text: "yes")))) as? [String: String]
 check(answerObject == ["job": "j", "questionId": "q", "text": "yes"], "answer request uses questionId")
 check((try? JSONDecoder().decode(AgentHarnessTurnResponse.self, from: Data(#"{"ok":true,"after":41,"turnRef":"t1"}"#.utf8)))
@@ -321,6 +343,48 @@ let backoffDelays = (1...8).map { AgentHarnessRestartBackoff.delaySeconds(forRes
 check(backoffDelays == [1, 2, 4, 8, 16, 30, 30, 30], "restart backoff doubles up to 30 s")
 check(AgentHarnessRestartBackoff.delaySeconds(forRestartAttemptNumber: 0) == 1, "attempt 0 is treated as the first")
 check(AgentHarnessRestartBackoff.delaySeconds(forRestartAttemptNumber: 500) == 30, "huge attempt numbers stay at 30 s")
+
+// MARK: - Plan steps as the harness sends them
+
+let harnessPlanEventJSON = #"{"seq":9,"ts":1,"job":"j","kind":"plan","steps":[{"text":"Find invoices","status":"done"},{"text":"Write PDF","status":"in_progress"}]}"#
+if let decodedPlanEvent = try? JSONDecoder().decode(AgentHarnessEvent.self, from: Data(harnessPlanEventJSON.utf8)),
+   case .plan(let decodedSteps) = decodedPlanEvent.kind {
+    check(decodedSteps.map(\.title) == ["Find invoices", "Write PDF"], "plan steps decode the harness's text field")
+    check(decodedSteps.first?.isCompleted == true && decodedSteps.last?.isInProgress == true, "plan step statuses decode")
+} else {
+    check(false, "plan event with text steps decodes")
+}
+let legacyPlanStepJSON = #"{"title":"Old step","status":"completed"}"#
+check((try? JSONDecoder().decode(AgentHarnessPlanStep.self, from: Data(legacyPlanStepJSON.utf8)))?.title == "Old step", "legacy title plan steps still decode")
+let reencodedPlanStep = try! JSONEncoder().encode(AgentHarnessPlanStep(title: "Round trip", status: "pending"))
+check((try? JSONDecoder().decode(AgentHarnessPlanStep.self, from: reencodedPlanStep)) == AgentHarnessPlanStep(title: "Round trip", status: "pending"), "plan steps round-trip")
+
+// MARK: - Skill catalog
+
+check(AgentSkillCatalog.parseFrontmatter("---\nname: gmail\ndescription: \"Use for: mail\"\n---\nbody") == ["name": "gmail", "description": "Use for: mail"], "frontmatter parses quoted values containing colons")
+check(AgentSkillCatalog.parseFrontmatter("name: gmail\n") == nil, "no opening fence is not frontmatter")
+check(AgentSkillCatalog.parseFrontmatter("---\nname: gmail\n") == nil, "no closing fence is not frontmatter")
+check(AgentSkillCatalog.isValidSkillName("google-docs") && !AgentSkillCatalog.isValidSkillName("-x") && !AgentSkillCatalog.isValidSkillName("Gmail") && !AgentSkillCatalog.isValidSkillName(String(repeating: "a", count: 65)), "skill name rule matches the harness")
+
+let skillCatalogTestRootURL = FileManager.default.temporaryDirectory.appendingPathComponent("skill-catalog-\(UUID().uuidString)", isDirectory: true)
+func writeTestSkill(_ folderURL: URL, folderName: String, fileContents: String) {
+    let skillFolderURL = folderURL.appendingPathComponent(folderName, isDirectory: true)
+    try! FileManager.default.createDirectory(at: skillFolderURL, withIntermediateDirectories: true)
+    try! fileContents.write(to: skillFolderURL.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+}
+let bundledTestSkillsURL = skillCatalogTestRootURL.appendingPathComponent("skills", isDirectory: true)
+let userTestSkillsURL = skillCatalogTestRootURL.appendingPathComponent("user-skills", isDirectory: true)
+writeTestSkill(bundledTestSkillsURL, folderName: "gmail", fileContents: "---\nname: gmail\ndescription: bundled mail\n---\nx")
+writeTestSkill(bundledTestSkillsURL, folderName: "browser", fileContents: "---\nname: browser\ndescription: web\n---\nx")
+writeTestSkill(bundledTestSkillsURL, folderName: "broken", fileContents: "no frontmatter")
+writeTestSkill(bundledTestSkillsURL, folderName: "long", fileContents: "---\nname: long\ndescription: \(String(repeating: "d", count: 401))\n---\nx")
+writeTestSkill(userTestSkillsURL, folderName: "my-gmail", fileContents: "---\nname: gmail\ndescription: my mail\n---\nx")
+let discoveredTestSkills = AgentSkillCatalog.discoverSkills(bundledSkillsDirectoryURL: bundledTestSkillsURL, userSkillsDirectoryURL: userTestSkillsURL)
+check(discoveredTestSkills.map(\.name) == ["browser", "gmail"], "catalog skips invalid skills and sorts by name")
+check(discoveredTestSkills.last?.description == "my mail", "a user skill overrides the bundled skill of the same name")
+check(discoveredTestSkills.last?.path.hasSuffix("/user-skills/my-gmail/SKILL.md") == true, "skill path points at the SKILL.md")
+check(AgentSkillCatalog.discoverSkills(bundledSkillsDirectoryURL: skillCatalogTestRootURL.appendingPathComponent("missing"), userSkillsDirectoryURL: skillCatalogTestRootURL.appendingPathComponent("missing2")).isEmpty, "missing folders give no skills")
+try? FileManager.default.removeItem(at: skillCatalogTestRootURL)
 
 // MARK: - Summary
 

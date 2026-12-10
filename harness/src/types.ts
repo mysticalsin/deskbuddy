@@ -98,10 +98,23 @@ export interface WorkerConnection {
   authHeaders: Record<string, string>;
 }
 
+/** An MCP server for a turn: exactly one of `url` (Streamable HTTP) or `command` (stdio). */
 export interface McpServerConfiguration {
   name: string;
-  url: string;
+  url?: string;
   headers?: Record<string, string>;
+  /** stdio: argv of the server process. */
+  command?: string[];
+  /** stdio only: merged over the stripped harness environment. */
+  env?: Record<string, string>;
+}
+
+/** A skill the model may use: its SKILL.md is read on demand (progressive disclosure). */
+export interface SkillReference {
+  name: string;
+  description: string;
+  /** Absolute path of the skill's SKILL.md. */
+  path: string;
 }
 
 export interface TurnRequestBody {
@@ -114,6 +127,7 @@ export interface TurnRequestBody {
   mcp?: McpServerConfiguration[];
   worker: WorkerConnection;
   planTool?: boolean;
+  skills?: SkillReference[];
 }
 
 export type ModelProviderFactory = (model: string, workerConnection: WorkerConnection) => ModelProvider;

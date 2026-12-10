@@ -30,6 +30,8 @@ export interface ToolExecutionContext {
   askUser: (questionText: string, answerChoices: string[] | undefined) => Promise<string>;
   updatePlan: (planSteps: PlanStep[]) => void;
   fetchImplementation: typeof fetch;
+  /** Folders of the job's skills (each SKILL.md's directory): readable, never writable. */
+  skillDirectories: readonly string[];
 }
 
 export interface ToolExecutionOutcome {
@@ -138,7 +140,10 @@ const readTool: BuiltinTool = {
   isReadOnly: true,
   summarizeInput: (toolInput) => shorten(toolInput.path),
   async execute(toolInput, toolExecutionContext) {
-    const resolvedFilePath = resolveAndCheckToolPath(requireStringInput(toolInput, "path"), toolExecutionContext.workspaceDirectory, toolExecutionContext.homeDirectory);
+    const resolvedFilePath = resolveAndCheckToolPath(requireStringInput(toolInput, "path"), toolExecutionContext.workspaceDirectory, toolExecutionContext.homeDirectory, {
+      accessMode: "read",
+      skillDirectories: toolExecutionContext.skillDirectories,
+    });
     if (!existsSync(resolvedFilePath)) return textOutcome(`No such file: ${resolvedFilePath}`, true);
     if (statSync(resolvedFilePath).isDirectory()) return textOutcome(`${resolvedFilePath} is a directory; use bash \`ls\` to list it.`, true);
     let fileText = readFileSync(resolvedFilePath, "utf8");
@@ -169,7 +174,10 @@ const writeTool: BuiltinTool = {
   isReadOnly: false,
   summarizeInput: (toolInput) => shorten(toolInput.path),
   async execute(toolInput, toolExecutionContext) {
-    const resolvedFilePath = resolveAndCheckToolPath(requireStringInput(toolInput, "path"), toolExecutionContext.workspaceDirectory, toolExecutionContext.homeDirectory);
+    const resolvedFilePath = resolveAndCheckToolPath(requireStringInput(toolInput, "path"), toolExecutionContext.workspaceDirectory, toolExecutionContext.homeDirectory, {
+      accessMode: "write",
+      skillDirectories: toolExecutionContext.skillDirectories,
+    });
     const fileContent = requireStringInput(toolInput, "content");
     mkdirSync(path.dirname(resolvedFilePath), { recursive: true });
     writeFileSync(resolvedFilePath, fileContent);
@@ -196,7 +204,10 @@ const editTool: BuiltinTool = {
   isReadOnly: false,
   summarizeInput: (toolInput) => shorten(toolInput.path),
   async execute(toolInput, toolExecutionContext) {
-    const resolvedFilePath = resolveAndCheckToolPath(requireStringInput(toolInput, "path"), toolExecutionContext.workspaceDirectory, toolExecutionContext.homeDirectory);
+    const resolvedFilePath = resolveAndCheckToolPath(requireStringInput(toolInput, "path"), toolExecutionContext.workspaceDirectory, toolExecutionContext.homeDirectory, {
+      accessMode: "write",
+      skillDirectories: toolExecutionContext.skillDirectories,
+    });
     const oldString = requireStringInput(toolInput, "old_string");
     const newString = requireStringInput(toolInput, "new_string");
     if (oldString === "") return textOutcome("old_string must not be empty.", true);
@@ -223,7 +234,10 @@ const viewImageTool: BuiltinTool = {
   isReadOnly: true,
   summarizeInput: (toolInput) => shorten(toolInput.path),
   async execute(toolInput, toolExecutionContext) {
-    const resolvedFilePath = resolveAndCheckToolPath(requireStringInput(toolInput, "path"), toolExecutionContext.workspaceDirectory, toolExecutionContext.homeDirectory);
+    const resolvedFilePath = resolveAndCheckToolPath(requireStringInput(toolInput, "path"), toolExecutionContext.workspaceDirectory, toolExecutionContext.homeDirectory, {
+      accessMode: "read",
+      skillDirectories: toolExecutionContext.skillDirectories,
+    });
     const imageMediaType = IMAGE_MEDIA_TYPES_BY_EXTENSION[path.extname(resolvedFilePath).toLowerCase()];
     if (!imageMediaType) return textOutcome("Unsupported image type; convert it to PNG or JPEG first (e.g. with `sips`).", true);
     if (!existsSync(resolvedFilePath)) return textOutcome(`No such file: ${resolvedFilePath}`, true);
