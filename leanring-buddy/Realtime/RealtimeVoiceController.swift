@@ -66,6 +66,12 @@ final class RealtimeVoiceController: ObservableObject {
     var onPointAtScreen: ((RealtimePointRequest) -> Void)?
     /// Fires with the final transcript of every completed (not interrupted) assistant reply.
     var onAssistantTurnFinished: ((String) -> Void)?
+    /// `start_background_job` tool: hands a longer task to the background agent
+    /// runner. Returns the text reported back to the model (e.g. "started").
+    var onStartBackgroundJob: ((String) -> String)?
+    /// `offer_screen_takeover` tool: asks the user (via a consent card) whether
+    /// Deskbuddy may operate the Mac for the task. Returns the text reported back to the model.
+    var onOfferScreenTakeover: ((String) -> String)?
 
     /// The screenshots most recently attached to the conversation; `RealtimePointRequest.screenIndex` indexes into these.
     private(set) var latestAttachedScreenshots: [RealtimeScreenshot] = []
@@ -341,6 +347,20 @@ final class RealtimeVoiceController: ObservableObject {
             NSPasteboard.general.setString(textToCopy, forType: .string)
             return "copied"
 
+        case "start_background_job":
+            guard let taskDescription = toolArguments["task"] as? String, !taskDescription.isEmpty else {
+                return "error: task is required"
+            }
+            guard let onStartBackgroundJob else { return "error: background jobs are not available" }
+            return onStartBackgroundJob(taskDescription)
+
+        case "offer_screen_takeover":
+            guard let taskDescription = toolArguments["task"] as? String, !taskDescription.isEmpty else {
+                return "error: task is required"
+            }
+            guard let onOfferScreenTakeover else { return "error: screen takeover is not available" }
+            return onOfferScreenTakeover(taskDescription)
+
         default:
             return "error: unknown function \(toolCall.functionName)"
         }
@@ -395,7 +415,15 @@ final class RealtimeVoiceController: ObservableObject {
     - Whenever you mention something visible on screen that they should look at or click, call point_at_screen \
     with the centre of that element in the screenshot's pixel coordinates and its screen number, then keep talking naturally. \
     Don't describe coordinates out loud.
-    - You can look and point, but you cannot click, type or control the computer. Guide them through steps instead.
+    - You cannot click or type yourself. For quick things, guide them through the steps.
+    - If they ask you to do something on the Mac for them (fill this in, click through that), call offer_screen_takeover \
+    with a one-line description of the task. They will see a card asking for permission; you only get control if they say yes. \
+    Never claim you have done it.
+
+    Background jobs:
+    - For longer work that doesn't need their screen (research, writing a document, sorting files, summarising a folder), \
+    call start_background_job with a complete, self-contained description of the task, then tell them briefly that you're on it \
+    and the result will show up on the shelf at the edge of the screen.
 
     Clipboard:
     - When they want text they can paste (a command, an address, a snippet, a draft), call copy_to_clipboard with exactly that text \
@@ -441,6 +469,34 @@ final class RealtimeVoiceController: ObservableObject {
                     ])
                 ]),
                 "required": .array([.string("text")])
+            ])
+        ),
+        RealtimeFunctionTool(
+            name: "start_background_job",
+            description: "Starts a background agent job for longer work that doesn't need the user's screen. Results land in the job's output folder.",
+            parametersSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "task": .object([
+                        "type": .string("string"),
+                        "description": .string("A complete, self-contained description of the task, including any file names, people or details the user mentioned.")
+                    ])
+                ]),
+                "required": .array([.string("task")])
+            ])
+        ),
+        RealtimeFunctionTool(
+            name: "offer_screen_takeover",
+            description: "Asks the user for permission to operate their Mac (mouse and keyboard) to do a task for them. Shows a consent card; nothing happens unless they allow it.",
+            parametersSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "task": .object([
+                        "type": .string("string"),
+                        "description": .string("One line describing what you would do on their screen.")
+                    ])
+                ]),
+                "required": .array([.string("task")])
             ])
         )
     ]

@@ -89,6 +89,13 @@ final class CompanionManager: ObservableObject {
     private var notchAndRealtimeCancellables = Set<AnyCancellable>()
     /// Draws the model's on-screen marks (circles, arrows, notes…) paced with speech.
     let screenDrawingController = ScreenDrawingController()
+    /// Lets the model operate the Mac (computer use) for a task, but only after
+    /// the user allows it on a consent card. Esc or talking hands control back.
+    let takeoverSession = TakeoverSession()
+    /// Longer work the companion hands off to the background agent runner;
+    /// jobs show up on the edge shelf with their plan, questions and output.
+    let agentJobsController = AgentJobsController()
+    private lazy var agentEdgeShelfWindowManager = AgentEdgeShelfWindowManager(jobsController: agentJobsController)
     /// Runs ```draw programs in a sandboxed JavaScriptCore context. Nil only if
     /// the bundled engine script is missing, in which case programs are skipped.
     private static let drawingProgramRunner = DrawingProgramRunner.loadingEngineFromBundle()
@@ -270,6 +277,7 @@ final class CompanionManager: ObservableObject {
         bindShortcutTransitions()
         configureNotchChatAndDictation()
         configureRealtimeVoiceController()
+        configureAgentJobs()
         bindNotchMirroring()
         // Eagerly touch the Claude API so its TLS warmup handshake completes
         // well before the onboarding demo fires at ~40s into the video.
@@ -391,6 +399,8 @@ final class CompanionManager: ObservableObject {
         realtimeVoiceController.disconnect()
         notchWindowManager.hide()
         notchAndRealtimeCancellables.removeAll()
+        takeoverSession.handBack(reason: "Deskbuddy is quitting")
+        agentEdgeShelfWindowManager.stop()
         screenDrawingController.clearAll()
         buddyDictationManager.cancelCurrentDictation()
         overlayWindowManager.hideOverlay()
@@ -593,6 +603,11 @@ final class CompanionManager: ObservableObject {
             guard !dictationController.isDictating else { return }
             guard !selectedDictationShortcut.conflictsWithPushToTalk else { return }
 
+            // Talking to Deskbuddy while it is driving the Mac means "stop, I've got it".
+            if takeoverSession.state.isRunning {
+                takeoverSession.handBack(reason: "the user started talking")
+            }
+
             // Cancel any pending transient hide so the overlay stays visible
             transientHideTask?.cancel()
             transientHideTask = nil
@@ -698,6 +713,15 @@ final class CompanionManager: ObservableObject {
     - element is on screen 2 (not where cursor is): "that's over on your other monitor — see the terminal window? [POINT:400,300:terminal:screen2]"
     """
 
+    /// The classic engine's full system prompt: the companion persona plus the
+    /// capabilities it can use (drawing on screen, offering a takeover).
+    private static let classicCompanionSystemPrompt = [
+        companionVoiceResponseSystemPrompt,
+        ScreenDrawingController.modelDrawingInstructions,
+        TakeoverSession.modelTakeoverInstructions,
+        AgentJobsController.modelJobInstructions
+    ].joined(separator: "\n\n")
+
     // MARK: - AI Response Pipeline
 
     /// Captures a screenshot, sends it along with the transcript to Claude,
@@ -738,14 +762,16 @@ final class CompanionManager: ObservableObject {
 
                 let (fullResponseText, _) = try await claudeAPI.analyzeImageStreaming(
                     images: labeledImages,
-                    systemPrompt: Self.companionVoiceResponseSystemPrompt + "\n\n" + ScreenDrawingController.modelDrawingInstructions,
+                    systemPrompt: Self.classicCompanionSystemPrompt,
                     conversationHistory: historyForAPI,
                     userPrompt: transcript,
                     onTextChunk: { [weak self] accumulatedResponseText in
                         // The cursor keeps its spinner until TTS plays; the notch
                         // shows the reply as it streams, minus any pointing tag.
+                        let liveSpokenText = DrawingProgramExtractor.liveSpokenText(fromStreamingResponse: accumulatedResponseText)
+                        let liveSpokenTextWithoutTakeoverTags = TakeoverTagParser.parse(liveSpokenText).textWithoutTakeoverTags
                         self?.notchViewModel.assistantResponseText =
-                            DrawingProgramExtractor.liveSpokenText(fromStreamingResponse: accumulatedResponseText)
+                            AgentJobTagParser.parse(liveSpokenTextWithoutTakeoverTags).spokenText
                     }
                 )
 
@@ -755,7 +781,23 @@ final class CompanionManager: ObservableObject {
                 // the drawing engine, which paces marks and cursor flights with
                 // the speech. A reply with at most a trailing [POINT:none] keeps
                 // the legacy pointing path below.
-                let drawingExtraction = DrawingProgramExtractor.extract(from: fullResponseText)
+                // A [TAKEOVER:<task>] tag means the model offered to operate the
+                // Mac; it's never spoken, and the consent card does the asking.
+                let takeoverTagParseResult = TakeoverTagParser.parse(fullResponseText)
+                if let offeredTakeoverTask = takeoverTagParseResult.offeredTask {
+                    takeoverSession.offer(task: offeredTakeoverTask)
+                }
+
+                // [JOB:<task>] tags hand longer work to the background agent
+                // runner; the job gets the cursor screen's screenshot as context.
+                let agentJobTagParseResult = AgentJobTagParser.parse(takeoverTagParseResult.textWithoutTakeoverTags)
+                let responseTextWithoutTakeoverTag = agentJobTagParseResult.spokenText
+                let cursorScreenCaptureForJobs = screenCaptures.first(where: { $0.isCursorScreen }) ?? screenCaptures.first
+                for jobTaskDescription in agentJobTagParseResult.jobTaskDescriptions {
+                    startBackgroundJob(taskDescription: jobTaskDescription, screenshotJPEG: cursorScreenCaptureForJobs?.imageData)
+                }
+
+                let drawingExtraction = DrawingProgramExtractor.extract(from: responseTextWithoutTakeoverTag)
                 let usesDrawingEngine = drawingExtraction.hasDrawingContent
                 let drawingBeats = usesDrawingEngine
                     ? await Self.makeDrawingBeats(from: drawingExtraction)
@@ -764,7 +806,7 @@ final class CompanionManager: ObservableObject {
                 guard !Task.isCancelled else { return }
 
                 // Parse the [POINT:...] tag from Claude's response
-                let parseResult = Self.parsePointingCoordinates(from: fullResponseText)
+                let parseResult = Self.parsePointingCoordinates(from: responseTextWithoutTakeoverTag)
                 let spokenText = usesDrawingEngine
                     ? drawingBeats.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
                     : parseResult.spokenText
@@ -1064,6 +1106,9 @@ final class CompanionManager: ObservableObject {
         voiceState = .idle
         notchViewModel.activity = .idle
         screenDrawingController.clearAll()
+        if takeoverSession.state.isRunning {
+            takeoverSession.handBack(reason: "stopped from the notch")
+        }
         scheduleTransientHideIfNeeded()
     }
 
@@ -1103,6 +1148,67 @@ final class CompanionManager: ObservableObject {
 
         realtimeVoiceController.onAssistantTurnFinished = { finalAssistantTranscript in
             ClickyAnalytics.trackAIResponseReceived(response: finalAssistantTranscript)
+        }
+
+        realtimeVoiceController.onStartBackgroundJob = { [weak self] jobTaskDescription in
+            self?.startBackgroundJob(taskDescription: jobTaskDescription, screenshotJPEG: nil)
+            return "Started. It will show up on the shelf at the right edge of the screen."
+        }
+
+        realtimeVoiceController.onOfferScreenTakeover = { [weak self] offeredTask in
+            self?.takeoverSession.offer(task: offeredTask)
+            return "A consent card is on screen. Tell the user to press Allow if they want you to do it; you will hear the outcome."
+        }
+
+        takeoverSession.onFinished = { [weak self] takeoverOutcomeSentence in
+            self?.reportTakeoverOutcome(takeoverOutcomeSentence)
+        }
+    }
+
+    /// Wires the background jobs controller: the harness gets the same worker
+    /// auth as the app (app token and/or the signed-in user's token), and
+    /// finished jobs and questions are announced in the notch.
+    private func configureAgentJobs() {
+        agentJobsController.workerAuthHeadersProvider = {
+            var workerRequest = URLRequest(url: URL(string: AppBundleConfiguration.workerBaseURL) ?? URL(fileURLWithPath: "/"))
+            AppBundleConfiguration.applyWorkerAuthentication(to: &workerRequest)
+            return workerRequest.allHTTPHeaderFields ?? [:]
+        }
+        agentJobsController.onJobFinished = { [weak self] finishedJob in
+            self?.notchViewModel.showTransientMessage("Job finished: \(finishedJob.title)", duration: 4)
+        }
+        agentJobsController.onQuestionAsked = { [weak self] askingJob, questionText in
+            self?.notchViewModel.showTransientMessage("\(askingJob.title) asks: \(questionText)", duration: 6)
+        }
+        agentEdgeShelfWindowManager.start()
+    }
+
+    private func startBackgroundJob(taskDescription: String, screenshotJPEG: Data?) {
+        Task {
+            await agentJobsController.startJob(prompt: taskDescription, screenshotJPEG: screenshotJPEG)
+        }
+    }
+
+    /// Tells the user how a takeover ended, through whichever engine is active.
+    private func reportTakeoverOutcome(_ takeoverOutcomeSentence: String) {
+        notchViewModel.userTranscriptText = ""
+        notchViewModel.assistantResponseText = takeoverOutcomeSentence
+        switch voiceEngine {
+        case .realtime:
+            // Let the realtime model hear the outcome and tell the user in its own voice.
+            if realtimeVoiceController.state != .disconnected {
+                realtimeVoiceController.submitTextTurn("(Screen takeover result, tell me briefly:) \(takeoverOutcomeSentence)")
+            } else {
+                notchViewModel.showTransientMessage(takeoverOutcomeSentence, duration: 5)
+            }
+        case .classic:
+            if SystemOutputMuteController.isDefaultOutputMuted() {
+                notchViewModel.showTransientMessage(takeoverOutcomeSentence, duration: 5)
+                return
+            }
+            Task {
+                try? await elevenLabsTTSClient.speakText(takeoverOutcomeSentence)
+            }
         }
     }
 
