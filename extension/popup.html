@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Deskbuddy</title>
+    <link rel="stylesheet" href="ui/ui.css" />
+    <style>
+      body { width: 320px; padding: 14px; }
+      header { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+      header h1 { font-size: 14px; margin: 0; flex: 1; }
+      #line { margin: 0 0 12px; color: var(--ink-soft); min-height: 19px; }
+      #jobs { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+      .job { border: 1px solid var(--line); border-radius: var(--radius); padding: 9px 10px; background: var(--paper-soft); }
+      .job-name { font-weight: 600; margin-bottom: 2px; }
+      .job-doing { color: var(--ink-soft); font-size: 12px; margin-bottom: 6px; }
+      .job-tab { display: flex; align-items: center; gap: 6px; padding: 3px 0; }
+      .job-tab .tab-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--blue); flex: none; }
+      .job-tab .tab-title { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+      .job-more { color: var(--ink-soft); font-size: 12px; }
+      #actions { display: flex; gap: 8px; margin-bottom: 12px; }
+      #diagnostics { white-space: pre-wrap; font: 11px/1.4 ui-monospace, Menlo, monospace; color: var(--ink-soft); background: var(--paper-soft); border-radius: 8px; padding: 8px; margin-bottom: 12px; max-height: 140px; overflow: auto; }
+      footer { border-top: 1px solid var(--line); padding-top: 10px; display: flex; justify-content: space-between; align-items: center; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <span class="mark off" id="mark"><span class="dot"></span><span class="hop"><span></span><span></span><span></span></span></span>
+      <h1>Deskbuddy</h1>
+      <span class="pill hidden" id="pill"></span>
+    </header>
+    <p id="line" class="breathing">Looking for Deskbuddy…</p>
+    <div id="jobs"></div>
+    <div id="actions">
+      <button id="stop" class="hidden">Stop</button>
+      <button id="open-app" class="hidden">Open Deskbuddy</button>
+      <button id="restart" class="quiet hidden">Restart extension</button>
+    </div>
+    <div id="diagnostics" class="hidden"></div>
+    <footer>
+      <label class="toggle"><input type="checkbox" id="cursor-toggle" checked /> Show Deskbuddy's cursor</label>
+    </footer>
+    <script type="module" src="ui/popup.js"></script>
+  </body>
+</html>

@@ -1,0 +1,85 @@
+:root {
+  --ink: #16181d;
+  --ink-soft: #5b616e;
+  --paper: #ffffff;
+  --paper-soft: #f3f5f9;
+  --line: #e3e7ee;
+  --blue: #3380ff;
+  --blue-deep: #1f5fd1;
+  --amber: #b7791f;
+  --radius: 12px;
+  color-scheme: light dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #eef0f4;
+    --ink-soft: #a3a9b5;
+    --paper: #1b1d22;
+    --paper-soft: #24272e;
+    --line: #333844;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--paper);
+}
+
+button {
+  font: inherit;
+  cursor: pointer;
+  border: 0;
+  border-radius: 8px;
+  padding: 7px 12px;
+  background: var(--blue);
+  color: #fff;
+  font-weight: 600;
+  transition: background 120ms ease, transform 120ms ease;
+}
+button:hover { background: var(--blue-deep); }
+button:active { transform: scale(0.98); }
+button.quiet { background: var(--paper-soft); color: var(--ink); border: 1px solid var(--line); }
+button.quiet:hover { background: var(--line); }
+button.small { padding: 3px 8px; font-size: 12px; font-weight: 500; }
+
+.hidden { display: none !important; }
+
+/* Brand mark: a blue dot that breathes; three dots hop while working. */
+.mark { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; }
+.mark .dot { width: 12px; height: 12px; border-radius: 50%; background: var(--blue); animation: mark-breathe 2.8s ease-in-out infinite; }
+.mark.off .dot { background: #9aa1ad; animation: none; }
+.mark .hop { display: none; gap: 3px; }
+.mark .hop span { width: 5px; height: 5px; border-radius: 50%; background: var(--blue); animation: mark-hop 0.9s ease-in-out infinite; }
+.mark .hop span:nth-child(2) { animation-delay: 0.12s; }
+.mark .hop span:nth-child(3) { animation-delay: 0.24s; }
+.mark.working .dot { display: none; }
+.mark.working .hop { display: inline-flex; }
+@keyframes mark-breathe { 0%, 100% { transform: scale(0.85); opacity: 0.8; } 50% { transform: scale(1); opacity: 1; } }
+@keyframes mark-hop { 0%, 100% { transform: translateY(2px); } 50% { transform: translateY(-3px); } }
+
+.breathing { animation: text-breathe 1.8s ease-in-out infinite; }
+@keyframes text-breathe { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .mark .dot, .mark .hop span, .breathing { animation: none; }
+}
+
+.pill {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--paper-soft);
+  color: var(--ink-soft);
+}
+.pill.working { background: rgba(51, 128, 255, 0.14); color: var(--blue); }
+.pill.paused { background: rgba(183, 121, 31, 0.14); color: var(--amber); }
+
+.toggle { display: flex; align-items: center; gap: 8px; cursor: pointer; color: var(--ink-soft); user-select: none; }
+.toggle input { accent-color: var(--blue); cursor: pointer; }

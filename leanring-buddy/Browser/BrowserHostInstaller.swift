@@ -31,10 +31,10 @@ nonisolated struct BrowserHostInstaller {
     /// unpacked development build's ID).
     static let extensionIDsUserDefaultsKey = "browserExtensionIDs"
 
-    /// The extension's built-in ID. Left empty until the extension lane
-    /// settles its development key; until then the IDs come from
-    /// `browserExtensionIDs`.
-    static let defaultExtensionID = ""
+    /// ID of the unpacked `extension/` build: Chrome derives it from the
+    /// public `key` in extension/manifest.json, so it is the same on every
+    /// machine. A Web Store build would add its own ID via `browserExtensionIDs`.
+    static let defaultExtensionID = "iilgdkgajlaokimpmhdbpmcfdkggkfin"
 
     nonisolated struct KnownBrowser: Equatable, Sendable {
         let displayName: String

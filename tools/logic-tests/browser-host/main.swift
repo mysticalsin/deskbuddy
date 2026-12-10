@@ -45,7 +45,7 @@ let applicationSupportPath = temporaryHomeDirectoryURL.path + "/Library/Applicat
 
 print("Constants and browser list")
 check(BrowserHostInstaller.nativeHostName == "com.deskbuddy.browser", "host name is com.deskbuddy.browser")
-check(BrowserHostInstaller.defaultExtensionID.isEmpty, "default extension ID is still a placeholder")
+check(BrowserHostInstaller.isWellFormedExtensionID(BrowserHostInstaller.defaultExtensionID), "default extension ID is a well-formed Chrome extension ID")
 let knownBrowserNames = BrowserHostInstaller.knownBrowsers.map(\.displayName)
 check(knownBrowserNames == ["Google Chrome", "Google Chrome Beta", "Google Chrome Dev", "Google Chrome Canary",
                             "Microsoft Edge", "Brave", "Arc", "Vivaldi", "Chromium"],
@@ -93,7 +93,7 @@ check(BrowserHostInstaller.configuredExtensionIDs(
         userDefaultsCommaList: " \(developmentExtensionID) , bogus,\(storeExtensionID),,") == [storeExtensionID, developmentExtensionID],
       "default first, list trimmed, malformed and duplicate entries dropped")
 testUserDefaults.set(developmentExtensionID, forKey: "browserExtensionIDs")
-check(browserHostInstaller.configuredExtensionIDs() == [developmentExtensionID], "reads the browserExtensionIDs UserDefaults key")
+check(browserHostInstaller.configuredExtensionIDs() == [BrowserHostInstaller.defaultExtensionID, developmentExtensionID], "reads the browserExtensionIDs UserDefaults key after the built-in ID")
 testUserDefaults.removeObject(forKey: "browserExtensionIDs")
 
 // MARK: - Manifest JSON
