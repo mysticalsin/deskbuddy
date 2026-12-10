@@ -52,10 +52,34 @@ enum AppBundleConfiguration {
         return overridableStringValue(forKey: "WorkerAppToken")
     }
 
-    /// Adds the worker auth header to a request bound for the worker proxy.
+    /// Supabase project URL (e.g. `https://abcd.supabase.co`) for sign-in.
+    /// Without it, `AuthManager` reports sign-in as unavailable.
+    static var supabaseURL: String? {
+        guard let configuredSupabaseURL = overridableStringValue(forKey: "SupabaseURL") else { return nil }
+        return configuredSupabaseURL.hasSuffix("/") ? String(configuredSupabaseURL.dropLast()) : configuredSupabaseURL
+    }
+
+    /// Supabase anon (publishable) key, sent as `apikey` to Supabase Auth.
+    /// It is public by design; row-level security and the worker protect data.
+    static var supabaseAnonKey: String? {
+        return overridableStringValue(forKey: "SupabaseAnonKey")
+    }
+
+    /// The signed-in user's Supabase access token, mirrored here by
+    /// `AuthManager` whenever its session changes (sign-in, refresh, sign-out).
+    /// Most worker clients build their requests synchronously, so they read
+    /// this snapshot instead of awaiting the auth manager.
+    static var signedInWorkerAccessToken: String?
+
+    /// Adds the worker auth headers to a request bound for the worker proxy:
+    /// the app token when configured, and the signed-in user's access token.
+    /// The worker accepts either.
     static func applyWorkerAuthentication(to request: inout URLRequest) {
         if let workerAppToken {
             request.setValue(workerAppToken, forHTTPHeaderField: "X-App-Token")
+        }
+        if let signedInWorkerAccessToken {
+            request.setValue("Bearer \(signedInWorkerAccessToken)", forHTTPHeaderField: "Authorization")
         }
     }
 }

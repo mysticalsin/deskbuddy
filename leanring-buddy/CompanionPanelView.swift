@@ -13,6 +13,12 @@ import SwiftUI
 struct CompanionPanelView: View {
     @ObservedObject var companionManager: CompanionManager
     @State private var emailInput: String = ""
+    @ObservedObject private var authManager = AuthManager.shared
+
+    private var isSignInConfigured: Bool {
+        if case .unavailable = authManager.state { return false }
+        return true
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -74,6 +80,16 @@ struct CompanionPanelView: View {
             //     showClickyCursorToggleRow
             //         .padding(.horizontal, 16)
             // }
+
+            // Builds without a Supabase project configured have no accounts,
+            // so the section is hidden rather than showing a dead sign-in form.
+            if companionManager.hasCompletedOnboarding && companionManager.allPermissionsGranted && isSignInConfigured {
+                Spacer()
+                    .frame(height: 16)
+
+                AuthSignInView(authManager: authManager)
+                    .padding(.horizontal, 16)
+            }
 
             if companionManager.hasCompletedOnboarding && companionManager.allPermissionsGranted {
                 Spacer()

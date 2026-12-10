@@ -15,6 +15,9 @@
  *   POST /dictation/cleanup → Anthropic Messages (non-streaming) dictation cleanup
  */
 
+import { authorizeRequest } from "./auth";
+import { handleAgentProxyRequest, isAgentProxyPath } from "./agentProxy";
+
 interface Env {
   APP_TOKEN: string;
   ANTHROPIC_API_KEY: string;
@@ -59,14 +62,10 @@ export default {
       return new Response("Method not allowed", { status: 405 });
     }
 
-    if (!env.APP_TOKEN) {
-      console.error("APP_TOKEN secret is not configured; refusing all requests");
-      return jsonError("Worker is not configured: set the APP_TOKEN secret", 500);
-    }
-
-    const providedAppToken = request.headers.get("x-app-token") ?? "";
-    if (!constantTimeEqual(providedAppToken, env.APP_TOKEN)) {
-      return jsonError("Unauthorized", 401);
+    // X-App-Token or a Supabase access token (see auth.ts); 500 when neither is configured.
+    const authorizationFailureResponse = await authorizeRequest(request, env);
+    if (authorizationFailureResponse) {
+      return authorizationFailureResponse;
     }
 
     try {
@@ -88,6 +87,11 @@ export default {
 
       if (url.pathname === "/dictation/cleanup") {
         return await handleDictationCleanup(request, env);
+      }
+
+      // /agent/anthropic/v1/messages and /agent/openai/v1/responses for the agent harness.
+      if (isAgentProxyPath(url.pathname)) {
+        return await handleAgentProxyRequest(request, env);
       }
     } catch (error) {
       console.error(`[${url.pathname}] Unhandled error:`, error);

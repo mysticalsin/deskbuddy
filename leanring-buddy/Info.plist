@@ -12,6 +12,21 @@
 	<string></string>
 	<key>OnboardingVideoURL</key>
 	<string></string>
+	<key>SupabaseURL</key>
+	<string></string>
+	<key>SupabaseAnonKey</key>
+	<string></string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.deskbuddy.app.auth</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>deskbuddy</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Deskbuddy uses your microphone so you can talk to it</string>
 	<key>NSScreenCaptureUsageDescription</key>

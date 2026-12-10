@@ -1,0 +1,9 @@
+leanring-buddy/Drawing/DrawingModels.swift
+leanring-buddy/Takeover/TakeoverJSONValue.swift
+leanring-buddy/Takeover/TakeoverKeyComboParser.swift
+leanring-buddy/Takeover/TakeoverScreenshotScaling.swift
+leanring-buddy/Takeover/TakeoverTagParser.swift
+leanring-buddy/Takeover/TakeoverConsentGate.swift
+leanring-buddy/Takeover/TakeoverHandBackDetector.swift
+leanring-buddy/Takeover/TakeoverComputerAction.swift
+leanring-buddy/Takeover/TakeoverMessagesProtocol.swift

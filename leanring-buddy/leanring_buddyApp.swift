@@ -42,6 +42,10 @@ final class CompanionAppDelegate: NSObject, NSApplicationDelegate {
         ClickyAnalytics.configure()
         ClickyAnalytics.trackAppOpened()
 
+        // Restores a saved sign-in (and its worker access token) before any
+        // worker request goes out.
+        _ = AuthManager.shared
+
         menuBarPanelManager = MenuBarPanelManager(companionManager: companionManager)
         companionManager.start()
         // Auto-open the panel if the user still needs to do something:
@@ -51,6 +55,14 @@ final class CompanionAppDelegate: NSObject, NSApplicationDelegate {
         }
         registerAsLoginItemIfNeeded()
         // startSparkleUpdater()
+    }
+
+    /// Handles `deskbuddy://` links, e.g. the sign-in link from the email
+    /// code message, which carries the code for finishing sign-in.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for openedURL in urls {
+            _ = AuthManager.shared.handleOpenURL(openedURL)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
