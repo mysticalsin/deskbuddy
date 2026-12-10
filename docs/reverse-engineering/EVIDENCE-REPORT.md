@@ -12,7 +12,7 @@
 - HeyClicky.app (A folder)
 - bun.bin (A file we don't recognise yet)
 - HeyClicky (A Mac or iPhone program)
-- /Users/tony/Downloads/HeyClicky.dmg
+- HeyClicky.dmg
 
 ## What we found
 

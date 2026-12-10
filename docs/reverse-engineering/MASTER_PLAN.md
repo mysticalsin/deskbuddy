@@ -37,7 +37,7 @@ skills/     our own SKILL.md set (integrations, browser, deploy…)
 | **P4** Integrations + browser | Composio MCP, custom MCP connectors (Keychain secrets), app local MCP server, native host, our MV3 extension implementing the EXTENSION.md protocol, our own skills | Agent drafts a Gmail reply; agent fills a web form in a signed-in site, stopping at submit |
 | **P5** Product | Settings (all 14 pages), onboarding + permission guide, billing/paywall (Stripe), routines/crons, proactive/morning suggestions, memory, 18-language L10n, Sparkle, analytics | Fresh-install walkthrough to the first successful task; parity checklist against SETTINGS_AUDIO_LLM.md |
 
-## Needed from Tony
+## Needed from the owner
 - Repo location + product name
 - Apple Developer team ID (signing, notarization)
 - API keys/accounts: OpenAI (Realtime + Responses), Anthropic, Cloudflare, Supabase, Composio; optional Stripe, Gemini, ElevenLabs, PostHog/Sentry
