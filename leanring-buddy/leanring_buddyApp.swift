@@ -61,7 +61,11 @@ final class CompanionAppDelegate: NSObject, NSApplicationDelegate {
     /// code message, which carries the code for finishing sign-in.
     func application(_ application: NSApplication, open urls: [URL]) {
         for openedURL in urls {
-            _ = AuthManager.shared.handleOpenURL(openedURL)
+            if AuthManager.shared.handleOpenURL(openedURL) { continue }
+            // deskbuddy://settings/… (the browser extension's "Open Deskbuddy").
+            if openedURL.scheme == "deskbuddy", openedURL.host == "settings" {
+                companionManager.showIntegrationsWindow()
+            }
         }
     }
 

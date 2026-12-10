@@ -6,12 +6,17 @@
 #   scripts/build-harness.sh            # build only
 #   scripts/build-harness.sh --install  # build, then copy to
 #                                       # ~/Library/Application Support/Deskbuddy/bin/deskbuddy-harness
+#                                       # and mirror the repo's skills/ (if present) to
+#                                       # ~/Library/Application Support/Deskbuddy/skills/
 set -euo pipefail
 
 REPOSITORY_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HARNESS_DIRECTORY="$REPOSITORY_ROOT/harness"
 OUTPUT_BINARY_PATH="$HARNESS_DIRECTORY/dist/deskbuddy-harness"
 INSTALL_DIRECTORY="$HOME/Library/Application Support/Deskbuddy/bin"
+SKILLS_SOURCE_DIRECTORY="$REPOSITORY_ROOT/skills"
+# Bundled skills only; user skills live next to it in user-skills/ and are never touched here.
+SKILLS_INSTALL_DIRECTORY="$HOME/Library/Application Support/Deskbuddy/skills"
 
 SHOULD_INSTALL=false
 for argument in "$@"; do
@@ -47,4 +52,11 @@ if [ "$SHOULD_INSTALL" = true ]; then
   cp "$OUTPUT_BINARY_PATH" "$INSTALL_DIRECTORY/deskbuddy-harness.tmp"
   mv -f "$INSTALL_DIRECTORY/deskbuddy-harness.tmp" "$INSTALL_DIRECTORY/deskbuddy-harness"
   echo "Installed $INSTALL_DIRECTORY/deskbuddy-harness"
+
+  if [ -d "$SKILLS_SOURCE_DIRECTORY" ]; then
+    mkdir -p "$SKILLS_INSTALL_DIRECTORY"
+    # Mirror exactly, so a skill removed from the repo disappears from the install too.
+    rsync -a --delete "$SKILLS_SOURCE_DIRECTORY/" "$SKILLS_INSTALL_DIRECTORY/"
+    echo "Installed skills to $SKILLS_INSTALL_DIRECTORY"
+  fi
 fi

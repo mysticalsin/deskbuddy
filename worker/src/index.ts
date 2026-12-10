@@ -17,6 +17,7 @@
 
 import { authorizeRequest } from "./auth";
 import { handleAgentProxyRequest, isAgentProxyPath } from "./agentProxy";
+import { handleIntegrationsRequest, isIntegrationsGetRoute, isIntegrationsPath } from "./integrations";
 
 interface Env {
   APP_TOKEN: string;
@@ -29,6 +30,8 @@ interface Env {
   REALTIME_MODEL?: string;
   /** Optional override for the dictation cleanup model; defaults to DEFAULT_CLEANUP_MODEL. */
   CLEANUP_MODEL?: string;
+  /** Optional Composio project key for /agent/integrations* and /agent/composio/*; those routes 503 without it. */
+  COMPOSIO_API_KEY?: string;
 }
 
 const DEFAULT_REALTIME_MODEL = "gpt-realtime";
@@ -58,7 +61,7 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
-    if (request.method !== "POST") {
+    if (request.method !== "POST" && !isIntegrationsGetRoute(request.method, url.pathname)) {
       return new Response("Method not allowed", { status: 405 });
     }
 
@@ -92,6 +95,11 @@ export default {
       // /agent/anthropic/v1/messages and /agent/openai/v1/responses for the agent harness.
       if (isAgentProxyPath(url.pathname)) {
         return await handleAgentProxyRequest(request, env);
+      }
+
+      // Composio-backed app integrations and the per-user MCP proxy (see integrations.ts).
+      if (isIntegrationsPath(url.pathname)) {
+        return await handleIntegrationsRequest(request, env);
       }
     } catch (error) {
       console.error(`[${url.pathname}] Unhandled error:`, error);

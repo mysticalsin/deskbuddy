@@ -1,0 +1,3 @@
+leanring-buddy/Integrations/IntegrationsModels.swift
+leanring-buddy/Integrations/CustomMCPConnector.swift
+leanring-buddy/Integrations/CustomMCPConnectorStore.swift

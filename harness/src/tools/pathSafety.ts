@@ -7,6 +7,11 @@ import path from "node:path";
  * The harness runs without an OS sandbox, so the file tools refuse locations
  * that hold credentials. Symlinks are resolved first so a link inside the
  * workspace cannot be used to reach a refused directory.
+ *
+ * Skill folders (the directory of each SKILL.md listed for the job) may be
+ * read even outside the workspace, but never written: a skill must not be
+ * able to rewrite itself or another skill. The credential refusals win over
+ * both.
  */
 
 const REFUSED_DIRECTORIES_RELATIVE_TO_HOME = [".ssh", ".gnupg", "Library/Keychains", ".aws", ".config/gh"];
@@ -41,11 +46,23 @@ function isEnvironmentFileName(fileName: string): boolean {
   return fileName.toLowerCase().startsWith(".env");
 }
 
+export interface ToolPathAccess {
+  /** "write" for tools that create or change the file. */
+  accessMode: "read" | "write";
+  /** Folders of the job's skills: readable, never writable. */
+  skillDirectories?: readonly string[];
+}
+
 /**
  * Turns a model-supplied path into an absolute path and throws RefusedPathError
  * when it (or what it resolves to through symlinks) is a refused location.
  */
-export function resolveAndCheckToolPath(requestedPath: string, workspaceDirectory: string, homeDirectory: string): string {
+export function resolveAndCheckToolPath(
+  requestedPath: string,
+  workspaceDirectory: string,
+  homeDirectory: string,
+  toolPathAccess: ToolPathAccess = { accessMode: "read" },
+): string {
   if (typeof requestedPath !== "string" || requestedPath.trim() === "") {
     throw new RefusedPathError("A non-empty path is required.");
   }
@@ -73,6 +90,19 @@ export function resolveAndCheckToolPath(requestedPath: string, workspaceDirector
     }
     if (isEnvironmentFileName(path.basename(candidatePath))) {
       throw new RefusedPathError(`Refused: ${requestedPath} is an environment (.env) file, which may hold secrets.`);
+    }
+  }
+
+  if (toolPathAccess.accessMode === "write") {
+    for (const skillDirectory of toolPathAccess.skillDirectories ?? []) {
+      const skillDirectorySpellings = new Set([path.resolve(skillDirectory), resolveSymlinksAllowingMissingTail(path.resolve(skillDirectory))]);
+      for (const candidatePath of [lexicalAbsolutePath, symlinkResolvedPath]) {
+        for (const skillDirectorySpelling of skillDirectorySpellings) {
+          if (isPathInsideOrEqual(candidatePath, skillDirectorySpelling)) {
+            throw new RefusedPathError(`Refused: ${requestedPath} is inside a skill folder, which is read-only.`);
+          }
+        }
+      }
     }
   }
   return symlinkResolvedPath;

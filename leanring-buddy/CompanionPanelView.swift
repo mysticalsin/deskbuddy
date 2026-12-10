@@ -14,6 +14,7 @@ struct CompanionPanelView: View {
     @ObservedObject var companionManager: CompanionManager
     @State private var emailInput: String = ""
     @ObservedObject private var authManager = AuthManager.shared
+    @State private var isIntegrationsButtonHovered = false
 
     private var isSignInConfigured: Bool {
         if case .unavailable = authManager.state { return false }
@@ -94,6 +95,12 @@ struct CompanionPanelView: View {
             if companionManager.hasCompletedOnboarding && companionManager.allPermissionsGranted {
                 Spacer()
                     .frame(height: 16)
+
+                integrationsButton
+                    .padding(.horizontal, 16)
+
+                Spacer()
+                    .frame(height: 8)
 
                 feedbackButton
                     .padding(.horizontal, 16)
@@ -826,6 +833,52 @@ struct CompanionPanelView: View {
             .pointerCursor()
         }
         .padding(.vertical, 4)
+    }
+
+    // MARK: - Integrations Button
+
+    /// Opens the Integrations window: connected apps, custom MCP connectors
+    /// and the Chrome connection that background jobs use.
+    private var integrationsButton: some View {
+        Button(action: {
+            companionManager.showIntegrationsWindow()
+        }) {
+            HStack(spacing: 8) {
+                Image(systemName: "square.grid.2x2.fill")
+                    .font(.system(size: 12, weight: .medium))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Integrations")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("Apps, connectors and your browser")
+                        .font(.system(size: 10))
+                        .foregroundColor(DS.Colors.textTertiary)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(DS.Colors.textTertiary)
+            }
+            .foregroundColor(isIntegrationsButtonHovered ? DS.Colors.textPrimary : DS.Colors.textSecondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: DS.CornerRadius.medium, style: .continuous)
+                    .fill(Color.white.opacity(isIntegrationsButtonHovered ? 0.10 : 0.06))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: DS.CornerRadius.medium, style: .continuous)
+                    .stroke(DS.Colors.borderSubtle, lineWidth: 0.5)
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering in
+            isIntegrationsButtonHovered = isHovering
+        }
+        .pointerCursor()
     }
 
     // MARK: - Feedback Button

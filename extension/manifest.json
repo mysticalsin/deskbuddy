@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "Deskbuddy",
+  "version": "0.1.0",
+  "description": "Lets Deskbuddy work in your browser tabs when you ask it to.",
+  "minimum_chrome_version": "120",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyKkMuPXrJvg1gj/AqEAvJGCMA1eE8/X1OTWUA5iR4uJvYMIRUM/GVSzYnZlmqM7xW/GRPVSwbpbI/jVKec7c8iG4Od4OltE/Dmf4udSJEJxZGkvCLR1HN7Q91ILIn53XBkAfoUY/e8bq+Mtc92DusnrPGJ+drpxoxg2cDFd0cfEoDA7v0TQes3AanR3/VwyqYllVsWgFPauM0Dfnui4sojhMQNLVKF92pdyiXg8Q/bGPR45HmEkmweOLNQNvDBurTxLAx/fRtzNurDsggKrvZH3H2+MY1s+tqhmGUn+5XjYkhF3ElKrLNqRWwArj8lXSEhYOb4olbGnrtwiTBOklcQIDAQAB",
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "permissions": [
+    "debugger",
+    "tabs",
+    "tabGroups",
+    "downloads",
+    "storage",
+    "alarms",
+    "nativeMessaging"
+  ],
+  "action": {
+    "default_title": "Deskbuddy",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-off-16.png",
+      "32": "icons/icon-off-32.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  }
+}

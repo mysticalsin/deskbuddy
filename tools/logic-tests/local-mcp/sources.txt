@@ -1,0 +1,13 @@
+leanring-buddy/LocalMCP/LocalMCPJSONValue.swift
+leanring-buddy/LocalMCP/LocalMCPHTTP.swift
+leanring-buddy/LocalMCP/LocalMCPProtocol.swift
+leanring-buddy/LocalMCP/LocalMCPServer.swift
+leanring-buddy/LocalMCP/LocalMCPJobTools.swift
+leanring-buddy/LocalMCP/DeskbuddyLocalMCP.swift
+leanring-buddy/Browser/BrowserBridgeCore.swift
+leanring-buddy/Browser/BrowserBridge.swift
+leanring-buddy/Browser/BrowserAgentToolLogic.swift
+leanring-buddy/Browser/BrowserAgentTool.swift
+leanring-buddy/Browser/BrowserHostTools.swift
+leanring-buddy/Agents/AgentHarnessProtocol.swift
+leanring-buddy/Agents/AgentJobState.swift

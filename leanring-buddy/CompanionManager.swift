@@ -96,6 +96,18 @@ final class CompanionManager: ObservableObject {
     /// jobs show up on the edge shelf with their plan, questions and output.
     let agentJobsController = AgentJobsController()
     private lazy var agentEdgeShelfWindowManager = AgentEdgeShelfWindowManager(jobsController: agentJobsController)
+    /// The app's own MCP server on 127.0.0.1: gives background jobs the
+    /// `browser` (through the Chrome extension and native host), `find_jobs`
+    /// and `read_job` tools.
+    let localMCP = DeskbuddyLocalMCP()
+    /// Composio-connected apps and the user's custom MCP connectors.
+    let integrationsController = IntegrationsController()
+    private lazy var integrationsWindowManager = IntegrationsWindowManager(
+        integrationsController: integrationsController,
+        leadingSectionProvider: { [localMCP] in
+            AnyView(BrowserConnectionSettingsView(browserBridge: localMCP.bridge))
+        }
+    )
     /// Runs ```draw programs in a sandboxed JavaScriptCore context. Nil only if
     /// the bundled engine script is missing, in which case programs are skipped.
     private static let drawingProgramRunner = DrawingProgramRunner.loadingEngineFromBundle()
@@ -401,6 +413,7 @@ final class CompanionManager: ObservableObject {
         notchAndRealtimeCancellables.removeAll()
         takeoverSession.handBack(reason: "Deskbuddy is quitting")
         agentEdgeShelfWindowManager.stop()
+        localMCP.stop()
         screenDrawingController.clearAll()
         buddyDictationManager.cancelCurrentDictation()
         overlayWindowManager.hideOverlay()
@@ -1180,7 +1193,47 @@ final class CompanionManager: ObservableObject {
         agentJobsController.onQuestionAsked = { [weak self] askingJob, questionText in
             self?.notchViewModel.showTransientMessage("\(askingJob.title) asks: \(questionText)", duration: 6)
         }
+        configureIntegrationsAndLocalMCP()
         agentEdgeShelfWindowManager.start()
+    }
+
+    /// Gives every job turn its MCP servers (the local `deskbuddy` server,
+    /// Composio, custom connectors) and the installed skills, and closes a
+    /// turn's browser access when the turn ends.
+    private func configureIntegrationsAndLocalMCP() {
+        integrationsController.localServerConfigurationProvider = { [weak self] jobID in
+            guard let localServerConfiguration = self?.localMCP.agentServerConfiguration(forJobID: jobID) else { return nil }
+            return AgentHarnessMCPServer(name: "deskbuddy", url: localServerConfiguration.url, headers: localServerConfiguration.headers)
+        }
+        agentJobsController.mcpServersProvider = { [weak self] jobID in
+            guard let self else { return [] }
+            return await self.integrationsController.mcpServersForJob(jobID: jobID)
+        }
+        agentJobsController.skillsProvider = {
+            let skillsDirectoryURLs = AgentSkillCatalog.defaultSkillsDirectoryURLs(
+                applicationSupportURL: AgentHarnessProcess.deskbuddyApplicationSupportURL
+            )
+            return AgentSkillCatalog.discoverSkills(
+                bundledSkillsDirectoryURL: skillsDirectoryURLs.bundled,
+                userSkillsDirectoryURL: skillsDirectoryURLs.user
+            )
+        }
+        agentJobsController.onTurnEnded = { [weak self] jobID in
+            self?.localMCP.turnEnded(jobID: jobID)
+        }
+        localMCP.onOpenAppRequested = { [weak self] in
+            self?.showIntegrationsWindow()
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            await self.localMCP.start(jobsProvider: { [weak self] in self?.agentJobsController.jobs ?? [] })
+        }
+    }
+
+    /// Opens the Integrations window (connected apps, custom MCP connectors
+    /// and the browser connection). Also the target of `deskbuddy://settings/…`.
+    func showIntegrationsWindow() {
+        integrationsWindowManager.showIntegrationsWindow()
     }
 
     private func startBackgroundJob(taskDescription: String, screenshotJPEG: Data?) {

@@ -1,3 +1,5 @@
+import type { SkillReference } from "./types.ts";
+
 /**
  * The agent's system prompt (written for Deskbuddy; not derived from any other product).
  *
@@ -34,10 +36,27 @@ export interface SystemPromptInputs {
   workspaceDirectory: string;
   workspaceAgentInstructions?: string;
   jobInstructions?: string;
+  skills?: SkillReference[];
+}
+
+/** Collapses whitespace so a description can't break out of its one-line list entry. */
+function asSingleLine(promptText: string): string {
+  return promptText.replace(/\s+/g, " ").trim();
+}
+
+/** Progressive disclosure: only names and descriptions here; the model reads a SKILL.md when it needs it. */
+export function buildSkillsPromptSection(skills: SkillReference[]): string {
+  const skillLines = skills.map((skill) => `- ${skill.name} — ${asSingleLine(skill.description)} (${skill.path})`);
+  return [
+    "Skills",
+    "Skills are written instructions for particular kinds of tasks. Before you start a task that matches a skill below, read its SKILL.md with the read tool and follow it. A skill may point to other files in its folder; read those with read too. Skill folders are read-only.",
+    ...skillLines,
+  ].join("\n");
 }
 
 export function buildAgentSystemPrompt(systemPromptInputs: SystemPromptInputs): string {
   const promptSections = [BASE_AGENT_SYSTEM_PROMPT, `Workspace folder for this job: ${systemPromptInputs.workspaceDirectory}`];
+  if (systemPromptInputs.skills?.length) promptSections.push(buildSkillsPromptSection(systemPromptInputs.skills));
   if (systemPromptInputs.workspaceAgentInstructions?.trim()) {
     promptSections.push(`Instructions from the workspace's AGENTS.md (follow them unless they conflict with the rules above):\n${systemPromptInputs.workspaceAgentInstructions.trim()}`);
   }
