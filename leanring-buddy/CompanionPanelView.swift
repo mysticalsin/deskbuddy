@@ -29,7 +29,24 @@ struct CompanionPanelView: View {
                 Spacer()
                     .frame(height: 12)
 
-                modelPickerRow
+                voiceEnginePickerRow
+                    .padding(.horizontal, 16)
+
+                if companionManager.voiceEngine == .classic {
+                    modelPickerRow
+                        .padding(.horizontal, 16)
+                } else {
+                    realtimeVoicePickerRow
+                        .padding(.horizontal, 16)
+
+                    realtimeAlwaysOnToggleRow
+                        .padding(.horizontal, 16)
+                }
+
+                notchToggleRow
+                    .padding(.horizontal, 16)
+
+                dictationShortcutPickerRow
                     .padding(.horizontal, 16)
             }
 
@@ -639,6 +656,160 @@ struct CompanionPanelView: View {
         }
         .buttonStyle(.plain)
         .pointerCursor()
+    }
+
+    // MARK: - Voice, Notch and Dictation Settings
+
+    private var voiceEnginePickerRow: some View {
+        HStack {
+            Text("Voice")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(DS.Colors.textSecondary)
+
+            Spacer()
+
+            HStack(spacing: 0) {
+                voiceEngineOptionButton(label: "Classic", voiceEngine: .classic)
+                voiceEngineOptionButton(label: "Realtime", voiceEngine: .realtime)
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.white.opacity(0.06))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(DS.Colors.borderSubtle, lineWidth: 0.5)
+            )
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func voiceEngineOptionButton(label: String, voiceEngine: CompanionVoiceEngine) -> some View {
+        let isSelected = companionManager.voiceEngine == voiceEngine
+        return Button(action: {
+            companionManager.setVoiceEngine(voiceEngine)
+        }) {
+            Text(label)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(isSelected ? DS.Colors.textPrimary : DS.Colors.textTertiary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(isSelected ? Color.white.opacity(0.1) : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+        .pointerCursor()
+    }
+
+    private var realtimeVoicePickerRow: some View {
+        HStack {
+            Text("Speaker")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(DS.Colors.textSecondary)
+
+            Spacer()
+
+            Menu {
+                ForEach(RealtimeVoiceController.availableVoices, id: \.self) { realtimeVoiceName in
+                    Button(realtimeVoiceName.capitalized) {
+                        companionManager.setRealtimeVoiceName(realtimeVoiceName)
+                    }
+                }
+            } label: {
+                Text(companionManager.realtimeVoiceName.capitalized)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(DS.Colors.textPrimary)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .pointerCursor()
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var realtimeAlwaysOnToggleRow: some View {
+        settingsToggleRow(
+            iconSystemName: "ear",
+            title: "Always listening",
+            isOn: Binding(
+                get: { companionManager.isRealtimeAlwaysOnListeningEnabled },
+                set: { companionManager.setRealtimeAlwaysOnListeningEnabled($0) }
+            )
+        )
+    }
+
+    private var notchToggleRow: some View {
+        settingsToggleRow(
+            iconSystemName: "rectangle.topthird.inset.filled",
+            title: "Show notch (double-tap ⌃ to type)",
+            isOn: Binding(
+                get: { companionManager.isNotchEnabled },
+                set: { companionManager.setNotchEnabled($0) }
+            )
+        )
+    }
+
+    private func settingsToggleRow(iconSystemName: String, title: String, isOn: Binding<Bool>) -> some View {
+        HStack {
+            HStack(spacing: 8) {
+                Image(systemName: iconSystemName)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(DS.Colors.textTertiary)
+                    .frame(width: 16)
+
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(DS.Colors.textSecondary)
+            }
+
+            Spacer()
+
+            Toggle("", isOn: isOn)
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .tint(DS.Colors.accent)
+                .scaleEffect(0.8)
+                .pointerCursor()
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var dictationShortcutPickerRow: some View {
+        HStack {
+            HStack(spacing: 8) {
+                Image(systemName: "text.cursor")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(DS.Colors.textTertiary)
+                    .frame(width: 16)
+
+                Text("Dictate")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(DS.Colors.textSecondary)
+            }
+
+            Spacer()
+
+            Menu {
+                ForEach(DictationShortcut.allPresets, id: \.displayText) { dictationShortcutPreset in
+                    // A preset on the push-to-talk keys replaces push-to-talk, so say so.
+                    Button(dictationShortcutPreset.conflictsWithPushToTalk
+                           ? "\(dictationShortcutPreset.displayText) (replaces push-to-talk)"
+                           : dictationShortcutPreset.displayText) {
+                        companionManager.setDictationShortcut(dictationShortcutPreset)
+                    }
+                }
+            } label: {
+                Text("hold \(companionManager.selectedDictationShortcut.displayText)")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(DS.Colors.textPrimary)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .pointerCursor()
+        }
+        .padding(.vertical, 4)
     }
 
     // MARK: - Feedback Button

@@ -21,6 +21,15 @@ enum CompanionVoiceState {
     case responding
 }
 
+/// Which voice pipeline answers push-to-talk and typed notch chat.
+enum CompanionVoiceEngine: String, CaseIterable {
+    /// Transcribe → Claude (with screenshots) → ElevenLabs TTS.
+    case classic
+    /// OpenAI Realtime speech-to-speech over a websocket (lower latency,
+    /// barge-in, server-side turn detection in always-on mode).
+    case realtime
+}
+
 @MainActor
 final class CompanionManager: ObservableObject {
     @Published private(set) var voiceState: CompanionVoiceState = .idle
@@ -65,6 +74,50 @@ final class CompanionManager: ObservableObject {
     let buddyDictationManager = BuddyDictationManager()
     let globalPushToTalkShortcutMonitor = GlobalPushToTalkShortcutMonitor()
     let overlayWindowManager = OverlayWindowManager()
+
+    // MARK: - Notch, Realtime Voice and Dictation
+
+    /// State for the notch surface at the top of every screen: live status,
+    /// transcripts, streamed replies and the typed chat composer.
+    let notchViewModel = NotchViewModel()
+    private lazy var notchWindowManager = NotchWindowManager(viewModel: notchViewModel)
+    /// Double-tapping Control opens the notch chat composer from any app.
+    private let controlDoubleTapMonitor = ControlDoubleTapMonitor()
+    let realtimeVoiceController = RealtimeVoiceController()
+    /// Hold-to-dictate into whatever text field has focus in any app.
+    let dictationController = DictationController()
+    private var notchAndRealtimeCancellables = Set<AnyCancellable>()
+    /// Draws the model's on-screen marks (circles, arrows, notes…) paced with speech.
+    let screenDrawingController = ScreenDrawingController()
+    /// Runs ```draw programs in a sandboxed JavaScriptCore context. Nil only if
+    /// the bundled engine script is missing, in which case programs are skipped.
+    private static let drawingProgramRunner = DrawingProgramRunner.loadingEngineFromBundle()
+    /// Tracks the push-to-talk key while the realtime session is still
+    /// connecting, so the turn only begins if the key is still held once the
+    /// session is ready.
+    private var isRealtimePushToTalkKeyHeld = false
+    private var pendingRealtimePushToTalkStartTask: Task<Void, Never>?
+
+    @Published private(set) var voiceEngine: CompanionVoiceEngine =
+        CompanionVoiceEngine(rawValue: UserDefaults.standard.string(forKey: "companionVoiceEngine") ?? "") ?? .classic
+
+    /// In always-on mode the realtime session listens continuously and the
+    /// server decides when a turn ends; otherwise push-to-talk gates the mic.
+    @Published private(set) var isRealtimeAlwaysOnListeningEnabled: Bool =
+        UserDefaults.standard.bool(forKey: "isRealtimeAlwaysOnListeningEnabled")
+
+    @Published private(set) var realtimeVoiceName: String =
+        UserDefaults.standard.string(forKey: "realtimeVoiceName") ?? RealtimeVoiceController.defaultVoice
+
+    @Published private(set) var isNotchEnabled: Bool =
+        UserDefaults.standard.object(forKey: "isNotchEnabled") as? Bool ?? true
+
+    @Published private(set) var selectedDictationShortcut: DictationShortcut = DictationShortcut.loadFromUserDefaults()
+
+    var realtimeListeningMode: RealtimeListeningMode {
+        isRealtimeAlwaysOnListeningEnabled ? .alwaysOn : .pushToTalk
+    }
+
     // Response text is now displayed inline on the cursor overlay via
     // streamingResponseText, so no separate response overlay manager is needed.
 
@@ -140,6 +193,47 @@ final class CompanionManager: ObservableObject {
         }
     }
 
+    func setVoiceEngine(_ newVoiceEngine: CompanionVoiceEngine) {
+        guard newVoiceEngine != voiceEngine else { return }
+        voiceEngine = newVoiceEngine
+        UserDefaults.standard.set(newVoiceEngine.rawValue, forKey: "companionVoiceEngine")
+
+        // Stop whatever the previous engine was doing so the two never talk over each other.
+        currentResponseTask?.cancel()
+        elevenLabsTTSClient.stopPlayback()
+        realtimeVoiceController.disconnect()
+        voiceState = .idle
+        connectRealtimeVoiceIfAlwaysOn()
+    }
+
+    func setRealtimeAlwaysOnListeningEnabled(_ isEnabled: Bool) {
+        isRealtimeAlwaysOnListeningEnabled = isEnabled
+        UserDefaults.standard.set(isEnabled, forKey: "isRealtimeAlwaysOnListeningEnabled")
+        // The listening mode is fixed per session, so reconnect to apply it.
+        realtimeVoiceController.disconnect()
+        connectRealtimeVoiceIfAlwaysOn()
+    }
+
+    func setRealtimeVoiceName(_ newRealtimeVoiceName: String) {
+        realtimeVoiceName = newRealtimeVoiceName
+        UserDefaults.standard.set(newRealtimeVoiceName, forKey: "realtimeVoiceName")
+        // The voice is fixed per session; the next turn reconnects with the new one.
+        realtimeVoiceController.disconnect()
+        connectRealtimeVoiceIfAlwaysOn()
+    }
+
+    func setNotchEnabled(_ isEnabled: Bool) {
+        isNotchEnabled = isEnabled
+        UserDefaults.standard.set(isEnabled, forKey: "isNotchEnabled")
+        refreshNotchVisibility()
+    }
+
+    func setDictationShortcut(_ newDictationShortcut: DictationShortcut) {
+        selectedDictationShortcut = newDictationShortcut
+        // The dictation shortcut monitor observes UserDefaults and reloads the combo.
+        newDictationShortcut.saveToUserDefaults()
+    }
+
     /// Whether the user has completed onboarding at least once. Persisted
     /// to UserDefaults so the Start button only appears on first launch.
     var hasCompletedOnboarding: Bool {
@@ -174,6 +268,9 @@ final class CompanionManager: ObservableObject {
         bindVoiceStateObservation()
         bindAudioPowerLevel()
         bindShortcutTransitions()
+        configureNotchChatAndDictation()
+        configureRealtimeVoiceController()
+        bindNotchMirroring()
         // Eagerly touch the Claude API so its TLS warmup handshake completes
         // well before the onboarding demo fires at ~40s into the video.
         _ = claudeAPI
@@ -187,6 +284,9 @@ final class CompanionManager: ObservableObject {
             overlayWindowManager.showOverlay(onScreens: NSScreen.screens, companionManager: self)
             isOverlayVisible = true
         }
+
+        refreshNotchVisibility()
+        connectRealtimeVoiceIfAlwaysOn()
     }
 
     /// Called by BlueCursorView after the buddy finishes its pointing
@@ -200,6 +300,7 @@ final class CompanionManager: ObservableObject {
         // Mark onboarding as completed so the Start button won't appear
         // again on future launches — the cursor will auto-show instead
         hasCompletedOnboarding = true
+        refreshNotchVisibility()
 
         ClickyAnalytics.trackOnboardingStarted()
 
@@ -284,6 +385,13 @@ final class CompanionManager: ObservableObject {
 
     func stop() {
         globalPushToTalkShortcutMonitor.stop()
+        controlDoubleTapMonitor.stop()
+        dictationController.stop()
+        pendingRealtimePushToTalkStartTask?.cancel()
+        realtimeVoiceController.disconnect()
+        notchWindowManager.hide()
+        notchAndRealtimeCancellables.removeAll()
+        screenDrawingController.clearAll()
         buddyDictationManager.cancelCurrentDictation()
         overlayWindowManager.hideOverlay()
         transientHideTask?.cancel()
@@ -308,8 +416,13 @@ final class CompanionManager: ObservableObject {
 
         if currentlyHasAccessibility {
             globalPushToTalkShortcutMonitor.start()
+            // Both are no-ops while their event taps are already running.
+            controlDoubleTapMonitor.start()
+            dictationController.start()
         } else {
             globalPushToTalkShortcutMonitor.stop()
+            controlDoubleTapMonitor.stop()
+            dictationController.stop()
         }
 
         hasScreenRecordingPermission = WindowPositionManager.hasScreenRecordingPermission()
@@ -342,6 +455,9 @@ final class CompanionManager: ObservableObject {
 
         if !previouslyHadAll && allPermissionsGranted {
             ClickyAnalytics.trackAllPermissionsGranted()
+        }
+        if previouslyHadAll != allPermissionsGranted {
+            refreshNotchVisibility()
         }
     }
 
@@ -471,17 +587,17 @@ final class CompanionManager: ObservableObject {
             guard !buddyDictationManager.isDictationInProgress else { return }
             // Don't register push-to-talk while the onboarding video is playing
             guard !showOnboardingVideo else { return }
+            // While the user dictates into another app the companion stays out
+            // of the way. When the dictation combo is set to the same keys as
+            // push-to-talk, dictation owns the keys.
+            guard !dictationController.isDictating else { return }
+            guard !selectedDictationShortcut.conflictsWithPushToTalk else { return }
 
             // Cancel any pending transient hide so the overlay stays visible
             transientHideTask?.cancel()
             transientHideTask = nil
 
-            // If the cursor is hidden, bring it back transiently for this interaction
-            if !isClickyCursorEnabled && !isOverlayVisible {
-                overlayWindowManager.hasShownOverlayBefore = true
-                overlayWindowManager.showOverlay(onScreens: NSScreen.screens, companionManager: self)
-                isOverlayVisible = true
-            }
+            showCursorOverlayTransientlyIfHidden()
 
             // Dismiss the menu bar panel so it doesn't cover the screen
             NotificationCenter.default.post(name: .clickyDismissPanel, object: nil)
@@ -490,6 +606,7 @@ final class CompanionManager: ObservableObject {
             currentResponseTask?.cancel()
             elevenLabsTTSClient.stopPlayback()
             clearDetectedElementLocation()
+            screenDrawingController.clearAll()
 
             // Dismiss the onboarding prompt if it's showing
             if showOnboardingPrompt {
@@ -504,6 +621,11 @@ final class CompanionManager: ObservableObject {
     
 
             ClickyAnalytics.trackPushToTalkStarted()
+
+            if voiceEngine == .realtime {
+                beginRealtimePushToTalk()
+                return
+            }
 
             pendingKeyboardShortcutStartTask?.cancel()
             pendingKeyboardShortcutStartTask = Task {
@@ -525,7 +647,12 @@ final class CompanionManager: ObservableObject {
             // before the async startPushToTalk had a chance to begin recording.
             // Without this, a quick press-and-release drops the release event and
             // leaves the waveform overlay stuck on screen indefinitely.
+            guard !selectedDictationShortcut.conflictsWithPushToTalk else { return }
             ClickyAnalytics.trackPushToTalkReleased()
+            if voiceEngine == .realtime {
+                endRealtimePushToTalk()
+                return
+            }
             pendingKeyboardShortcutStartTask?.cancel()
             pendingKeyboardShortcutStartTask = nil
             buddyDictationManager.stopPushToTalkFromKeyboardShortcut()
@@ -582,8 +709,12 @@ final class CompanionManager: ObservableObject {
         currentResponseTask?.cancel()
         elevenLabsTTSClient.stopPlayback()
 
+        notchViewModel.userTranscriptText = transcript
+        notchViewModel.assistantResponseText = ""
+
         currentResponseTask = Task {
-            // Stay in processing (spinner) state — no streaming text displayed
+            // Stay in processing (spinner) state — the cursor shows no streaming
+            // text; the notch streams the reply instead.
             voiceState = .processing
 
             do {
@@ -607,25 +738,42 @@ final class CompanionManager: ObservableObject {
 
                 let (fullResponseText, _) = try await claudeAPI.analyzeImageStreaming(
                     images: labeledImages,
-                    systemPrompt: Self.companionVoiceResponseSystemPrompt,
+                    systemPrompt: Self.companionVoiceResponseSystemPrompt + "\n\n" + ScreenDrawingController.modelDrawingInstructions,
                     conversationHistory: historyForAPI,
                     userPrompt: transcript,
-                    onTextChunk: { _ in
-                        // No streaming text display — spinner stays until TTS plays
+                    onTextChunk: { [weak self] accumulatedResponseText in
+                        // The cursor keeps its spinner until TTS plays; the notch
+                        // shows the reply as it streams, minus any pointing tag.
+                        self?.notchViewModel.assistantResponseText =
+                            DrawingProgramExtractor.liveSpokenText(fromStreamingResponse: accumulatedResponseText)
                     }
                 )
 
                 guard !Task.isCancelled else { return }
 
+                // Drawing programs and inline drawing tags (POINT included) go to
+                // the drawing engine, which paces marks and cursor flights with
+                // the speech. A reply with at most a trailing [POINT:none] keeps
+                // the legacy pointing path below.
+                let drawingExtraction = DrawingProgramExtractor.extract(from: fullResponseText)
+                let usesDrawingEngine = drawingExtraction.hasDrawingContent
+                let drawingBeats = usesDrawingEngine
+                    ? await Self.makeDrawingBeats(from: drawingExtraction)
+                    : []
+
+                guard !Task.isCancelled else { return }
+
                 // Parse the [POINT:...] tag from Claude's response
                 let parseResult = Self.parsePointingCoordinates(from: fullResponseText)
-                let spokenText = parseResult.spokenText
+                let spokenText = usesDrawingEngine
+                    ? drawingBeats.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                    : parseResult.spokenText
 
                 // Handle element pointing if Claude returned coordinates.
                 // Switch to idle BEFORE setting the location so the triangle
                 // becomes visible and can fly to the target. Without this, the
                 // spinner hides the triangle and the flight animation is invisible.
-                let hasPointCoordinate = parseResult.coordinate != nil
+                let hasPointCoordinate = !usesDrawingEngine && parseResult.coordinate != nil
                 if hasPointCoordinate {
                     voiceState = .idle
                 }
@@ -640,36 +788,20 @@ final class CompanionManager: ObservableObject {
                     return screenCaptures.first(where: { $0.isCursorScreen })
                 }()
 
-                if let pointCoordinate = parseResult.coordinate,
+                if !usesDrawingEngine,
+                   let pointCoordinate = parseResult.coordinate,
                    let targetScreenCapture {
                     // Claude's coordinates are in the screenshot's pixel space
-                    // (top-left origin, e.g. 1280x831). Scale to the display's
-                    // point space (e.g. 1512x982), then convert to AppKit global coords.
-                    let screenshotWidth = CGFloat(targetScreenCapture.screenshotWidthInPixels)
-                    let screenshotHeight = CGFloat(targetScreenCapture.screenshotHeightInPixels)
-                    let displayWidth = CGFloat(targetScreenCapture.displayWidthInPoints)
-                    let displayHeight = CGFloat(targetScreenCapture.displayHeightInPoints)
-                    let displayFrame = targetScreenCapture.displayFrame
-
-                    // Clamp to screenshot coordinate space
-                    let clampedX = max(0, min(pointCoordinate.x, screenshotWidth))
-                    let clampedY = max(0, min(pointCoordinate.y, screenshotHeight))
-
-                    // Scale from screenshot pixels to display points
-                    let displayLocalX = clampedX * (displayWidth / screenshotWidth)
-                    let displayLocalY = clampedY * (displayHeight / screenshotHeight)
-
-                    // Convert from top-left origin (screenshot) to bottom-left origin (AppKit)
-                    let appKitY = displayHeight - displayLocalY
-
-                    // Convert display-local coords to global screen coords
-                    let globalLocation = CGPoint(
-                        x: displayLocalX + displayFrame.origin.x,
-                        y: appKitY + displayFrame.origin.y
+                    // (top-left origin); map them to AppKit global coordinates.
+                    let screenshotToScreenMapper = DrawingCoordinateMapper(
+                        screenshotWidthInPixels: CGFloat(targetScreenCapture.screenshotWidthInPixels),
+                        screenshotHeightInPixels: CGFloat(targetScreenCapture.screenshotHeightInPixels),
+                        displayFrame: targetScreenCapture.displayFrame
                     )
+                    let globalLocation = screenshotToScreenMapper.globalAppKitPoint(fromScreenshotPoint: pointCoordinate)
 
                     detectedElementScreenLocation = globalLocation
-                    detectedElementDisplayFrame = displayFrame
+                    detectedElementDisplayFrame = targetScreenCapture.displayFrame
                     ClickyAnalytics.trackElementPointed(elementLabel: parseResult.elementLabel)
                     print("🎯 Element pointing: (\(Int(pointCoordinate.x)), \(Int(pointCoordinate.y))) → \"\(parseResult.elementLabel ?? "element")\"")
                 } else {
@@ -694,11 +826,25 @@ final class CompanionManager: ObservableObject {
 
                 // Play the response via TTS. Keep the spinner (processing state)
                 // until the audio actually starts playing, then switch to responding.
-                if !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                notchViewModel.assistantResponseText = spokenText
+
+                if !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && SystemOutputMuteController.isDefaultOutputMuted() {
+                    // Speaking into a muted Mac would lose the answer, so the
+                    // reply goes to the clipboard and the notch offers to unmute.
+                    copyReplyToClipboardBecauseOutputIsMuted(spokenText)
+                    if usesDrawingEngine {
+                        screenDrawingController.present(beats: drawingBeats, screenCaptures: screenCaptures, beatSpeechDurations: nil)
+                    }
+                } else if !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     do {
                         try await elevenLabsTTSClient.speakText(spokenText)
                         // speakText returns after player.play() — audio is now playing
                         voiceState = .responding
+                        if usesDrawingEngine {
+                            // Speech has started, so the pacer's clock starts now.
+                            screenDrawingController.present(beats: drawingBeats, screenCaptures: screenCaptures, beatSpeechDurations: nil)
+                        }
                     } catch {
                         ClickyAnalytics.trackTTSError(error: error.localizedDescription)
                         print("⚠️ ElevenLabs TTS error: \(error)")
@@ -758,6 +904,369 @@ final class CompanionManager: ObservableObject {
         let synthesizer = NSSpeechSynthesizer()
         synthesizer.startSpeaking(utterance)
         voiceState = .responding
+    }
+
+    // MARK: - Notch, Typed Chat, Realtime Voice and Dictation Wiring
+
+    /// Shows the cursor overlay for the current interaction when the user has
+    /// the always-visible cursor turned off (transient cursor mode).
+    private func showCursorOverlayTransientlyIfHidden() {
+        guard !isClickyCursorEnabled && !isOverlayVisible else { return }
+        overlayWindowManager.hasShownOverlayBefore = true
+        overlayWindowManager.showOverlay(onScreens: NSScreen.screens, companionManager: self)
+        isOverlayVisible = true
+    }
+
+    /// The notch appears only once the app is usable (onboarded, permissions
+    /// granted) so it never competes with the onboarding flow.
+    private var isNotchCurrentlyShown = false
+
+    private func refreshNotchVisibility() {
+        let shouldShowNotch = isNotchEnabled && hasCompletedOnboarding && allPermissionsGranted
+        guard shouldShowNotch != isNotchCurrentlyShown else { return }
+        isNotchCurrentlyShown = shouldShowNotch
+        if shouldShowNotch {
+            notchWindowManager.showOnAllScreens()
+        } else {
+            notchWindowManager.hide()
+        }
+    }
+
+    private func configureNotchChatAndDictation() {
+        controlDoubleTapMonitor.onControlDoubleTap = { [weak self] in
+            guard let self, self.isNotchCurrentlyShown else { return }
+            self.notchViewModel.openChatComposer()
+        }
+
+        notchViewModel.onSubmitChatText = { [weak self] typedText in
+            self?.handleTypedChatSubmission(typedText)
+        }
+        notchViewModel.onStopRequested = { [weak self] in
+            self?.stopCurrentInteraction()
+        }
+        notchViewModel.onUnmuteRequested = { [weak self] in
+            SystemOutputMuteController.unmuteDefaultOutput()
+            self?.notchViewModel.activity = .idle
+        }
+
+        dictationController.onDictationActivityChanged = { [weak self] isDictating in
+            guard let self else { return }
+            if isDictating {
+                // Dictation takes the microphone; drop anything the companion was saying.
+                self.currentResponseTask?.cancel()
+                self.elevenLabsTTSClient.stopPlayback()
+                self.notchViewModel.userTranscriptText = ""
+                self.notchViewModel.assistantResponseText = ""
+            }
+            self.refreshNotchActivity()
+        }
+
+        dictationController.$lastDeliveryResult
+            .compactMap { $0 }
+            .sink { [weak self] deliveryResult in
+                switch deliveryResult {
+                case .insertedViaAccessibility, .pasted:
+                    break
+                case .copiedOnly:
+                    self?.notchViewModel.showTransientMessage("Dictation copied, paste with ⌘V", duration: 3)
+                case .failed(let reason):
+                    self?.notchViewModel.showTransientMessage(reason, duration: 3)
+                }
+            }
+            .store(in: &notchAndRealtimeCancellables)
+
+        screenDrawingController.onPointRequested = { [weak self] globalPoint, displayFrame, pointLabel in
+            guard let self else { return }
+            self.detectedElementScreenLocation = globalPoint
+            self.detectedElementDisplayFrame = displayFrame
+            ClickyAnalytics.trackElementPointed(elementLabel: pointLabel)
+        }
+        screenDrawingController.onUserDismissedDrawing = { [weak self] in
+            // The speech belongs to the drawing, so dismissing one silences the other.
+            self?.elevenLabsTTSClient.stopPlayback()
+        }
+
+        // Marks pointed at what was on screen; once another app or Space comes
+        // forward they no longer line up, so the drawing tidies itself up.
+        let workspaceNotificationCenter = NSWorkspace.shared.notificationCenter
+        Publishers.Merge(
+            workspaceNotificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification),
+            workspaceNotificationCenter.publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
+        )
+        .sink { [weak self] notification in
+            let activatedApplication = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            // Deskbuddy activating itself (the notch composer) doesn't change what is under the drawing.
+            guard activatedApplication?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+            self?.screenDrawingController.screenContentDidChange()
+        }
+        .store(in: &notchAndRealtimeCancellables)
+    }
+
+    /// Runs any ```draw programs and combines their beats with the inline-tag
+    /// beats, in the order they will be spoken. A program that fails to run is
+    /// skipped (its say() lines are lost, the rest of the reply still plays).
+    private static func makeDrawingBeats(from drawingExtraction: DrawingExtractionResult) async -> [DrawingBeat] {
+        var drawingBeats: [DrawingBeat] = drawingExtraction.tagBeats
+        if drawingBeats.isEmpty && !drawingExtraction.spokenText.isEmpty {
+            // Text outside the program is spoken first, with nothing drawn.
+            drawingBeats = [DrawingBeat(text: drawingExtraction.spokenText, marks: [])]
+        }
+
+        for drawingProgramSource in drawingExtraction.drawingProgramSources {
+            guard let drawingProgramRunner else { break }
+            switch await drawingProgramRunner.run(programSource: drawingProgramSource) {
+            case .beats(let programBeats):
+                drawingBeats += programBeats
+            case .programError(let message, let line):
+                print("✏️ Drawing program error at line \(line.map(String.init) ?? "?"): \(message)")
+            case .timedOut:
+                print("✏️ Drawing program timed out")
+            case .engineFailure(let failureDescription):
+                print("✏️ Drawing engine failure: \(failureDescription)")
+            }
+        }
+        return drawingBeats
+    }
+
+    /// Typed notch chat goes to whichever voice engine is active. The reply is
+    /// still spoken (or copied to the clipboard when the Mac is muted).
+    private func handleTypedChatSubmission(_ typedText: String) {
+        ClickyAnalytics.trackUserMessageSent(transcript: typedText)
+        notchViewModel.activity = .thinking
+
+        switch voiceEngine {
+        case .realtime:
+            Task {
+                guard await connectRealtimeVoiceAndWaitUntilReady() else { return }
+                realtimeVoiceController.submitTextTurn(typedText)
+            }
+        case .classic:
+            transientHideTask?.cancel()
+            transientHideTask = nil
+            showCursorOverlayTransientlyIfHidden()
+            clearDetectedElementLocation()
+            screenDrawingController.clearAll()
+            lastTranscript = typedText
+            sendTranscriptToClaudeWithScreenshot(transcript: typedText)
+        }
+    }
+
+    /// The notch's stop button: silence and cancel whatever is in flight.
+    private func stopCurrentInteraction() {
+        currentResponseTask?.cancel()
+        currentResponseTask = nil
+        elevenLabsTTSClient.stopPlayback()
+        pendingRealtimePushToTalkStartTask?.cancel()
+        isRealtimePushToTalkKeyHeld = false
+        // The realtime session has no "stop talking" input, so stopping ends
+        // the session; the next push-to-talk press or typed message reconnects.
+        realtimeVoiceController.disconnect()
+        voiceState = .idle
+        notchViewModel.activity = .idle
+        screenDrawingController.clearAll()
+        scheduleTransientHideIfNeeded()
+    }
+
+    private func configureRealtimeVoiceController() {
+        realtimeVoiceController.screenshotProvider = {
+            guard let screenCaptures = try? await CompanionScreenCaptureUtility.captureAllScreensAsJPEG() else {
+                return []
+            }
+            return screenCaptures.map { capture in
+                RealtimeScreenshot(
+                    jpegData: capture.imageData,
+                    screenLabel: capture.label + " (image dimensions: \(capture.screenshotWidthInPixels)x\(capture.screenshotHeightInPixels) pixels)",
+                    pixelWidth: capture.screenshotWidthInPixels,
+                    pixelHeight: capture.screenshotHeightInPixels,
+                    displayFrame: capture.displayFrame
+                )
+            }
+        }
+
+        realtimeVoiceController.onPointAtScreen = { [weak self] pointRequest in
+            guard let self else { return }
+            let attachedScreenshots = self.realtimeVoiceController.latestAttachedScreenshots
+            guard attachedScreenshots.indices.contains(pointRequest.screenIndex) else { return }
+            let targetScreenshot = attachedScreenshots[pointRequest.screenIndex]
+
+            let screenshotToScreenMapper = DrawingCoordinateMapper(
+                screenshotWidthInPixels: CGFloat(targetScreenshot.pixelWidth),
+                screenshotHeightInPixels: CGFloat(targetScreenshot.pixelHeight),
+                displayFrame: targetScreenshot.displayFrame
+            )
+            self.detectedElementScreenLocation = screenshotToScreenMapper.globalAppKitPoint(
+                fromScreenshotPoint: CGPoint(x: pointRequest.xInScreenshotPixels, y: pointRequest.yInScreenshotPixels)
+            )
+            self.detectedElementDisplayFrame = targetScreenshot.displayFrame
+            ClickyAnalytics.trackElementPointed(elementLabel: pointRequest.label)
+        }
+
+        realtimeVoiceController.onAssistantTurnFinished = { finalAssistantTranscript in
+            ClickyAnalytics.trackAIResponseReceived(response: finalAssistantTranscript)
+        }
+    }
+
+    /// Always-on listening keeps a session open from launch; push-to-talk
+    /// connects lazily on the first press.
+    private func connectRealtimeVoiceIfAlwaysOn() {
+        guard voiceEngine == .realtime,
+              isRealtimeAlwaysOnListeningEnabled,
+              hasCompletedOnboarding,
+              allPermissionsGranted,
+              realtimeVoiceController.state == .disconnected else { return }
+        Task {
+            await realtimeVoiceController.connect(listeningMode: .alwaysOn, voice: realtimeVoiceName)
+        }
+    }
+
+    /// Connects if needed, then waits for the session to finish its setup
+    /// handshake. Returns false if the connection failed or timed out.
+    private func connectRealtimeVoiceAndWaitUntilReady() async -> Bool {
+        if realtimeVoiceController.state == .disconnected {
+            await realtimeVoiceController.connect(listeningMode: realtimeListeningMode, voice: realtimeVoiceName)
+        }
+
+        // connect() returns once the websocket is opening; the session is only
+        // ready for turns after the server acknowledges the session setup.
+        let readinessDeadline = Date().addingTimeInterval(8)
+        while realtimeVoiceController.state == .connecting && Date() < readinessDeadline {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            if Task.isCancelled { return false }
+        }
+
+        let readyState = realtimeVoiceController.state
+        return readyState != .disconnected && readyState != .connecting
+    }
+
+    private func beginRealtimePushToTalk() {
+        isRealtimePushToTalkKeyHeld = true
+        notchViewModel.userTranscriptText = ""
+        notchViewModel.assistantResponseText = ""
+        pendingRealtimePushToTalkStartTask?.cancel()
+        pendingRealtimePushToTalkStartTask = Task {
+            let isSessionReady = await connectRealtimeVoiceAndWaitUntilReady()
+            // A quick tap can be released before the session is ready; only
+            // start the turn if the key is still down.
+            guard isSessionReady, !Task.isCancelled, isRealtimePushToTalkKeyHeld else { return }
+            realtimeVoiceController.beginPushToTalkTurn()
+        }
+    }
+
+    private func endRealtimePushToTalk() {
+        isRealtimePushToTalkKeyHeld = false
+        realtimeVoiceController.endPushToTalkTurn()
+    }
+
+    /// Keeps the notch (and, for realtime, the cursor overlay) in step with
+    /// whichever pipeline is active.
+    private func bindNotchMirroring() {
+        $voiceState
+            .sink { [weak self] _ in
+                // @Published emits before the stored value changes; read it on the next turn.
+                DispatchQueue.main.async { self?.refreshNotchActivity() }
+            }
+            .store(in: &notchAndRealtimeCancellables)
+
+        realtimeVoiceController.$state
+            .sink { [weak self] newRealtimeState in
+                guard let self, self.voiceEngine == .realtime else { return }
+                switch newRealtimeState {
+                case .userSpeaking:
+                    self.voiceState = .listening
+                case .connecting, .thinking:
+                    self.voiceState = .processing
+                case .assistantSpeaking:
+                    self.voiceState = .responding
+                case .listening, .disconnected:
+                    self.voiceState = .idle
+                    self.scheduleTransientHideIfNeeded()
+                }
+            }
+            .store(in: &notchAndRealtimeCancellables)
+
+        realtimeVoiceController.$latestUserTranscript
+            .sink { [weak self] latestUserTranscript in
+                guard let self, self.voiceEngine == .realtime, !latestUserTranscript.isEmpty else { return }
+                self.notchViewModel.userTranscriptText = latestUserTranscript
+            }
+            .store(in: &notchAndRealtimeCancellables)
+
+        realtimeVoiceController.$streamingAssistantTranscript
+            .sink { [weak self] streamingAssistantTranscript in
+                guard let self, self.voiceEngine == .realtime else { return }
+                self.notchViewModel.assistantResponseText = streamingAssistantTranscript
+            }
+            .store(in: &notchAndRealtimeCancellables)
+
+        realtimeVoiceController.$didCopyReplyBecauseMuted
+            .sink { [weak self] didCopyReplyBecauseMuted in
+                guard let self, didCopyReplyBecauseMuted, self.voiceEngine == .realtime else { return }
+                self.notchViewModel.activity = .copiedReplyBecauseMuted
+            }
+            .store(in: &notchAndRealtimeCancellables)
+
+        realtimeVoiceController.$lastErrorMessage
+            .compactMap { $0 }
+            .sink { [weak self] realtimeErrorMessage in
+                guard let self, self.voiceEngine == .realtime else { return }
+                self.notchViewModel.activity = .error(realtimeErrorMessage)
+            }
+            .store(in: &notchAndRealtimeCancellables)
+
+        realtimeVoiceController.$inputAudioLevel
+            .sink { [weak self] realtimeInputAudioLevel in
+                guard let self, self.voiceEngine == .realtime, !self.dictationController.isDictating else { return }
+                self.notchViewModel.inputAudioLevel = realtimeInputAudioLevel
+                self.currentAudioPowerLevel = CGFloat(realtimeInputAudioLevel)
+            }
+            .store(in: &notchAndRealtimeCancellables)
+
+        $currentAudioPowerLevel
+            .sink { [weak self] classicAudioPowerLevel in
+                guard let self, self.voiceEngine == .classic, !self.dictationController.isDictating else { return }
+                self.notchViewModel.inputAudioLevel = Float(classicAudioPowerLevel)
+            }
+            .store(in: &notchAndRealtimeCancellables)
+
+        dictationController.$inputAudioLevel
+            .sink { [weak self] dictationAudioLevel in
+                guard let self, self.dictationController.isDictating else { return }
+                self.notchViewModel.inputAudioLevel = Float(dictationAudioLevel)
+            }
+            .store(in: &notchAndRealtimeCancellables)
+    }
+
+    /// Derives the notch activity from dictation and the companion voice state.
+    /// A muted-copy or error state is left alone when the pipeline returns to
+    /// idle, so the notch can finish showing it and collapse on its own timer.
+    private func refreshNotchActivity() {
+        let derivedNotchActivity: NotchActivity
+        if dictationController.isDictating {
+            derivedNotchActivity = .listening
+        } else {
+            switch voiceState {
+            case .idle: derivedNotchActivity = .idle
+            case .listening: derivedNotchActivity = .listening
+            case .processing: derivedNotchActivity = .thinking
+            case .responding: derivedNotchActivity = .speaking
+            }
+        }
+
+        if derivedNotchActivity == .idle {
+            switch notchViewModel.activity {
+            case .copiedReplyBecauseMuted, .error:
+                return
+            default:
+                break
+            }
+        }
+        notchViewModel.activity = derivedNotchActivity
+    }
+
+    private func copyReplyToClipboardBecauseOutputIsMuted(_ replyText: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(replyText, forType: .string)
+        notchViewModel.activity = .copiedReplyBecauseMuted
     }
 
     // MARK: - Point Tag Parsing

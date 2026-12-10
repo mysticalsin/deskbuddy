@@ -1,0 +1,2 @@
+leanring-buddy/Dictation/DictationShortcut.swift
+leanring-buddy/Dictation/DictationCorrectionLearner.swift
