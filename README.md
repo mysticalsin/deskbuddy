@@ -7,7 +7,7 @@ It is built on [farzaa/clicky](https://github.com/farzaa/clicky) (MIT, upstream 
 ## Status
 | Phase | Scope | State |
 |---|---|---|
-| P0 | Base import, rebrand, own worker, signing | in progress |
+| P0 | Base import, rebrand, own worker (token auth), vendor IDs removed | code done; needs your signing team + keys to run |
 | P1 | Notch UI + OpenAI Realtime voice | todo |
 | P2 | Dictation + on-screen drawing engine | todo |
 | P3 | Auth + background agent harness | todo |
@@ -21,7 +21,23 @@ See [`docs/reverse-engineering/MASTER_PLAN.md`](docs/reverse-engineering/MASTER_
 - None of the analysed product's prompts, copy, sounds, voices, videos, icons, extension code or harness code is copied. Specs describe behaviour only.
 - The project uses its own backend (`worker/`) and its own keys. It never calls the analysed product's services.
 
+## Quickstart
+1. **Worker**
+   ```bash
+   cd worker && npm install
+   cp .dev.vars.example .dev.vars   # fill in APP_TOKEN (openssl rand -hex 32) + API keys
+   npx wrangler dev                 # or: wrangler secret put … && npx wrangler deploy
+   bun test                         # auth + routing tests
+   ```
+2. **App**
+   ```bash
+   defaults write com.deskbuddy.app WorkerBaseURL http://localhost:8787   # or your deployed worker URL
+   defaults write com.deskbuddy.app WorkerAppToken <same APP_TOKEN>
+   open leanring-buddy.xcodeproj    # set your signing team, then Cmd+R
+   ```
+3. Hold **Ctrl+Option**, ask about your screen, and release.
+
 ## Layout (current)
-- `leanring-buddy/`: upstream Swift app (renamed in P0)
-- `worker/`: Cloudflare Worker proxy
+- `leanring-buddy/`: Swift app (project and scheme names kept from upstream)
+- `worker/`: Cloudflare Worker proxy (`APP_TOKEN`-protected)
 - `docs/reverse-engineering/`: specs and plan

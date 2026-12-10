@@ -1,6 +1,8 @@
-name = "clicky-proxy"
+name = "deskbuddy-proxy"
 main = "src/index.ts"
 compatibility_date = "2024-01-01"
 
 [vars]
-ELEVENLABS_VOICE_ID = "kPzsL2i3teMYv0FxEYQ6"
+# Public ElevenLabs premade voice ("Rachel"). Override with your own voice ID
+# here or via `wrangler secret put ELEVENLABS_VOICE_ID`.
+ELEVENLABS_VOICE_ID = "21m00Tcm4TlvDq8ikWAM"

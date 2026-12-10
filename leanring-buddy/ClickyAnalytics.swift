@@ -13,12 +13,19 @@ enum ClickyAnalytics {
 
     // MARK: - Setup
 
+    /// True once PostHog has been set up with a project key. Without a key
+    /// (the default), analytics stay off and capture calls are no-ops.
+    private(set) static var isConfigured = false
+
     static func configure() {
-        let config = PostHogConfig(
-            apiKey: "phc_xcQPygmhTMzzYh8wNW92CCwoXmnzqyChAixh8zgpqC3C",
-            host: "https://us.i.posthog.com"
-        )
+        guard let postHogAPIKey = AppBundleConfiguration.overridableStringValue(forKey: "PostHogAPIKey") else {
+            print("ℹ️ Analytics disabled: no PostHogAPIKey configured")
+            return
+        }
+        let postHogHost = AppBundleConfiguration.overridableStringValue(forKey: "PostHogHost") ?? "https://us.i.posthog.com"
+        let config = PostHogConfig(apiKey: postHogAPIKey, host: postHogHost)
         PostHogSDK.shared.setup(config)
+        isConfigured = true
     }
 
     // MARK: - App Lifecycle

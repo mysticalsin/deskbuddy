@@ -1,0 +1,6 @@
+# Copy to .dev.vars (git-ignored) for `npx wrangler dev`.
+# In production, set each with `npx wrangler secret put <NAME>`.
+APP_TOKEN=generate-with-openssl-rand-hex-32
+ANTHROPIC_API_KEY=
+ASSEMBLYAI_API_KEY=
+ELEVENLABS_API_KEY=
