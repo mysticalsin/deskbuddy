@@ -15,6 +15,7 @@ struct CompanionPanelView: View {
     @State private var emailInput: String = ""
     @ObservedObject private var authManager = AuthManager.shared
     @State private var isIntegrationsButtonHovered = false
+    @State private var isSettingsButtonHovered = false
 
     private var isSignInConfigured: Bool {
         if case .unavailable = authManager.state { return false }
@@ -95,6 +96,12 @@ struct CompanionPanelView: View {
             if companionManager.hasCompletedOnboarding && companionManager.allPermissionsGranted {
                 Spacer()
                     .frame(height: 16)
+
+                settingsButton
+                    .padding(.horizontal, 16)
+
+                Spacer()
+                    .frame(height: 8)
 
                 integrationsButton
                     .padding(.horizontal, 16)
@@ -835,10 +842,57 @@ struct CompanionPanelView: View {
         .padding(.vertical, 4)
     }
 
+    // MARK: - Settings Button
+
+    /// Opens the Home window: account, plan, voice, shortcuts, routines,
+    /// memory and everything else Deskbuddy lets you change.
+    private var settingsButton: some View {
+        Button(action: {
+            NotificationCenter.default.post(name: .clickyDismissPanel, object: nil)
+            companionManager.showSettings()
+        }) {
+            HStack(spacing: 8) {
+                Image(systemName: "gearshape.fill")
+                    .font(.system(size: 12, weight: .medium))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Settings")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("Account, voice, routines, memory and more")
+                        .font(.system(size: 10))
+                        .foregroundColor(DS.Colors.textTertiary)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(DS.Colors.textTertiary)
+            }
+            .foregroundColor(isSettingsButtonHovered ? DS.Colors.textPrimary : DS.Colors.textSecondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: DS.CornerRadius.medium, style: .continuous)
+                    .fill(Color.white.opacity(isSettingsButtonHovered ? 0.10 : 0.06))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: DS.CornerRadius.medium, style: .continuous)
+                    .stroke(DS.Colors.borderSubtle, lineWidth: 0.5)
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering in
+            isSettingsButtonHovered = isHovering
+        }
+        .pointerCursor()
+    }
+
     // MARK: - Integrations Button
 
-    /// Opens the Integrations window: connected apps, custom MCP connectors
-    /// and the Chrome connection that background jobs use.
+    /// Opens the Integrations page of Settings: connected apps, custom MCP
+    /// connectors and the Chrome connection that background jobs use.
     private var integrationsButton: some View {
         Button(action: {
             companionManager.showIntegrationsWindow()
@@ -945,7 +999,7 @@ struct CompanionPanelView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "play.circle")
                             .font(.system(size: 11, weight: .medium))
-                        Text("Watch Onboarding Again")
+                        Text("Replay Welcome Tour")
                             .font(.system(size: 12, weight: .medium))
                     }
                     .foregroundColor(DS.Colors.textTertiary)

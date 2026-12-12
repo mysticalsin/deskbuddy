@@ -65,6 +65,13 @@ struct NotchExpandedContentView: View {
                 )
             }
 
+            if let suggestionOfferTitle = viewModel.suggestionOfferTitle {
+                NotchSuggestionOfferView(
+                    suggestionTitle: suggestionOfferTitle,
+                    onAnswer: viewModel.answerSuggestionOffer(accepted:)
+                )
+            }
+
             if viewModel.isChatComposerOpen {
                 NotchChatComposerView(viewModel: viewModel)
             }
@@ -268,5 +275,40 @@ private struct NotchChatComposerView: View {
             try? await Task.sleep(for: .milliseconds(60))
             isComposerFieldFocused = true
         }
+    }
+}
+
+// MARK: - Suggestion offer
+
+/// A proactive task suggestion with the two answers.
+private struct NotchSuggestionOfferView: View {
+    let suggestionTitle: String
+    let onAnswer: (Bool) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "lightbulb.fill")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(DS.Colors.accentText)
+                Text("Want me to \(suggestionTitle)?")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(DS.Colors.textPrimary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack(spacing: 8) {
+                Button("Do it") { onAnswer(true) }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(DS.Colors.accentText)
+                    .pointerCursor()
+                Button("Not now") { onAnswer(false) }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(DS.Colors.textTertiary)
+                    .pointerCursor()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

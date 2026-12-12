@@ -47,12 +47,16 @@ final class NotchViewModel: ObservableObject {
 
     /// Short one-off message (for example "Copied"), shown via `showTransientMessage`.
     @Published private(set) var transientMessageText: String?
+    /// A proactive task suggestion waiting for "Do it" or "Not now" (nil when none).
+    @Published private(set) var suggestionOfferTitle: String?
     /// True while any expanded surface should be on screen.
     @Published private(set) var isExpanded: Bool = false
 
     var onSubmitChatText: ((String) -> Void)?
     var onUnmuteRequested: (() -> Void)?
     var onStopRequested: (() -> Void)?
+    /// The user answered the suggestion offer ("Do it" = true, "Not now" = false).
+    var onSuggestionOfferAnswered: ((Bool) -> Void)?
 
     /// Set by NotchWindowManager from the pointer location. Hovering holds the
     /// expanded surface open; leaving restarts the collapse countdown.
@@ -76,6 +80,9 @@ final class NotchViewModel: ObservableObject {
     private var isAwaitingAutoCollapse = false
     private var autoCollapseTask: Task<Void, Never>?
     private var transientMessageDismissTask: Task<Void, Never>?
+    private var suggestionOfferDismissTask: Task<Void, Never>?
+    /// How long an unanswered suggestion stays on the notch.
+    private static let suggestionOfferLifetime: TimeInterval = 30
     /// The transient message's time ran out while the pointer was on the
     /// surface; it is dismissed shortly after the pointer leaves.
     private var isTransientMessageDismissalDeferred = false
@@ -95,6 +102,27 @@ final class NotchViewModel: ObservableObject {
         isTransientMessageDismissalDeferred = false
         refreshExpansionState()
         scheduleTransientMessageDismissal(after: duration)
+    }
+
+    /// Offers a task suggestion with "Do it" / "Not now" buttons. It stays up
+    /// until answered, or until `suggestionOfferLifetime` passes.
+    func showSuggestionOffer(title: String) {
+        suggestionOfferTitle = title
+        refreshExpansionState()
+        suggestionOfferDismissTask?.cancel()
+        suggestionOfferDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.suggestionOfferLifetime))
+            guard !Task.isCancelled, let self, self.suggestionOfferTitle != nil else { return }
+            self.answerSuggestionOffer(accepted: false)
+        }
+    }
+
+    func answerSuggestionOffer(accepted: Bool) {
+        guard suggestionOfferTitle != nil else { return }
+        suggestionOfferDismissTask?.cancel()
+        suggestionOfferTitle = nil
+        refreshExpansionState()
+        onSuggestionOfferAnswered?(accepted)
     }
 
     /// Sends the trimmed draft (if any) and closes the composer so the reply
@@ -197,6 +225,7 @@ final class NotchViewModel: ObservableObject {
         let shouldBeExpanded = activity != .idle
             || isChatComposerOpen
             || transientMessageText != nil
+            || suggestionOfferTitle != nil
             || isAwaitingAutoCollapse
         if isExpanded != shouldBeExpanded {
             isExpanded = shouldBeExpanded

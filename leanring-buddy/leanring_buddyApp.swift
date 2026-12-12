@@ -9,7 +9,6 @@
 
 import ServiceManagement
 import SwiftUI
-import Sparkle
 
 @main
 struct leanring_buddyApp: App {
@@ -31,13 +30,16 @@ struct leanring_buddyApp: App {
 final class CompanionAppDelegate: NSObject, NSApplicationDelegate {
     private var menuBarPanelManager: MenuBarPanelManager?
     private let companionManager = CompanionManager()
-    private var sparkleUpdaterController: SPUStandardUpdaterController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         print("🎯 Clicky: Starting...")
         print("🎯 Clicky: Version \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown")")
 
         UserDefaults.standard.register(defaults: ["NSInitialToolTipDelay": 0])
+
+        // Registers the Settings defaults and applies "Show in Dock" before
+        // any window exists.
+        HomeSettingsStore.shared.applyLaunchSettings()
 
         ClickyAnalytics.configure()
         ClickyAnalytics.trackAppOpened()
@@ -48,13 +50,16 @@ final class CompanionAppDelegate: NSObject, NSApplicationDelegate {
 
         menuBarPanelManager = MenuBarPanelManager(companionManager: companionManager)
         companionManager.start()
-        // Auto-open the panel if the user still needs to do something:
-        // either they haven't onboarded yet, or permissions were revoked.
-        if !companionManager.hasCompletedOnboarding || !companionManager.allPermissionsGranted {
+        if companionManager.onboardingCoordinator.needsOnboarding {
+            // First run: the guided tour replaces the panel's start button.
+            companionManager.beginGuidedOnboarding()
+        } else if !companionManager.hasCompletedOnboarding || !companionManager.allPermissionsGranted {
+            // Onboarded before, but a permission was revoked: the panel shows what to fix.
             menuBarPanelManager?.showPanelOnLaunch()
         }
         registerAsLoginItemIfNeeded()
-        // startSparkleUpdater()
+        // The one and only updater (Sparkle 2); stays off without a feed URL and key.
+        UpdateController.shared.start()
     }
 
     /// Handles `deskbuddy://` links, e.g. the sign-in link from the email
@@ -62,10 +67,9 @@ final class CompanionAppDelegate: NSObject, NSApplicationDelegate {
     func application(_ application: NSApplication, open urls: [URL]) {
         for openedURL in urls {
             if AuthManager.shared.handleOpenURL(openedURL) { continue }
-            // deskbuddy://settings/… (the browser extension's "Open Deskbuddy").
-            if openedURL.scheme == "deskbuddy", openedURL.host == "settings" {
-                companionManager.showIntegrationsWindow()
-            }
+            // deskbuddy://settings/<page> (the browser extension's "Open Deskbuddy"
+            // uses settings/browser; the paywall uses settings/billing).
+            if companionManager.handleSettingsDeepLink(openedURL) { continue }
         }
     }
 
@@ -85,21 +89,6 @@ final class CompanionAppDelegate: NSObject, NSApplicationDelegate {
             } catch {
                 print("⚠️ Clicky: Failed to register as login item: \(error)")
             }
-        }
-    }
-
-    private func startSparkleUpdater() {
-        let updaterController = SPUStandardUpdaterController(
-            startingUpdater: false,
-            updaterDelegate: nil,
-            userDriverDelegate: nil
-        )
-        self.sparkleUpdaterController = updaterController
-
-        do {
-            try updaterController.updater.start()
-        } catch {
-            print("⚠️ Clicky: Sparkle updater failed to start: \(error)")
         }
     }
 }

@@ -72,6 +72,14 @@ final class RealtimeVoiceController: ObservableObject {
     /// `offer_screen_takeover` tool: asks the user (via a consent card) whether
     /// Deskbuddy may operate the Mac for the task. Returns the text reported back to the model.
     var onOfferScreenTakeover: ((String) -> String)?
+    /// `remember_about_user` tool: saves a lasting fact (memory). Returns the
+    /// text reported back to the model. Nil means memory is not available.
+    var onRememberFact: ((String) -> String)?
+    /// Memory section appended to the instructions each time a session is
+    /// set up ("" when memory is off or empty).
+    var memoryPromptSectionProvider: (() -> String)?
+    /// The "Speech speed" setting, read each time a session is set up.
+    var voiceSpeedProvider: (() -> Double)?
 
     /// The screenshots most recently attached to the conversation; `RealtimePointRequest.screenIndex` indexes into these.
     private(set) var latestAttachedScreenshots: [RealtimeScreenshot] = []
@@ -106,7 +114,12 @@ final class RealtimeVoiceController: ObservableObject {
 
         turnCoordinator = RealtimeTurnCoordinator(configuration: RealtimeTurnCoordinatorConfiguration(
             listeningMode: listeningMode,
-            sessionConfiguration: Self.makeSessionConfiguration(listeningMode: listeningMode, voice: resolvedVoice)
+            sessionConfiguration: Self.makeSessionConfiguration(
+                listeningMode: listeningMode,
+                voice: resolvedVoice,
+                memoryPromptSection: memoryPromptSectionProvider?() ?? "",
+                voiceSpeed: voiceSpeedProvider?()
+            )
         ))
         process(.connectRequested)
 
@@ -354,6 +367,13 @@ final class RealtimeVoiceController: ObservableObject {
             guard let onStartBackgroundJob else { return "error: background jobs are not available" }
             return onStartBackgroundJob(taskDescription)
 
+        case "remember_about_user":
+            guard let factToRemember = toolArguments["fact"] as? String, !factToRemember.isEmpty else {
+                return "error: fact is required"
+            }
+            guard let onRememberFact else { return "error: memory is not available" }
+            return onRememberFact(factToRemember)
+
         case "offer_screen_takeover":
             guard let taskDescription = toolArguments["task"] as? String, !taskDescription.isEmpty else {
                 return "error: task is required"
@@ -382,7 +402,12 @@ final class RealtimeVoiceController: ObservableObject {
 
     // MARK: - Session configuration
 
-    private static func makeSessionConfiguration(listeningMode: RealtimeListeningMode, voice: String) -> RealtimeSessionConfiguration {
+    private static func makeSessionConfiguration(
+        listeningMode: RealtimeListeningMode,
+        voice: String,
+        memoryPromptSection: String,
+        voiceSpeed: Double?
+    ) -> RealtimeSessionConfiguration {
         let turnDetection: RealtimeTurnDetection
         switch listeningMode {
         case .pushToTalk:
@@ -392,11 +417,14 @@ final class RealtimeVoiceController: ObservableObject {
         }
 
         return RealtimeSessionConfiguration(
-            instructions: companionInstructions,
+            instructions: memoryPromptSection.isEmpty
+                ? companionInstructions
+                : companionInstructions + "\n\n" + memoryPromptSection,
             voice: voice,
             turnDetection: turnDetection,
             inputTranscriptionModel: "gpt-4o-mini-transcribe",
-            tools: companionTools
+            tools: companionTools,
+            voiceSpeed: voiceSpeed
         )
     }
 
@@ -424,6 +452,11 @@ final class RealtimeVoiceController: ObservableObject {
     - For longer work that doesn't need their screen (research, writing a document, sorting files, summarising a folder), \
     call start_background_job with a complete, self-contained description of the task, then tell them briefly that you're on it \
     and the result will show up on the shelf at the edge of the screen.
+
+    Memory:
+    - When they tell you something lasting about themselves (their name, role, preferences, ongoing projects, how they like answers) \
+    or ask you to remember something, call remember_about_user with one short fact in the third person. \
+    Never save passwords, codes, card or account numbers or health details, and don't announce that you saved it unless they asked you to remember.
 
     Clipboard:
     - When they want text they can paste (a command, an address, a snippet, a draft), call copy_to_clipboard with exactly that text \
@@ -483,6 +516,20 @@ final class RealtimeVoiceController: ObservableObject {
                     ])
                 ]),
                 "required": .array([.string("task")])
+            ])
+        ),
+        RealtimeFunctionTool(
+            name: "remember_about_user",
+            description: "Saves one lasting fact about the user (a preference, their role, an ongoing project) so you remember it in later conversations.",
+            parametersSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "fact": .object([
+                        "type": .string("string"),
+                        "description": .string("One short fact in the third person, e.g. \"prefers metric units\".")
+                    ])
+                ]),
+                "required": .array([.string("fact")])
             ])
         ),
         RealtimeFunctionTool(

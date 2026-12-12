@@ -373,6 +373,11 @@ final class TakeoverSession: ObservableObject {
             if (200..<300).contains(statusCode) {
                 return try TakeoverMessagesProtocol.parseResponse(responseData)
             }
+            // 402 = the plan's allowance is used up: open the paywall and end
+            // the session with a short message instead of the raw worker body.
+            if PlanController.shared.handleWorkerResponse(statusCode: statusCode, responseBody: responseData) {
+                throw TakeoverSessionError.planLimitReached
+            }
             let isTransientFailure = statusCode == 429 || statusCode >= 500
             if isTransientFailure && attemptNumber == 1 {
                 try await Task.sleep(for: Self.retryDelayAfterTransientFailure)
@@ -396,9 +401,12 @@ final class TakeoverSession: ObservableObject {
 enum TakeoverSessionError: LocalizedError {
     case invalidWorkerURL
     case requestFailed(statusCode: Int, message: String)
+    case planLimitReached
 
     var errorDescription: String? {
         switch self {
+        case .planLimitReached:
+            return "your plan's limit is reached. upgrade to keep going."
         case .invalidWorkerURL:
             return "the worker URL is not valid."
         case .requestFailed(let statusCode, let message):

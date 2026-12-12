@@ -191,6 +191,8 @@ final class AgentEdgeShelfWindowManager {
             backing: .buffered,
             defer: false
         )
+        // Follows "Show in screen recordings" (Settings → General).
+        HomeSettingsStore.shared.registerWindowForScreenRecordingVisibility(newShelfPanel)
         newShelfPanel.level = Self.edgeShelfWindowLevel
         newShelfPanel.isFloatingPanel = true
         newShelfPanel.becomesKeyOnlyIfNeeded = true

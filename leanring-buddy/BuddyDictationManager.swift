@@ -546,6 +546,9 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         self.activeTranscriptionSession = activeTranscriptionSession
         print("🎙️ BuddyDictationManager: provider ready, starting audio engine")
 
+        // Use the microphone picked in Settings → Microphone (no-op when it
+        // follows the system default); has to happen before the format is read.
+        MicrophoneDeviceProvider.pinSavedInputDevice(on: audioEngine)
         let inputNode = audioEngine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
 

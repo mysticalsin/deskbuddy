@@ -102,12 +102,32 @@ final class CompanionManager: ObservableObject {
     let localMCP = DeskbuddyLocalMCP()
     /// Composio-connected apps and the user's custom MCP connectors.
     let integrationsController = IntegrationsController()
-    private lazy var integrationsWindowManager = IntegrationsWindowManager(
-        integrationsController: integrationsController,
-        leadingSectionProvider: { [localMCP] in
-            AnyView(BrowserConnectionSettingsView(browserBridge: localMCP.bridge))
+
+    // MARK: - Home window, onboarding, routines and suggestions
+
+    /// The guided first run: permissions, sign-in, try push-to-talk.
+    let onboardingCoordinator = OnboardingCoordinator()
+    /// Scheduled background jobs ("every weekday at 9, …").
+    let routinesController = RoutinesController()
+    /// Once-a-day task suggestions, offered on the notch.
+    let proactiveSuggestionsController = ProactiveSuggestionsController()
+    /// The settings window ("Home"): created on first use, filled with the
+    /// pages other features provide.
+    private lazy var homeWindowManager: HomeWindowManager = {
+        let newHomeWindowManager = HomeWindowManager(
+            companionManager: self,
+            pageProviders: makeHomeSettingsPageProviders()
+        )
+        newHomeWindowManager.onPageShown = { shownPage in
+            ClickyAnalytics.trackSettingsOpened(page: shownPage.rawValue)
         }
-    )
+        return newHomeWindowManager
+    }()
+    private var p5Cancellables = Set<AnyCancellable>()
+    private var lastTrackedOnboardingStep: OnboardingStep?
+    /// The suggestion currently offered on the notch, if any.
+    private var proactiveSuggestionBeingOffered: ProactiveSuggestion?
+    private var cursorAnnouncementHideTask: Task<Void, Never>?
     /// Runs ```draw programs in a sandboxed JavaScriptCore context. Nil only if
     /// the bundled engine script is missing, in which case programs are skipped.
     private static let drawingProgramRunner = DrawingProgramRunner.loadingEngineFromBundle()
@@ -290,6 +310,7 @@ final class CompanionManager: ObservableObject {
         configureNotchChatAndDictation()
         configureRealtimeVoiceController()
         configureAgentJobs()
+        configureMemoryOnboardingAndBilling()
         bindNotchMirroring()
         // Eagerly touch the Claude API so its TLS warmup handshake completes
         // well before the onboarding demo fires at ~40s into the video.
@@ -333,17 +354,12 @@ final class CompanionManager: ObservableObject {
         isOverlayVisible = true
     }
 
-    /// Replays the onboarding experience from the "Watch Onboarding Again"
-    /// footer link. Same flow as triggerOnboarding but the cursor overlay
-    /// is already visible so we just restart the welcome animation and video.
+    /// Replays the welcome tour (panel footer, Settings → General). Steps that
+    /// are already done (granted permissions, signed in) are skipped.
     func replayOnboarding() {
         NotificationCenter.default.post(name: .clickyDismissPanel, object: nil)
         ClickyAnalytics.trackOnboardingReplayed()
-        startOnboardingMusic()
-        // Tear down any existing overlays and recreate with isFirstAppearance = true
-        overlayWindowManager.hasShownOverlayBefore = false
-        overlayWindowManager.showOverlay(onScreens: NSScreen.screens, companionManager: self)
-        isOverlayVisible = true
+        onboardingCoordinator.replayWelcomeTour()
     }
 
     private func stopOnboardingMusic() {
@@ -413,6 +429,8 @@ final class CompanionManager: ObservableObject {
         notchAndRealtimeCancellables.removeAll()
         takeoverSession.handBack(reason: "Deskbuddy is quitting")
         agentEdgeShelfWindowManager.stop()
+        routinesController.stop()
+        proactiveSuggestionsController.stop()
         localMCP.stop()
         screenDrawingController.clearAll()
         buddyDictationManager.cancelCurrentDictation()
@@ -666,6 +684,7 @@ final class CompanionManager: ObservableObject {
                         self?.lastTranscript = finalTranscript
                         print("🗣️ Companion received transcript: \(finalTranscript)")
                         ClickyAnalytics.trackUserMessageSent(transcript: finalTranscript)
+                        self?.notePushToTalkTranscriptForOnboarding(finalTranscript)
                         self?.sendTranscriptToClaudeWithScreenshot(transcript: finalTranscript)
                     }
                 )
@@ -727,13 +746,26 @@ final class CompanionManager: ObservableObject {
     """
 
     /// The classic engine's full system prompt: the companion persona plus the
-    /// capabilities it can use (drawing on screen, offering a takeover).
-    private static let classicCompanionSystemPrompt = [
-        companionVoiceResponseSystemPrompt,
-        ScreenDrawingController.modelDrawingInstructions,
-        TakeoverSession.modelTakeoverInstructions,
-        AgentJobsController.modelJobInstructions
-    ].joined(separator: "\n\n")
+    /// capabilities it can use (drawing on screen, offering a takeover, jobs,
+    /// routines) and, while memory is on, how to save facts and what is
+    /// already remembered. Built per request because memory changes.
+    private static func makeClassicCompanionSystemPrompt() -> String {
+        var promptSections = [
+            companionVoiceResponseSystemPrompt,
+            ScreenDrawingController.modelDrawingInstructions,
+            TakeoverSession.modelTakeoverInstructions,
+            AgentJobsController.modelJobInstructions,
+            RoutinesController.modelRoutineInstructions
+        ]
+        if UserMemoryStore.shared.isMemoryEnabled {
+            promptSections.append(UserMemoryTagParser.modelMemoryInstructions)
+            let rememberedFactsSection = UserMemoryStore.shared.promptSection()
+            if !rememberedFactsSection.isEmpty {
+                promptSections.append(rememberedFactsSection)
+            }
+        }
+        return promptSections.joined(separator: "\n\n")
+    }
 
     // MARK: - AI Response Pipeline
 
@@ -775,7 +807,7 @@ final class CompanionManager: ObservableObject {
 
                 let (fullResponseText, _) = try await claudeAPI.analyzeImageStreaming(
                     images: labeledImages,
-                    systemPrompt: Self.classicCompanionSystemPrompt,
+                    systemPrompt: Self.makeClassicCompanionSystemPrompt(),
                     conversationHistory: historyForAPI,
                     userPrompt: transcript,
                     onTextChunk: { [weak self] accumulatedResponseText in
@@ -783,8 +815,10 @@ final class CompanionManager: ObservableObject {
                         // shows the reply as it streams, minus any pointing tag.
                         let liveSpokenText = DrawingProgramExtractor.liveSpokenText(fromStreamingResponse: accumulatedResponseText)
                         let liveSpokenTextWithoutTakeoverTags = TakeoverTagParser.parse(liveSpokenText).textWithoutTakeoverTags
+                        let liveSpokenTextWithoutJobTags = AgentJobTagParser.parse(liveSpokenTextWithoutTakeoverTags).spokenText
+                        // Also hides a [REMEMBER:…] tag that has only partly arrived.
                         self?.notchViewModel.assistantResponseText =
-                            AgentJobTagParser.parse(liveSpokenTextWithoutTakeoverTags).spokenText
+                            UserMemoryTagParser.liveSpokenText(fromStreamingResponse: liveSpokenTextWithoutJobTags)
                     }
                 )
 
@@ -803,7 +837,13 @@ final class CompanionManager: ObservableObject {
 
                 // [JOB:<task>] tags hand longer work to the background agent
                 // runner; the job gets the cursor screen's screenshot as context.
-                let agentJobTagParseResult = AgentJobTagParser.parse(takeoverTagParseResult.textWithoutTakeoverTags)
+                // [REMEMBER:<fact>] tags are saved (when memory is on) and never spoken.
+                let memoryTagParseResult = UserMemoryTagParser.parse(takeoverTagParseResult.textWithoutTakeoverTags)
+                for factToRemember in memoryTagParseResult.factsToRemember {
+                    UserMemoryStore.shared.add(factToRemember)
+                }
+
+                let agentJobTagParseResult = AgentJobTagParser.parse(memoryTagParseResult.spokenText)
                 let responseTextWithoutTakeoverTag = agentJobTagParseResult.spokenText
                 let cursorScreenCaptureForJobs = screenCaptures.first(where: { $0.isCursorScreen }) ?? screenCaptures.first
                 for jobTaskDescription in agentJobTagParseResult.jobTaskDescriptions {
@@ -908,6 +948,9 @@ final class CompanionManager: ObservableObject {
                 }
             } catch is CancellationError {
                 // User spoke again — response was interrupted
+            } catch let planLimitError as NSError where planLimitError.domain == "ClaudeAPI" && planLimitError.code == ClaudeAPI.planLimitReachedErrorCode {
+                // The paywall is already open; say it short instead of blaming the worker.
+                notchViewModel.showTransientMessage("You've reached your plan's limit. Upgrade to keep going.", duration: 5)
             } catch {
                 ClickyAnalytics.trackResponseError(error: error.localizedDescription)
                 print("⚠️ Companion response error: \(error)")
@@ -982,6 +1025,8 @@ final class CompanionManager: ObservableObject {
         isNotchCurrentlyShown = shouldShowNotch
         if shouldShowNotch {
             notchWindowManager.showOnAllScreens()
+            // A suggestion left unanswered since the last run is offered now.
+            offerNextProactiveSuggestion()
         } else {
             notchWindowManager.hide()
         }
@@ -1168,6 +1213,20 @@ final class CompanionManager: ObservableObject {
             return "Started. It will show up on the shelf at the right edge of the screen."
         }
 
+        realtimeVoiceController.memoryPromptSectionProvider = {
+            UserMemoryStore.shared.promptSection()
+        }
+        realtimeVoiceController.voiceSpeedProvider = {
+            HomeSettingsStore.shared.voiceSpeed
+        }
+        realtimeVoiceController.onRememberFact = { factToRemember in
+            switch UserMemoryStore.shared.add(factToRemember) {
+            case .added, .duplicate: return "saved"
+            case .memoryDisabled: return "memory is turned off in settings, so nothing was saved"
+            case .empty, .tooLong: return "error: the fact was empty or too long"
+            }
+        }
+
         realtimeVoiceController.onOfferScreenTakeover = { [weak self] offeredTask in
             self?.takeoverSession.offer(task: offeredTask)
             return "A consent card is on screen. Tell the user to press Allow if they want you to do it; you will hear the outcome."
@@ -1188,12 +1247,13 @@ final class CompanionManager: ObservableObject {
             return workerRequest.allHTTPHeaderFields ?? [:]
         }
         agentJobsController.onJobFinished = { [weak self] finishedJob in
-            self?.notchViewModel.showTransientMessage("Job finished: \(finishedJob.title)", duration: 4)
+            self?.handleJobFinished(finishedJob)
         }
         agentJobsController.onQuestionAsked = { [weak self] askingJob, questionText in
             self?.notchViewModel.showTransientMessage("\(askingJob.title) asks: \(questionText)", duration: 6)
         }
         configureIntegrationsAndLocalMCP()
+        configureRoutinesAndProactiveSuggestions()
         agentEdgeShelfWindowManager.start()
     }
 
@@ -1222,7 +1282,11 @@ final class CompanionManager: ObservableObject {
             self?.localMCP.turnEnded(jobID: jobID)
         }
         localMCP.onOpenAppRequested = { [weak self] in
-            self?.showIntegrationsWindow()
+            self?.showSettings(page: .integrations, anchor: "browser")
+        }
+        // The routines_* tools every job's local endpoint offers.
+        localMCP.routineToolDefinitionsProvider = { [routinesController] in
+            routinesController.localMCPToolDefinitions()
         }
         Task { [weak self] in
             guard let self else { return }
@@ -1230,16 +1294,34 @@ final class CompanionManager: ObservableObject {
         }
     }
 
-    /// Opens the Integrations window (connected apps, custom MCP connectors
-    /// and the browser connection). Also the target of `deskbuddy://settings/…`.
+    /// Opens the Integrations page of the Home window (connected apps,
+    /// custom MCP connectors and the browser connection).
     func showIntegrationsWindow() {
-        integrationsWindowManager.showIntegrationsWindow()
+        showSettings(page: .integrations)
     }
 
     private func startBackgroundJob(taskDescription: String, screenshotJPEG: Data?) {
         Task {
-            await agentJobsController.startJob(prompt: taskDescription, screenshotJPEG: screenshotJPEG)
+            await startTrackedJob(prompt: taskDescription, screenshotJPEG: screenshotJPEG, source: "voice")
         }
+    }
+
+    /// Starts a job and does the bookkeeping around it: analytics (the
+    /// source only, never the task text) and, for routines, the "started"
+    /// announcement. A job started by voice was already announced by the
+    /// companion's own reply.
+    @discardableResult
+    private func startTrackedJob(prompt: String, screenshotJPEG: Data? = nil, source: String) async -> AgentJob? {
+        let startedJob = await agentJobsController.startJob(prompt: prompt, screenshotJPEG: screenshotJPEG)
+        guard let startedJob else { return nil }
+        ClickyAnalytics.trackJobStarted(source: source)
+        if source == "routine" {
+            announceJobEvent(
+                cursorText: String(localized: "Routine started: \(startedJob.title)"),
+                spokenSentence: String(localized: "Starting a routine: \(startedJob.title).")
+            )
+        }
+        return startedJob
     }
 
     /// Tells the user how a takeover ended, through whichever engine is active.
@@ -1347,6 +1429,7 @@ final class CompanionManager: ObservableObject {
             .sink { [weak self] latestUserTranscript in
                 guard let self, self.voiceEngine == .realtime, !latestUserTranscript.isEmpty else { return }
                 self.notchViewModel.userTranscriptText = latestUserTranscript
+                self.notePushToTalkTranscriptForOnboarding(latestUserTranscript)
             }
             .store(in: &notchAndRealtimeCancellables)
 
@@ -1701,6 +1784,305 @@ final class CompanionManager: ObservableObject {
             } catch {
                 print("⚠️ Onboarding demo error: \(error)")
             }
+        }
+    }
+
+    // MARK: - Settings window (Home)
+
+    /// Opens the Home window, on `page` when given. `anchor` is a sub-section
+    /// for pages that understand one (for example `browser` on Integrations).
+    func showSettings(page: HomeSettingsPage? = nil, anchor: String? = nil) {
+        homeWindowManager.show(page: page, anchor: anchor)
+    }
+
+    /// Handles `deskbuddy://settings[/<page>[/<anchor>]]`. Returns false for
+    /// any other URL.
+    @discardableResult
+    func handleSettingsDeepLink(_ settingsURL: URL) -> Bool {
+        homeWindowManager.show(deepLinkURL: settingsURL)
+    }
+
+    /// The pages other features build for the Home window. Each is created
+    /// when its page is shown.
+    private func makeHomeSettingsPageProviders() -> HomeSettingsPageProviders {
+        HomeSettingsPageProviders(
+            account: {
+                AnyView(AccountSettingsPage(planController: PlanController.shared, authManager: AuthManager.shared))
+            },
+            billing: {
+                AnyView(BillingSettingsPage(planController: PlanController.shared, authManager: AuthManager.shared))
+            },
+            referral: {
+                AnyView(ReferralSettingsPage(planController: PlanController.shared, authManager: AuthManager.shared))
+            },
+            routines: { [routinesController] in
+                AnyView(RoutinesSettingsPage(routinesController: routinesController))
+            },
+            memory: {
+                AnyView(MemorySettingsPage(memoryStore: UserMemoryStore.shared))
+            },
+            integrations: { [integrationsController, localMCP] in
+                AnyView(
+                    IntegrationsSettingsView(
+                        integrationsController: integrationsController,
+                        leadingSection: AnyView(BrowserConnectionSettingsView(browserBridge: localMCP.bridge))
+                    )
+                    .onAppear {
+                        Task { await integrationsController.refresh() }
+                    }
+                )
+            },
+            agentPermissions: {
+                AnyView(AgentPermissionsInspectorView())
+            }
+        )
+    }
+
+    // MARK: - Onboarding, billing and analytics wiring
+
+    private func configureMemoryOnboardingAndBilling() {
+        onboardingCoordinator.onFinished = { [weak self] in
+            self?.guidedOnboardingDidFinish()
+        }
+        // The "try it" step needs the cursor on screen so the user sees the waveform.
+        onboardingCoordinator.onTryPushToTalkRequested = { [weak self] in
+            self?.showCursorOverlayIfEnabled()
+        }
+        onboardingCoordinator.$flowState
+            .map(\.currentStep)
+            .dropFirst()
+            .sink { [weak self] visibleOnboardingStep in
+                guard let self, visibleOnboardingStep != self.lastTrackedOnboardingStep else { return }
+                self.lastTrackedOnboardingStep = visibleOnboardingStep
+                ClickyAnalytics.trackOnboardingStep(step: visibleOnboardingStep.persistenceIdentifier)
+            }
+            .store(in: &p5Cancellables)
+
+        PlanController.shared.onOpenBillingSettingsRequested = { [weak self] in
+            self?.showSettings(page: .billing)
+        }
+        PlanController.shared.$isPaywallPresented
+            .removeDuplicates()
+            .filter { $0 }
+            .sink { _ in
+                let paywallReason = PlanController.shared.paywallPaymentRequiredResponse == nil ? "upgrade" : "limit_reached"
+                ClickyAnalytics.trackPaywallShown(reason: paywallReason)
+            }
+            .store(in: &p5Cancellables)
+
+        // An integration counts as connected when it turns up connected while
+        // a connect flow is waiting for it (the first load of the list doesn't count).
+        var connectedToolkitsAtLastSnapshot: Set<String>?
+        integrationsController.$integrations
+            .sink { [weak self] latestIntegrations in
+                guard let self else { return }
+                let connectedToolkitsNow = Set(latestIntegrations.filter(\.connected).map(\.toolkit))
+                if let previousConnectedToolkits = connectedToolkitsAtLastSnapshot,
+                   self.integrationsController.connectingToolkit != nil {
+                    for newlyConnectedToolkit in connectedToolkitsNow.subtracting(previousConnectedToolkits) {
+                        ClickyAnalytics.trackIntegrationConnected(toolkit: newlyConnectedToolkit)
+                    }
+                }
+                connectedToolkitsAtLastSnapshot = connectedToolkitsNow
+            }
+            .store(in: &p5Cancellables)
+        localMCP.bridge.$isExtensionConnected
+            .removeDuplicates()
+            .filter { $0 }
+            .sink { _ in
+                ClickyAnalytics.trackBrowserConnected()
+            }
+            .store(in: &p5Cancellables)
+    }
+
+    /// Runs the guided first run (permissions, sign-in, try push-to-talk).
+    /// Called at launch when `onboardingCoordinator.needsOnboarding`.
+    func beginGuidedOnboarding() {
+        lastTrackedOnboardingStep = nil
+        onboardingCoordinator.start()
+    }
+
+    /// The tour is finished and already saved as completed: bring up the
+    /// notch and the cursor, like a launch of an onboarded app.
+    private func guidedOnboardingDidFinish() {
+        hasCompletedOnboarding = true
+        refreshAllPermissions()
+        refreshNotchVisibility()
+        showCursorOverlayIfEnabled()
+        connectRealtimeVoiceIfAlwaysOn()
+    }
+
+    private func showCursorOverlayIfEnabled() {
+        guard isClickyCursorEnabled, allPermissionsGranted, !isOverlayVisible else { return }
+        overlayWindowManager.hasShownOverlayBefore = true
+        overlayWindowManager.showOverlay(onScreens: NSScreen.screens, companionManager: self)
+        isOverlayVisible = true
+    }
+
+    /// The first spoken turn finishes the "try push-to-talk" step.
+    private func notePushToTalkTranscriptForOnboarding(_ transcript: String) {
+        guard onboardingCoordinator.isOnboardingWindowVisible,
+              !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        onboardingCoordinator.pushToTalkSucceeded()
+    }
+
+    // MARK: - Routines, job events and proactive suggestions
+
+    private func configureRoutinesAndProactiveSuggestions() {
+        routinesController.startJobHandler = { [weak self] routinePrompt in
+            await self?.startTrackedJob(prompt: routinePrompt, source: "routine")
+        }
+        routinesController.jobLookup = { [weak self] jobID in
+            self?.agentJobsController.job(withID: jobID)
+        }
+
+        proactiveSuggestionsController.startJobHandler = { [weak self] suggestionPrompt in
+            await self?.startTrackedJob(prompt: suggestionPrompt, source: "suggestion")
+        }
+        proactiveSuggestionsController.jobLookup = { [weak self] jobID in
+            self?.agentJobsController.job(withID: jobID)
+        }
+        proactiveSuggestionsController.onSuggestionsReady = { [weak self] _ in
+            self?.offerNextProactiveSuggestion()
+        }
+        notchViewModel.onSuggestionOfferAnswered = { [weak self] wasAccepted in
+            self?.proactiveSuggestionOfferWasAnswered(accepted: wasAccepted)
+        }
+
+        routinesController.start()
+        proactiveSuggestionsController.start()
+    }
+
+    /// One place for everything that happens when a job ends: analytics,
+    /// routine and suggestion bookkeeping, the paywall for a plan limit hit
+    /// inside the harness, the notch message and the announcements.
+    private func handleJobFinished(_ finishedJob: AgentJob) {
+        ClickyAnalytics.trackJobFinished(status: finishedJob.status.rawValue)
+
+        // Asked before the controllers clear their job ids.
+        let wasRoutineRun = routinesController.routines.contains { $0.activeJobID == finishedJob.id }
+        let wasSuggestionSweep = proactiveSuggestionsController.isSweepJob(jobID: finishedJob.id)
+        routinesController.jobFinished(finishedJob)
+        proactiveSuggestionsController.jobFinished(finishedJob)
+        if wasRoutineRun {
+            ClickyAnalytics.trackRoutineRan(succeeded: finishedJob.status == .done)
+        }
+
+        if finishedJob.status == .failed, Self.isPlanLimitFailure(finishedJob.errorMessage) {
+            PlanController.shared.presentPaywall()
+        }
+
+        // The daily suggestion sweep is background housekeeping, not news.
+        guard !wasSuggestionSweep else { return }
+        notchViewModel.showTransientMessage("Job finished: \(finishedJob.title)", duration: 4)
+        switch finishedJob.status {
+        case .done:
+            announceJobEvent(
+                cursorText: String(localized: "Done: \(finishedJob.title)"),
+                spokenSentence: String(localized: "Your job is done: \(finishedJob.title).")
+            )
+        case .failed:
+            announceJobEvent(
+                cursorText: String(localized: "Failed: \(finishedJob.title)"),
+                spokenSentence: String(localized: "A job failed: \(finishedJob.title).")
+            )
+        case .queued, .running, .waitingForAnswer, .cancelled:
+            break
+        }
+    }
+
+    /// A job that failed inside the harness carries the worker's 402 text
+    /// (the same error the app's own calls turn into the paywall).
+    private static func isPlanLimitFailure(_ failureText: String?) -> Bool {
+        guard let lowercasedFailureText = failureText?.lowercased() else { return false }
+        if lowercasedFailureText.contains("used all of your included") { return true }
+        return lowercasedFailureText.contains("402")
+            && (lowercasedFailureText.contains("credit") || lowercasedFailureText.contains("upgrade"))
+    }
+
+    /// "Speak when a job starts or finishes" and "Show updates beside the
+    /// cursor" (Settings → Agents).
+    private func announceJobEvent(cursorText: String, spokenSentence: String) {
+        let settingsStore = HomeSettingsStore.shared
+        if settingsStore.isAgentCursorTextAnnouncementsEnabled {
+            showCursorAnnouncement(cursorText)
+        }
+        if settingsStore.isAgentVoiceAnnouncementsEnabled {
+            speakAnnouncement(spokenSentence)
+        }
+    }
+
+    /// A short bubble beside the cursor, reusing the one the onboarding
+    /// prompt uses. Fades out on its own.
+    private func showCursorAnnouncement(_ announcementText: String) {
+        // The bubble is showing with no announcement task, so onboarding owns it: stay quiet.
+        let isOnboardingPromptShowing = showOnboardingPrompt && cursorAnnouncementHideTask == nil
+        if isOnboardingPromptShowing { return }
+        cursorAnnouncementHideTask?.cancel()
+        onboardingPromptText = announcementText
+        showOnboardingPrompt = true
+        withAnimation(.easeIn(duration: 0.3)) {
+            onboardingPromptOpacity = 1.0
+        }
+        cursorAnnouncementHideTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled, let self else { return }
+            // Onboarding may have replaced the text meanwhile; leave its prompt alone.
+            guard self.onboardingPromptText == announcementText else {
+                self.cursorAnnouncementHideTask = nil
+                return
+            }
+            withAnimation(.easeOut(duration: 0.3)) {
+                self.onboardingPromptOpacity = 0.0
+            }
+            try? await Task.sleep(for: .seconds(0.35))
+            guard !Task.isCancelled else { return }
+            self.showOnboardingPrompt = false
+            self.onboardingPromptText = ""
+            self.cursorAnnouncementHideTask = nil
+        }
+    }
+
+    /// Never talks over a conversation, and stays quiet when the Mac is muted.
+    /// With the realtime engine the model says it in its own voice (a second
+    /// voice would be picked up by an always-on microphone).
+    private func speakAnnouncement(_ announcementSentence: String) {
+        guard voiceState == .idle, !SystemOutputMuteController.isDefaultOutputMuted() else { return }
+        switch voiceEngine {
+        case .realtime:
+            if realtimeVoiceController.state == .listening {
+                realtimeVoiceController.submitTextTurn("(Job update, tell me briefly:) \(announcementSentence)")
+            }
+        case .classic:
+            Task {
+                try? await elevenLabsTTSClient.speakText(announcementSentence)
+            }
+        }
+    }
+
+    /// Shows the next unanswered suggestion on the notch, one at a time.
+    private func offerNextProactiveSuggestion() {
+        guard proactiveSuggestionBeingOffered == nil,
+              isNotchCurrentlyShown,
+              let nextSuggestion = proactiveSuggestionsController.suggestions.first else { return }
+        proactiveSuggestionBeingOffered = nextSuggestion
+        notchViewModel.showSuggestionOffer(title: nextSuggestion.title)
+    }
+
+    private func proactiveSuggestionOfferWasAnswered(accepted wasAccepted: Bool) {
+        guard let answeredSuggestion = proactiveSuggestionBeingOffered else { return }
+        proactiveSuggestionBeingOffered = nil
+        if wasAccepted {
+            Task {
+                await proactiveSuggestionsController.accept(answeredSuggestion)
+            }
+        } else {
+            proactiveSuggestionsController.dismiss(answeredSuggestion)
+        }
+        // Give the notch a moment to fold before the next one.
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.5))
+            self?.offerNextProactiveSuggestion()
         }
     }
 }
