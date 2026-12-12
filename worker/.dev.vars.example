@@ -9,3 +9,13 @@ OPENAI_API_KEY=
 REALTIME_MODEL=
 # Optional: Composio project key for app integrations (/agent/integrations*, /agent/composio/*).
 COMPOSIO_API_KEY=
+# Optional: Stripe billing (billing.ts). Without STRIPE_SECRET_KEY everyone is on Free
+# and /billing/checkout + /billing/portal return 503.
+STRIPE_SECRET_KEY=
+STRIPE_WEBHOOK_SECRET=
+STRIPE_PRICE_PRO=
+STRIPE_PRICE_MAX=
+# Optional: where Stripe returns the browser (defaults to this worker's /billing/return).
+BILLING_RETURN_URL=
+# Optional: Supabase service role key for POST /me/account/delete (503 without it; also needs SUPABASE_URL).
+SUPABASE_SERVICE_ROLE_KEY=

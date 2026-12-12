@@ -18,8 +18,9 @@
 import { authorizeRequest } from "./auth";
 import { handleAgentProxyRequest, isAgentProxyPath } from "./agentProxy";
 import { handleIntegrationsRequest, isIntegrationsGetRoute, isIntegrationsPath } from "./integrations";
+import { handleBillingRequest, handlePublicBillingRequest, isBillingGetRoute, isBillingPath, meterWorkerRequest, type BillingEnv } from "./billing";
 
-interface Env {
+interface Env extends BillingEnv {
   APP_TOKEN: string;
   ANTHROPIC_API_KEY: string;
   ELEVENLABS_API_KEY: string;
@@ -50,6 +51,26 @@ function constantTimeEqual(left: string, right: string): boolean {
   return difference === 0;
 }
 
+/**
+ * Meters one credit for signed-in users (Supabase JWT `sub`, resolved inside billing.ts) on /chat,
+ * /realtime/session and the agent model proxy (/agent/anthropic, /agent/openai). Those also enforce the free allowance
+ * and return the 402 to send before any upstream call; /chat is metered but never blocked.
+ * Requests authorized only by the app token (no user) stay unmetered, as before. Metering must
+ * never break a request: a missing KV binding is a no-op and any KV error is logged and ignored.
+ */
+async function meterIfMetered(request: Request, env: Env, pathname: string): Promise<Response | null> {
+  const isChat = pathname === "/chat";
+  // Only model calls are metered: the agent LLM proxy, not integrations or Composio MCP tool calls.
+  const isGated = pathname === "/realtime/session" || isAgentProxyPath(pathname);
+  if (!isChat && !isGated) return null;
+  try {
+    return await meterWorkerRequest(request, env, { enforceAllowance: isGated });
+  } catch (error) {
+    console.error(`[${pathname}] Metering failed, continuing unmetered:`, error);
+    return null;
+  }
+}
+
 function jsonError(message: string, status: number): Response {
   return new Response(JSON.stringify({ error: message }), {
     status,
@@ -61,7 +82,14 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
-    if (request.method !== "POST" && !isIntegrationsGetRoute(request.method, url.pathname)) {
+    // Stripe webhook (authenticated by its Stripe-Signature HMAC) and the checkout return page:
+    // neither caller can send the app token or a Supabase JWT, so they run before authorizeRequest.
+    const publicBillingResponse = await handlePublicBillingRequest(request, env);
+    if (publicBillingResponse) {
+      return publicBillingResponse;
+    }
+
+    if (request.method !== "POST" && !isIntegrationsGetRoute(request.method, url.pathname) && !isBillingGetRoute(request.method, url.pathname)) {
       return new Response("Method not allowed", { status: 405 });
     }
 
@@ -69,6 +97,11 @@ export default {
     const authorizationFailureResponse = await authorizeRequest(request, env);
     if (authorizationFailureResponse) {
       return authorizationFailureResponse;
+    }
+
+    const meteringResponse = await meterIfMetered(request, env, url.pathname);
+    if (meteringResponse) {
+      return meteringResponse;
     }
 
     try {
@@ -100,6 +133,11 @@ export default {
       // Composio-backed app integrations and the per-user MCP proxy (see integrations.ts).
       if (isIntegrationsPath(url.pathname)) {
         return await handleIntegrationsRequest(request, env);
+      }
+
+      // Plan, Stripe checkout/portal, referrals and account deletion (see billing.ts).
+      if (isBillingPath(url.pathname)) {
+        return await handleBillingRequest(request, env);
       }
     } catch (error) {
       console.error(`[${url.pathname}] Unhandled error:`, error);
