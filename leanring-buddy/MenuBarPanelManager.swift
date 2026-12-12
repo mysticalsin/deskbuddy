@@ -159,6 +159,8 @@ final class MenuBarPanelManager: NSObject {
             defer: false
         )
 
+        // Follows "Show in screen recordings" (Settings → General).
+        HomeSettingsStore.shared.registerWindowForScreenRecordingVisibility(menuBarPanel)
         menuBarPanel.isFloatingPanel = true
         menuBarPanel.level = .floating
         menuBarPanel.isOpaque = false

@@ -208,6 +208,8 @@ final class NotchWindowManager {
             backing: .buffered,
             defer: false
         )
+        // Follows "Show in screen recordings" (Settings → General).
+        HomeSettingsStore.shared.registerWindowForScreenRecordingVisibility(notchPanel)
         notchPanel.level = Self.notchWindowLevel
         notchPanel.isFloatingPanel = true
         notchPanel.isOpaque = false

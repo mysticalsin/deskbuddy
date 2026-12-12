@@ -6,3 +6,13 @@ compatibility_date = "2024-01-01"
 # Public ElevenLabs premade voice ("Rachel"). Override with your own voice ID
 # here or via `wrangler secret put ELEVENLABS_VOICE_ID`.
 ELEVENLABS_VOICE_ID = "21m00Tcm4TlvDq8ikWAM"
+
+# Plan, usage and referral records for billing.ts (P5 §3). Create the namespace with
+# `npx wrangler kv namespace create DESKBUDDY_STATE` and paste its id below; until
+# then the placeholder makes `wrangler deploy` fail loudly instead of guessing.
+# Billing secrets: `npx wrangler secret put STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`,
+# `SUPABASE_SERVICE_ROLE_KEY`. Stripe price ids go in [vars] (STRIPE_PRICE_PRO,
+# STRIPE_PRICE_MAX) or as secrets; without Stripe config every user is on Free.
+[[kv_namespaces]]
+binding = "DESKBUDDY_STATE"
+id = "REPLACE_WITH_DESKBUDDY_STATE_KV_NAMESPACE_ID"

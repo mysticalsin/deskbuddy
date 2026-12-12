@@ -1,0 +1,8 @@
+leanring-buddy/Routines/RoutineModel.swift
+leanring-buddy/LocalMCP/LocalMCPRoutineTools.swift
+leanring-buddy/LocalMCP/LocalMCPJSONValue.swift
+leanring-buddy/LocalMCP/LocalMCPHTTP.swift
+leanring-buddy/LocalMCP/LocalMCPProtocol.swift
+leanring-buddy/Proactive/ProactiveSuggestionsLogic.swift
+leanring-buddy/Agents/AgentJobState.swift
+leanring-buddy/Agents/AgentHarnessProtocol.swift

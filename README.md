@@ -7,12 +7,14 @@ It is built on [farzaa/clicky](https://github.com/farzaa/clicky) (MIT, upstream 
 ## Status
 | Phase | Scope | State |
 |---|---|---|
-| P0 | Base import, rebrand, own worker (token auth), vendor IDs removed | code done; needs your signing team + keys to run |
-| P1 | Notch UI + OpenAI Realtime voice | todo |
-| P2 | Dictation + on-screen drawing engine | todo |
-| P3 | Auth + background agent harness | todo |
-| P4 | Integrations (Composio, MCP) + browser extension | todo |
-| P5 | Settings, onboarding, billing, routines, L10n, updates | todo |
+| P0 | Base import, rebrand, own worker (token auth), vendor IDs removed | built, tested |
+| P1 | Notch UI + OpenAI Realtime voice | built, tested |
+| P2 | Dictation + on-screen drawing engine | built, tested |
+| P3 | Auth + background agent harness | built, tested |
+| P4 | Integrations (Composio, MCP) + browser extension | built, tested |
+| P5 | Settings, onboarding, billing, routines, memory, updates, 18-language L10n | built, tested |
+
+"Built, tested" means the app compiles and every logic, worker, harness and extension suite passes. Running it end to end still needs your signing team and the API keys and accounts listed in the master plan.
 
 See [`docs/reverse-engineering/MASTER_PLAN.md`](docs/reverse-engineering/MASTER_PLAN.md).
 

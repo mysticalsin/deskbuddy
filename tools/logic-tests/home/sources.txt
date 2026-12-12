@@ -1,0 +1,5 @@
+leanring-buddy/Dictation/DictationShortcut.swift
+leanring-buddy/Home/HomeSettingsCatalog.swift
+leanring-buddy/Home/DeskbuddySettingsKeys.swift
+leanring-buddy/Home/HomeShortcutLabels.swift
+leanring-buddy/Home/MicrophoneDeviceCatalog.swift

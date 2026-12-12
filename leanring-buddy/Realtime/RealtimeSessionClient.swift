@@ -30,6 +30,7 @@ final class RealtimeSessionClient {
         case workerRequestFailed(statusCode: Int, responseBody: String)
         case invalidWorkerResponse
         case invalidRealtimeURL
+        case planLimitReached
 
         var errorDescription: String? {
             switch self {
@@ -39,6 +40,8 @@ final class RealtimeSessionClient {
                 return "The worker returned an unexpected voice session response."
             case .invalidRealtimeURL:
                 return "Couldn't build the realtime connection URL."
+            case .planLimitReached:
+                return "Plan limit reached. Upgrade to keep talking."
             }
         }
     }
@@ -76,6 +79,11 @@ final class RealtimeSessionClient {
             throw SessionClientError.invalidWorkerResponse
         }
         guard (200..<300).contains(httpResponse.statusCode) else {
+            // 402 = the plan's allowance is used up: open the paywall and
+            // fail with a short message instead of the raw worker body.
+            if PlanController.shared.handleWorkerResponse(statusCode: httpResponse.statusCode, responseBody: responseData) {
+                throw SessionClientError.planLimitReached
+            }
             throw SessionClientError.workerRequestFailed(
                 statusCode: httpResponse.statusCode,
                 responseBody: String(decoding: responseData, as: UTF8.self)

@@ -1,0 +1,4 @@
+leanring-buddy/Diagnostics/PrivacyRedaction.swift
+leanring-buddy/Diagnostics/DiagnosticsSettingsSnapshot.swift
+leanring-buddy/Diagnostics/DiagnosticsReport.swift
+leanring-buddy/Updates/UpdateFeedConfiguration.swift

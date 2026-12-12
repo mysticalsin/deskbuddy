@@ -43,6 +43,13 @@ final class AgentJobsController: ObservableObject {
     Confirm with the user before deleting or overwriting their files, sending anything, or spending money.
     """
 
+    /// The harness instructions plus what Deskbuddy remembers about the user
+    /// (empty when memory is off), so a job can personalise its work.
+    private static func harnessInstructionsIncludingMemory() -> String {
+        let memoryPromptSection = UserMemoryStore.shared.promptSection()
+        return memoryPromptSection.isEmpty ? harnessJobInstructions : harnessJobInstructions + "\n\n" + memoryPromptSection
+    }
+
     @Published private(set) var jobs: [AgentJob] = []
     /// Set when the harness can't start (not installed, crashed on launch).
     @Published private(set) var harnessErrorMessage: String?
@@ -75,8 +82,10 @@ final class AgentJobsController: ObservableObject {
     private var eventFollowingTasks: [String: Task<Void, Never>] = [:]
     private var pendingSaveTask: Task<Void, Never>?
 
+    /// Where new jobs are created: the folder chosen in Settings → Agents
+    /// (falls back to the default projects folder when it is unset or gone).
     static var projectsDirectoryURL: URL {
-        AgentHarnessProcess.deskbuddyApplicationSupportURL.appendingPathComponent("projects", isDirectory: true)
+        HomeSettingsStore.shared.resolvedAgentWorkingDirectoryURL
     }
 
     /// `harnessProcess` is optional rather than defaulted because default
@@ -282,7 +291,7 @@ final class AgentJobsController: ObservableObject {
             images: imageDataURLs,
             workspace: existingJob.workspaceURL.path,
             model: (configuredModel?.isEmpty == false ? configuredModel : nil) ?? Self.defaultHarnessModel,
-            instructions: Self.harnessJobInstructions,
+            instructions: Self.harnessInstructionsIncludingMemory(),
             mcp: mcpServersForTurn.isEmpty ? nil : mcpServersForTurn,
             worker: AgentHarnessWorkerConfiguration(
                 base: AppBundleConfiguration.workerBaseURL,

@@ -65,6 +65,9 @@ final class ElevenLabsTTSClient {
 
         let player = try AVAudioPlayer(data: data)
         self.audioPlayer = player
+        // "Speech speed" setting. Rate has to be enabled before playback starts.
+        player.enableRate = true
+        player.rate = Float(HomeSettingsStore.shared.voiceSpeed)
         player.play()
         print("🔊 ElevenLabs TTS: playing \(data.count / 1024)KB audio")
     }

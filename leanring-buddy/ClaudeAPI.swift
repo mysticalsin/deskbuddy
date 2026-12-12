@@ -36,6 +36,18 @@ class ClaudeAPI {
         warmUpTLSConnectionIfNeeded()
     }
 
+    /// Error code CompanionManager recognises so a plan limit is announced as
+    /// a limit (the paywall is already open) instead of as a broken worker.
+    static let planLimitReachedErrorCode = 402
+
+    private static var planLimitReachedError: NSError {
+        NSError(
+            domain: "ClaudeAPI",
+            code: planLimitReachedErrorCode,
+            userInfo: [NSLocalizedDescriptionKey: "Plan limit reached. Upgrade to keep going."]
+        )
+    }
+
     private func makeAPIRequest() -> URLRequest {
         var request = URLRequest(url: apiURL)
         request.httpMethod = "POST"
@@ -171,6 +183,11 @@ class ClaudeAPI {
                 errorBodyChunks.append(line)
             }
             let errorBody = errorBodyChunks.joined(separator: "\n")
+            // The worker answers 402 when the plan's allowance is used up:
+            // open the paywall and fail with a short, speakable message.
+            if PlanController.shared.handleWorkerResponse(statusCode: httpResponse.statusCode, responseBody: Data(errorBody.utf8)) {
+                throw Self.planLimitReachedError
+            }
             throw NSError(
                 domain: "ClaudeAPI",
                 code: httpResponse.statusCode,
@@ -268,6 +285,10 @@ class ClaudeAPI {
         guard let httpResponse = response as? HTTPURLResponse,
               (200...299).contains(httpResponse.statusCode) else {
             let responseString = String(data: data, encoding: .utf8) ?? "Unknown error"
+            if let failedResponse = response as? HTTPURLResponse,
+               PlanController.shared.handleWorkerResponse(statusCode: failedResponse.statusCode, responseBody: data) {
+                throw Self.planLimitReachedError
+            }
             throw NSError(
                 domain: "ClaudeAPI",
                 code: (response as? HTTPURLResponse)?.statusCode ?? -1,

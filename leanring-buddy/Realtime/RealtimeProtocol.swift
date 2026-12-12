@@ -93,6 +93,9 @@ nonisolated struct RealtimeSessionConfiguration: Equatable, Sendable {
     /// Model used to transcribe the user's audio (nil disables input transcription).
     var inputTranscriptionModel: String?
     var tools: [RealtimeFunctionTool]
+    /// Playback speed of the assistant's voice (the "Speech speed" setting).
+    /// Nil or 1.0 leaves the server default.
+    var voiceSpeed: Double? = nil
 }
 
 // MARK: - Conversation items
@@ -182,6 +185,14 @@ nonisolated enum RealtimeClientEvent: Equatable, Sendable {
             audioInputObject["transcription"] = .object(["model": .string(inputTranscriptionModel)])
         }
 
+        var audioOutputObject: [String: RealtimeJSONValue] = [
+            "format": pcmFormat,
+            "voice": .string(sessionConfiguration.voice)
+        ]
+        if let voiceSpeed = sessionConfiguration.voiceSpeed, voiceSpeed != 1.0 {
+            audioOutputObject["speed"] = .number(voiceSpeed)
+        }
+
         let toolValues: [RealtimeJSONValue] = sessionConfiguration.tools.map { functionTool in
             .object([
                 "type": .string("function"),
@@ -197,10 +208,7 @@ nonisolated enum RealtimeClientEvent: Equatable, Sendable {
             "output_modalities": .array([.string("audio")]),
             "audio": .object([
                 "input": .object(audioInputObject),
-                "output": .object([
-                    "format": pcmFormat,
-                    "voice": .string(sessionConfiguration.voice)
-                ])
+                "output": .object(audioOutputObject)
             ]),
             "tools": .array(toolValues),
             "tool_choice": .string("auto")

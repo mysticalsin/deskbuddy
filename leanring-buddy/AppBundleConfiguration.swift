@@ -65,6 +65,21 @@ enum AppBundleConfiguration {
         return overridableStringValue(forKey: "SupabaseAnonKey")
     }
 
+    /// Sparkle appcast URL (`SUFeedURL`). Empty in the repo, so the updater
+    /// stays off until a release build sets it. The UserDefaults override
+    /// lets a tester point at a staging feed; it is safe because every
+    /// update must still be signed with the bundle's EdDSA key.
+    static var sparkleFeedURL: String? {
+        return overridableStringValue(forKey: "SUFeedURL")
+    }
+
+    /// Sparkle EdDSA public key (`SUPublicEDKey`, base64). Read from the
+    /// bundle only, never UserDefaults: Sparkle itself reads it from
+    /// Info.plist, and an overridable signing key would defeat the check.
+    static var sparklePublicEDKey: String? {
+        return stringValue(forKey: "SUPublicEDKey")
+    }
+
     /// The signed-in user's Supabase access token, mirrored here by
     /// `AuthManager` whenever its session changes (sign-in, refresh, sign-out).
     /// Most worker clients build their requests synchronously, so they read
