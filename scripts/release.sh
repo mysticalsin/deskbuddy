@@ -1,276 +1,198 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Builds a signed, notarized Deskbuddy release and its Sparkle appcast.
+#
+#   scripts/release.sh          dry run: checks the environment, prints every step
+#   scripts/release.sh --run    really archives, exports, notarizes, staples, signs
+#
+# Run by a human on a release Mac (xcodebuild resets TCC grants for the dev
+# build, so never from an agent session). Nothing is uploaded: the script
+# ends by printing what to publish. See docs/RELEASING.md.
+#
+# Every credential comes from the environment; the script stops before any
+# step if one is missing:
+#   DESKBUDDY_TEAM_ID              Apple Developer team ID (10 characters)
+#   NOTARY_KEY_PATH                App Store Connect API key file (.p8) for notarytool
+#   NOTARY_KEY_ID                  that key's ID
+#   NOTARY_ISSUER_ID               that key's issuer UUID
+#   SPARKLE_PRIVATE_KEY_PATH       file holding the Sparkle EdDSA private key
+#                                  (export once with `generate_keys -x <file>`)
+#   DESKBUDDY_DOWNLOAD_URL_PREFIX  https URL the release zips are served from
+# Optional:
+#   SPARKLE_BIN_DIR                folder with generate_appcast (default: found in
+#                                  Xcode's DerivedData Sparkle artifact)
+#   RELEASE_OUTPUT_DIR             default: build/release
+
 set -euo pipefail
 
-# Add Homebrew to PATH so create-dmg and gh are available in non-interactive shells
-export PATH="/opt/homebrew/bin:$PATH"
-
-# =============================================================================
-# release.sh — Automates the full release pipeline for Deskbuddy
-#
-# What it does (in order):
-#   1. Auto-detects version + build from the latest GitHub Release
-#   2. Archives the app via xcodebuild
-#   3. Exports a signed + notarized .app
-#   4. Wraps it in a DMG with the drag-to-Applications background
-#   5. Notarizes the DMG with Apple (so Gatekeeper won't block it)
-#   6. Signs the DMG with your Sparkle EdDSA key
-#   7. Generates/updates appcast.xml automatically
-#   8. Creates a GitHub Release with the DMG attached
-#   9. Pushes the updated appcast.xml to the releases repo ($DESKBUDDY_RELEASES_REPO)
-#
-# Usage:
-#   ./scripts/release.sh              Auto-bumps: 1.5 → 1.6, build 6 → 7
-#   ./scripts/release.sh 2.0          Sets marketing version to 2.0, auto-bumps build
-#   ./scripts/release.sh 2.0 10       Sets both marketing version and build number
-#
-# Prerequisites (one-time setup):
-#   - Xcode with your Developer ID signing certificate
-#   - `brew install create-dmg gh`
-#   - `gh auth login` (GitHub CLI authenticated)
-#   - Sparkle EdDSA key in your Keychain (already generated)
-#   - `xcrun notarytool store-credentials "AC_PASSWORD"` (Apple notarization credentials)
-# =============================================================================
-
-# ── Configuration ────────────────────────────────────────────────────────────
-
-SCHEME="leanring-buddy"
+REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+PROJECT_PATH="$REPO_ROOT/leanring-buddy.xcodeproj"
+SCHEME_NAME="leanring-buddy"
 APP_NAME="Deskbuddy"
-PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-BUILD_DIR="${PROJECT_DIR}/build"
-ARCHIVE_PATH="${BUILD_DIR}/${APP_NAME}.xcarchive"
-EXPORT_DIR="${BUILD_DIR}/export"
-DMG_OUTPUT_DIR="${BUILD_DIR}/dmg"
-RELEASES_DIR="${PROJECT_DIR}/releases"  # where generate_appcast reads DMGs from
-DMG_BACKGROUND="${PROJECT_DIR}/dmg-background.png"
+RELEASE_OUTPUT_DIR=${RELEASE_OUTPUT_DIR:-"$REPO_ROOT/build/release"}
+ARCHIVE_PATH="$RELEASE_OUTPUT_DIR/$APP_NAME.xcarchive"
+EXPORT_DIRECTORY="$RELEASE_OUTPUT_DIR/export"
+EXPORT_OPTIONS_PLIST="$RELEASE_OUTPUT_DIR/ExportOptions.plist"
+NOTARIZATION_ZIP="$RELEASE_OUTPUT_DIR/$APP_NAME-notarization.zip"
+UPDATES_DIRECTORY="$RELEASE_OUTPUT_DIR/updates"
+EXPORTED_APP_PATH="$EXPORT_DIRECTORY/$APP_NAME.app"
 
-GITHUB_REPO="${DESKBUDDY_RELEASES_REPO:?Set DESKBUDDY_RELEASES_REPO (e.g. mysticalsin/deskbuddy-releases) before releasing}"
+is_dry_run=true
+case "${1:-}" in
+  --run) is_dry_run=false ;;
+  ""|--dry-run) is_dry_run=true ;;
+  -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+  *) echo "Unknown option: $1 (use --run, --dry-run or --help)" >&2; exit 2 ;;
+esac
 
-# Sparkle tools (auto-discovered from Xcode's SPM cache)
-SPARKLE_BIN=$(find ~/Library/Developer/Xcode/DerivedData/leanring-buddy*/SourcePackages/artifacts/sparkle/Sparkle/bin -maxdepth 0 2>/dev/null | head -1)
+log_step() { printf '\n==> %s\n' "$*"; }
 
-if [ -z "$SPARKLE_BIN" ]; then
-    echo "❌ Sparkle tools not found. Build the project in Xcode first so SPM downloads Sparkle."
+# Prints the command in a dry run, runs it otherwise. Arguments are quoted
+# with printf %q so the printed line can be pasted into a shell.
+run_command() {
+  if $is_dry_run; then
+    printf '    [dry run]'
+    printf ' %q' "$@"
+    printf '\n'
+  else
+    "$@"
+  fi
+}
+
+# --- 1. Credentials and tools (fail fast) -------------------------------------
+required_environment_variables=(
+  DESKBUDDY_TEAM_ID
+  NOTARY_KEY_PATH
+  NOTARY_KEY_ID
+  NOTARY_ISSUER_ID
+  SPARKLE_PRIVATE_KEY_PATH
+  DESKBUDDY_DOWNLOAD_URL_PREFIX
+)
+missing_environment_variables=()
+for variable_name in "${required_environment_variables[@]}"; do
+  if [[ -z "${!variable_name:-}" ]]; then
+    missing_environment_variables+=("$variable_name")
+  fi
+done
+if (( ${#missing_environment_variables[@]} > 0 )); then
+  echo "Missing required environment variables: ${missing_environment_variables[*]}" >&2
+  echo "See docs/RELEASING.md for what each one is." >&2
+  exit 1
+fi
+for key_file_variable in NOTARY_KEY_PATH SPARKLE_PRIVATE_KEY_PATH; do
+  if [[ ! -f "${!key_file_variable}" ]]; then
+    echo "$key_file_variable points to a missing file: ${!key_file_variable}" >&2
     exit 1
+  fi
+done
+if [[ "$DESKBUDDY_DOWNLOAD_URL_PREFIX" != https://* ]]; then
+  echo "DESKBUDDY_DOWNLOAD_URL_PREFIX must be an https URL." >&2
+  exit 1
 fi
+DOWNLOAD_URL_PREFIX="${DESKBUDDY_DOWNLOAD_URL_PREFIX%/}/"
 
-# ── Auto-detect version from latest GitHub Release ──────────────────────────
-# Fetches the latest release tag (e.g. "v1.5") and build number from GitHub.
-# If no arguments are provided, bumps the minor version by 0.1 and build by 1.
-# You can override either or both by passing arguments.
+if [[ -z "${SPARKLE_BIN_DIR:-}" ]]; then
+  # Xcode unpacks the Sparkle SPM artifact (with its command line tools)
+  # into DerivedData once the project has been opened and resolved.
+  SPARKLE_BIN_DIR=$(find "$HOME/Library/Developer/Xcode/DerivedData" -type d -path '*/artifacts/sparkle/Sparkle/bin' 2>/dev/null | head -n 1 || true)
+fi
+GENERATE_APPCAST="${SPARKLE_BIN_DIR:-}/generate_appcast"
+if [[ ! -x "$GENERATE_APPCAST" ]]; then
+  echo "generate_appcast not found. Open the project in Xcode once (to resolve Sparkle) or set SPARKLE_BIN_DIR." >&2
+  exit 1
+fi
+for required_tool in xcodebuild xcrun ditto /usr/libexec/PlistBuddy; do
+  command -v "$required_tool" >/dev/null 2>&1 || { echo "Missing tool: $required_tool" >&2; exit 1; }
+done
 
-echo "🔍 Checking latest release on GitHub..."
+if $is_dry_run; then
+  echo "Dry run: nothing is built, signed or submitted. Re-run with --run to release."
+fi
+echo "Output: $RELEASE_OUTPUT_DIR"
 
-LATEST_TAG=$(gh release view --repo "${GITHUB_REPO}" --json tagName --jq '.tagName' 2>/dev/null || echo "")
+# --- 2. Archive -----------------------------------------------------------------
+log_step "Archive (Release, Developer ID signing, team $DESKBUDDY_TEAM_ID)"
+# The updates folder is kept: generate_appcast reads earlier releases from it.
+run_command rm -rf "$ARCHIVE_PATH" "$EXPORT_DIRECTORY" "$NOTARIZATION_ZIP"
+run_command mkdir -p "$RELEASE_OUTPUT_DIR" "$UPDATES_DIRECTORY"
+run_command xcodebuild archive \
+  -project "$PROJECT_PATH" \
+  -scheme "$SCHEME_NAME" \
+  -configuration Release \
+  -destination "generic/platform=macOS" \
+  -archivePath "$ARCHIVE_PATH" \
+  DEVELOPMENT_TEAM="$DESKBUDDY_TEAM_ID"
 
-if [ -n "$LATEST_TAG" ]; then
-    # Strip the "v" prefix to get the version number (e.g. "v1.5" → "1.5")
-    LATEST_VERSION="${LATEST_TAG#v}"
-
-    # Get the build number from the latest release's app bundle inside the DMG.
-    # We download just the release metadata (not the DMG) and parse the body/notes,
-    # but the simplest reliable approach is to track it from the GitHub release title
-    # or from a known incrementing sequence. We use the GitHub API to get asset info
-    # and derive the build number from the release list count.
-    LATEST_BUILD=$(gh release list --repo "${GITHUB_REPO}" --json tagName --jq 'length' 2>/dev/null || echo "0")
-
-    echo "   Latest release: ${LATEST_TAG} (build ${LATEST_BUILD})"
+# --- 3. Export ------------------------------------------------------------------
+log_step "Export the Developer ID app"
+if $is_dry_run; then
+  echo "    [dry run] write $EXPORT_OPTIONS_PLIST (method developer-id, team $DESKBUDDY_TEAM_ID)"
 else
-    LATEST_VERSION="0.0"
-    LATEST_BUILD=0
-    echo "   No previous releases found — starting from scratch"
-fi
-
-# Determine the next marketing version: bump minor by 0.1
-# e.g. "1.5" → "1.6", "2.9" → "3.0" (carries over)
-if [ $# -ge 1 ]; then
-    MARKETING_VERSION="$1"
-else
-    MAJOR=$(echo "$LATEST_VERSION" | cut -d. -f1)
-    MINOR=$(echo "$LATEST_VERSION" | cut -d. -f2)
-    NEXT_MINOR=$((MINOR + 1))
-    if [ "$NEXT_MINOR" -ge 10 ]; then
-        MAJOR=$((MAJOR + 1))
-        NEXT_MINOR=0
-    fi
-    MARKETING_VERSION="${MAJOR}.${NEXT_MINOR}"
-fi
-
-# Determine the next build number: always increment by 1
-if [ $# -ge 2 ]; then
-    BUILD_NUMBER="$2"
-else
-    BUILD_NUMBER=$((LATEST_BUILD + 1))
-fi
-
-DMG_FILENAME="${APP_NAME}.dmg"
-TAG="v${MARKETING_VERSION}"
-
-# ── Safety checks ────────────────────────────────────────────────────────────
-
-# Check if this tag already exists on GitHub to prevent accidental duplicates
-if gh release view "${TAG}" --repo "${GITHUB_REPO}" &>/dev/null; then
-    echo ""
-    echo "❌ Release ${TAG} already exists on GitHub!"
-    echo "   https://github.com/${GITHUB_REPO}/releases/tag/${TAG}"
-    echo ""
-    echo "   To release a new version, either:"
-    echo "     • Run without arguments to auto-bump: ./scripts/release.sh"
-    echo "     • Specify a higher version: ./scripts/release.sh $(echo "${MARKETING_VERSION} + 0.1" | bc)"
-    echo "     • Delete the existing release first: gh release delete ${TAG} --repo ${GITHUB_REPO} --yes"
-    exit 1
-fi
-
-echo ""
-echo "🚀 Releasing ${APP_NAME} v${MARKETING_VERSION} (build ${BUILD_NUMBER})"
-echo "   Previous: ${LATEST_TAG:-none}"
-echo ""
-
-# Confirm with the user before proceeding
-read -p "   Proceed? (y/N) " -n 1 -r
-echo ""
-if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-    echo "   Aborted."
-    exit 0
-fi
-echo ""
-
-# ── Step 1: Clean build directory ────────────────────────────────────────────
-
-echo "🧹 Cleaning build directory and stale DMGs..."
-rm -rf "${BUILD_DIR}"
-# Remove any leftover temp DMGs from create-dmg (rw.*.dmg) and the previous
-# same-named DMG so create-dmg and generate_appcast don't choke on duplicates.
-rm -f "${RELEASES_DIR}"/rw.*.dmg "${RELEASES_DIR}/${DMG_FILENAME}"
-mkdir -p "${BUILD_DIR}" "${EXPORT_DIR}" "${DMG_OUTPUT_DIR}" "${RELEASES_DIR}"
-
-# ── Step 2: Archive ──────────────────────────────────────────────────────────
-
-echo "📦 Archiving..."
-xcodebuild archive \
-    -scheme "${SCHEME}" \
-    -archivePath "${ARCHIVE_PATH}" \
-    MARKETING_VERSION="${MARKETING_VERSION}" \
-    CURRENT_PROJECT_VERSION="${BUILD_NUMBER}" \
-    2>&1 | tail -5
-
-echo "✅ Archive created"
-
-# ── Step 3: Export (signed + notarized) ──────────────────────────────────────
-
-# Create an export options plist for Developer ID distribution.
-# This tells xcodebuild to sign with your Developer ID certificate
-# and submit to Apple for notarization automatically.
-EXPORT_OPTIONS="${BUILD_DIR}/ExportOptions.plist"
-cat > "${EXPORT_OPTIONS}" << 'PLIST'
+  cat > "$EXPORT_OPTIONS_PLIST" <<EXPORT_OPTIONS
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>method</key>
-    <string>developer-id</string>
-    <key>destination</key>
-    <string>export</string>
+	<key>method</key>
+	<string>developer-id</string>
+	<key>teamID</key>
+	<string>$DESKBUDDY_TEAM_ID</string>
+	<key>signingStyle</key>
+	<string>automatic</string>
 </dict>
 </plist>
-PLIST
+EXPORT_OPTIONS
+fi
+run_command xcodebuild -exportArchive \
+  -archivePath "$ARCHIVE_PATH" \
+  -exportPath "$EXPORT_DIRECTORY" \
+  -exportOptionsPlist "$EXPORT_OPTIONS_PLIST"
 
-echo "📤 Exporting (signing + notarizing — this may take a few minutes)..."
-xcodebuild -exportArchive \
-    -archivePath "${ARCHIVE_PATH}" \
-    -exportPath "${EXPORT_DIR}" \
-    -exportOptionsPlist "${EXPORT_OPTIONS}" \
-    2>&1 | tail -5
+# --- 4. Check the update keys made it into the app -------------------------------
+log_step "Check SUFeedURL, SUPublicEDKey and the version in the exported app"
+if $is_dry_run; then
+  echo "    [dry run] read SUFeedURL / SUPublicEDKey / CFBundleShortVersionString / CFBundleVersion from $EXPORTED_APP_PATH/Contents/Info.plist"
+  release_version="<version>"
+  release_build="<build>"
+else
+  exported_info_plist="$EXPORTED_APP_PATH/Contents/Info.plist"
+  read_info_value() { /usr/libexec/PlistBuddy -c "Print :$1" "$exported_info_plist" 2>/dev/null || true; }
+  if [[ -z "$(read_info_value SUFeedURL)" || -z "$(read_info_value SUPublicEDKey)" ]]; then
+    echo "The exported app has an empty SUFeedURL or SUPublicEDKey, so it could never update." >&2
+    echo "Set both in leanring-buddy/Info.plist (see docs/RELEASING.md) and run again." >&2
+    exit 1
+  fi
+  release_version=$(read_info_value CFBundleShortVersionString)
+  release_build=$(read_info_value CFBundleVersion)
+  echo "    $APP_NAME $release_version ($release_build)"
+fi
+RELEASE_ZIP="$UPDATES_DIRECTORY/$APP_NAME-$release_version.zip"
 
-echo "✅ Export complete (signed + notarized)"
+# --- 5. Notarize and staple -------------------------------------------------------
+log_step "Notarize (notarytool, App Store Connect API key) and staple"
+run_command ditto -c -k --sequesterRsrc --keepParent "$EXPORTED_APP_PATH" "$NOTARIZATION_ZIP"
+run_command xcrun notarytool submit "$NOTARIZATION_ZIP" \
+  --key "$NOTARY_KEY_PATH" \
+  --key-id "$NOTARY_KEY_ID" \
+  --issuer "$NOTARY_ISSUER_ID" \
+  --wait
+run_command xcrun stapler staple "$EXPORTED_APP_PATH"
+run_command xcrun stapler validate "$EXPORTED_APP_PATH"
+run_command spctl --assess --type execute --verbose "$EXPORTED_APP_PATH"
 
-# ── Step 4: Create DMG ──────────────────────────────────────────────────────
+# --- 6. Sparkle archive and appcast ----------------------------------------------
+log_step "Zip the stapled app and generate the signed appcast"
+run_command ditto -c -k --sequesterRsrc --keepParent "$EXPORTED_APP_PATH" "$RELEASE_ZIP"
+run_command "$GENERATE_APPCAST" \
+  --ed-key-file "$SPARKLE_PRIVATE_KEY_PATH" \
+  --download-url-prefix "$DOWNLOAD_URL_PREFIX" \
+  "$UPDATES_DIRECTORY"
 
-DMG_PATH="${RELEASES_DIR}/${DMG_FILENAME}"
-
-echo "💿 Creating DMG..."
-create-dmg \
-    --volname "${APP_NAME}" \
-    --window-pos 200 120 \
-    --window-size 660 400 \
-    --icon-size 100 \
-    --icon "${APP_NAME}.app" 160 195 \
-    --app-drop-link 500 195 \
-    --background "${DMG_BACKGROUND}" \
-    "${DMG_PATH}" \
-    "${EXPORT_DIR}/${APP_NAME}.app" \
-    2>&1 | tail -3
-
-echo "✅ DMG created: ${DMG_PATH}"
-
-# ── Step 5: Notarize the DMG ─────────────────────────────────────────────────
-# The .app inside the DMG is already signed with Developer ID, but the DMG
-# itself needs to be submitted to Apple for notarization so Gatekeeper
-# allows users to open it without the "Apple could not verify" warning.
-# Requires stored credentials: xcrun notarytool store-credentials "AC_PASSWORD"
-
-echo "🔏 Notarizing DMG with Apple (this may take a few minutes)..."
-xcrun notarytool submit "${DMG_PATH}" \
-    --keychain-profile "AC_PASSWORD" \
-    --wait
-
-echo "📎 Stapling notarization ticket to DMG..."
-xcrun stapler staple "${DMG_PATH}"
-
-echo "✅ DMG notarized and stapled"
-
-# ── Step 6: Sign DMG with Sparkle EdDSA key ─────────────────────────────────
-
-echo "🔐 Signing DMG with Sparkle EdDSA key..."
-"${SPARKLE_BIN}/sign_update" "${DMG_PATH}"
-
-# ── Step 7: Generate / update appcast.xml ────────────────────────────────────
-# generate_appcast reads all DMGs in the releases/ directory, extracts version
-# info from the app bundle inside each DMG, signs with your EdDSA key, and
-# produces appcast.xml. The --download-url-prefix tells it where users will
-# actually download the DMG from (GitHub Releases).
-
-echo "📡 Generating appcast.xml..."
-"${SPARKLE_BIN}/generate_appcast" \
-    --download-url-prefix "https://github.com/${GITHUB_REPO}/releases/download/${TAG}/" \
-    -o "${PROJECT_DIR}/appcast.xml" \
-    "${RELEASES_DIR}"
-
-echo "✅ appcast.xml updated"
-
-# ── Step 8: Create GitHub Release ────────────────────────────────────────────
-# Create the release first so the DMG download URL is live before we push the
-# appcast that references it.
-
-echo "🏷️  Creating GitHub Release ${TAG}..."
-gh release create "${TAG}" "${DMG_PATH}" \
-    --repo "${GITHUB_REPO}" \
-    --title "v${MARKETING_VERSION}" \
-    --notes "Deskbuddy v${MARKETING_VERSION}" \
-    --latest
-
-# ── Step 9: Push appcast.xml to the releases repo ───────────────────────────
-# The appcast lives in the releases repo ($DESKBUDDY_RELEASES_REPO), not in the
-# source code repo. We clone it to a temp dir, copy the new appcast, and push.
-
-echo "📝 Pushing appcast.xml to ${GITHUB_REPO}..."
-RELEASES_REPO_DIR=$(mktemp -d)
-git clone --depth 1 "https://github.com/${GITHUB_REPO}.git" "${RELEASES_REPO_DIR}" 2>&1 | tail -2
-cp "${PROJECT_DIR}/appcast.xml" "${RELEASES_REPO_DIR}/appcast.xml"
-cd "${RELEASES_REPO_DIR}"
-git add appcast.xml
-git commit -m "Update appcast.xml for v${MARKETING_VERSION}" || echo "   (no changes to commit)"
-git push || echo "   (push failed — you may need to push manually)"
-cd "${PROJECT_DIR}"
-rm -rf "${RELEASES_REPO_DIR}"
-
-echo ""
-echo "═══════════════════════════════════════════════════════════════"
-echo "✅ Release v${MARKETING_VERSION} (build ${BUILD_NUMBER}) complete!"
-echo ""
-echo "   DMG:      ${DMG_PATH}"
-echo "   Appcast:  ${PROJECT_DIR}/appcast.xml"
-echo "   Release:  https://github.com/${GITHUB_REPO}/releases/tag/${TAG}"
-echo ""
-echo "   Download URL (always latest):"
-echo "   https://github.com/${GITHUB_REPO}/releases/latest/download/${DMG_FILENAME}"
-echo "═══════════════════════════════════════════════════════════════"
+# --- 7. Publish (manual) ----------------------------------------------------------
+log_step "Publish by hand"
+cat <<NEXT_STEPS
+    Upload $UPDATES_DIRECTORY/$APP_NAME-$release_version.zip to ${DOWNLOAD_URL_PREFIX}
+    Upload $UPDATES_DIRECTORY/appcast.xml to the URL in SUFeedURL
+    Keep $UPDATES_DIRECTORY between releases so generate_appcast keeps older
+    entries (and can build delta updates).
+    Release: $APP_NAME $release_version ($release_build)
+NEXT_STEPS

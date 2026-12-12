@@ -8,7 +8,7 @@
 //  - `start(jobsProvider:)` at launch, `stop()` at quit.
 //  - `agentServerConfiguration(forJobID:)` gives the `deskbuddy` MCP server
 //    entry for a job's `/turn` request (tools `browser`, `find_jobs`,
-//    `read_job`).
+//    `read_job`, plus the routine tools from `routineToolDefinitionsProvider`).
 //  - `turnEnded(jobID:)` when a job's turn ends (turn_end, or a cancel), so
 //    Chrome tidies that turn's tabs.
 //  - `bridge` for the browser status UI; `onOpenAppRequested` for the
@@ -37,6 +37,12 @@ final class DeskbuddyLocalMCP: ObservableObject {
     private var server: LocalMCPServer?
     private var browserAgentTool: BrowserAgentTool?
     private var jobsProvider: () -> [AgentJob] = { [] }
+
+    /// The routine tools (`routines_list` / `_create` / `_update` /
+    /// `_delete`) added to every job's endpoint. The integrator sets it to
+    /// `{ routinesController.localMCPToolDefinitions() }`; typed with the
+    /// generic tool definition so this file doesn't depend on Routines/.
+    var routineToolDefinitionsProvider: () -> [LocalMCPToolDefinition] = { [] }
 
     /// `connectionFileURL` nil skips writing `connection.json` (tests).
     init(bridge: BrowserBridge? = nil, connectionFileURL: URL? = LocalMCPConnectionFile.defaultFileURL) {
@@ -119,7 +125,7 @@ final class DeskbuddyLocalMCP: ObservableObject {
             let jobTools = LocalMCPJobTools.toolDefinitions(jobRecordsProvider: { [weak self] in
                 await self?.currentJobRecords() ?? []
             })
-            return LocalMCPToolRegistry(tools: [BrowserAgentTool.toolDefinition(jobID: jobID, browserAgentTool: browserAgentTool)] + jobTools)
+            return LocalMCPToolRegistry(tools: [BrowserAgentTool.toolDefinition(jobID: jobID, browserAgentTool: browserAgentTool)] + jobTools + routineToolDefinitionsProvider())
         }
     }
 
