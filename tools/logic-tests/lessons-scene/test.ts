@@ -634,6 +634,24 @@ describe("framing", () => {
     }
   });
 
+  test("fitCamera fills the panel: the object covers 55% to 80% of the limiting panel dimension, and still fits", () => {
+    for (const aspect of [0.7, 1, 1.56, 2.4]) {
+      for (const direction of [new THREE.Vector3(0.25, 0.35, 1), new THREE.Vector3(1, 0.2, 0.1), new THREE.Vector3(0, 1, 0.3)]) {
+        for (const size of [[6, 4, 3], [1, 5, 1], [8, 2, 2]]) {
+          const part = LessonParts.primitive("box", size, null);
+          part.updateMatrixWorld(true);
+          const camera = perspective(aspect);
+          placeCamera(camera, LessonParts.fitCamera(new THREE.Box3().setFromObject(part), { fov: 40, aspect, direction }));
+          const fill = LessonParts.fillFraction([part], camera);
+          expect(fill, `aspect ${aspect} size ${size} direction ${direction.toArray()}`).toBeGreaterThanOrEqual(0.55);
+          expect(fill).toBeLessThanOrEqual(0.8);
+          const projected = LessonParts.projectedBounds([part], camera);
+          for (const value of [projected.minX, projected.maxX, projected.minY, projected.maxY]) expect(Math.abs(value)).toBeLessThanOrEqual(0.9);
+        }
+      }
+    }
+  });
+
   test("fitCamera looks at the centre of the box and never frames closer than the minimum radius", () => {
     const tiny = new THREE.Box3(new THREE.Vector3(-0.01, -0.01, -0.01), new THREE.Vector3(0.01, 0.01, 0.01));
     const fit = LessonParts.fitCamera(tiny, { fov: 40, aspect: 1.5, direction: new THREE.Vector3(0, 0, 1) });
@@ -809,6 +827,10 @@ describe("saved lesson programs meet the design budgets", () => {
   const fixturesDirectory = join(import.meta.dir, "../../lesson-preview/fixtures");
   const fixtureNames = readdirSync(fixturesDirectory).filter((name) => name.endsWith(".js")).sort();
 
+  // The toaster program puts its timer capacitor half outside the box on purpose-looking placement; it is kept as the
+  // standing example the escape check catches, so a change in either the check or the program shows up here.
+  const knownEscapes: Record<string, string[]> = { "toaster.js": ["capacitor"] };
+
   test("there are fixtures to check", () => {
     expect(fixtureNames.length).toBeGreaterThanOrEqual(5);
   });
@@ -821,6 +843,9 @@ describe("saved lesson programs meet the design budgets", () => {
       expect(report.floatingParts, "parts that touch nothing").toEqual([]);
       expect(report.triangles).toBeLessThanOrEqual(80000);
       for (const [aspect, fits] of Object.entries(report.fitsPanelAtAspects)) expect(fits, `panel aspect ${aspect}`).toBe(true);
+      expect(report.fillFractionAtAspects["1.56"], "fills the panel").toBeGreaterThanOrEqual(0.55);
+      expect(report.fillFractionAtAspects["1.56"]).toBeLessThanOrEqual(0.8);
+      expect(report.escapingParts, "parts that stick out of the housing they sit in").toEqual(knownEscapes[fixtureName] ?? []);
     });
   }
 });
@@ -881,4 +906,72 @@ describe("objectAtPoint: is there part of the object under the pointer", () => {
     part.visible = false;
     expect(LessonParts.objectAtPoint([part], cameraLookingAtOrigin(1), 0, 0)).toBe(false);
   });
+});
+
+describe("center anchor and escaping parts", () => {
+  test("every library part has a center anchor, and so does every primitive", () => {
+    for (const kindName of Object.keys(LessonParts.kinds)) {
+      const part = LessonParts.build(kindName, {}, null);
+      expect(part.anchor("center"), kindName).not.toBe(part);
+      expect(part.userData.anchors.center, kindName).toBeTruthy();
+    }
+    for (const shape of ["box", "sphere", "cylinder"]) {
+      const part = LessonParts.primitive(shape, [1, 2, 1], null);
+      expect(part.anchor("center"), shape).not.toBe(part);
+    }
+  });
+
+  test("the center anchor is where the part's bounding box is centered", () => {
+    const part = LessonParts.build("coil", {}, null);
+    part.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(part);
+    const centerWorld = new THREE.Vector3().setFromMatrixPosition(part.anchor("center").matrixWorld);
+    expect(centerWorld.distanceTo(box.getCenter(new THREE.Vector3()))).toBeLessThan(0.05);
+  });
+
+  test("attach by center puts the middle of the part on the target", () => {
+    const chamber = LessonParts.build("chamber", { width: 4, height: 3, depth: 2.4 }, null);
+    const coil = LessonParts.build("coil", {}, null);
+    LessonParts.attach(coil, "center", chamber.anchor("center"));
+    const box = new THREE.Box3().setFromObject(coil);
+    expect(box.getCenter(new THREE.Vector3()).length()).toBeLessThan(0.05);
+  });
+
+  function chamberWith(attachAnchorName: string) {
+    const chamber = LessonParts.build("chamber", { width: 4, height: 3, depth: 2.4 }, null);
+    const coil = LessonParts.build("coil", { passes: 6, width: 2 }, null);
+    LessonParts.attach(coil, attachAnchorName, chamber.anchor("floor"));
+    chamber.updateMatrixWorld(true); coil.updateMatrixWorld(true);
+    return { chamber, coil };
+  }
+
+  test("a part attached by an end anchor to a chamber floor hangs out of the chamber: it escapes", () => {
+    const { chamber, coil } = chamberWith("inlet");
+    const escaping = LessonParts.escapingParts([chamber, coil]).map((part: any) => part.userData.kind);
+    expect(escaping).toEqual(["coil"]);
+  });
+
+  test("the same coil attached by its center to the chamber center stays inside", () => {
+    const chamber = LessonParts.build("chamber", { width: 4, height: 3, depth: 2.4 }, null);
+    const coil = LessonParts.build("coil", { passes: 6, width: 2 }, null);
+    LessonParts.attach(coil, "center", chamber.anchor("center"));
+    chamber.updateMatrixWorld(true); coil.updateMatrixWorld(true);
+    expect(LessonParts.escapingParts([chamber, coil])).toEqual([]);
+  });
+
+  test("a pipe that leaves a housing on purpose and a part nowhere near it do not count", () => {
+    const chamber = LessonParts.build("chamber", { width: 4, height: 3, depth: 2.4 }, null);
+    const pipe = LessonParts.build("pipe", { path: [[0, 0, 0], [6, 0, 0]], radius: 0.1 }, null);
+    const far = LessonParts.build("gear", {}, null);
+    far.position.set(20, 0, 0);
+    [chamber, pipe, far].forEach((part: any) => part.updateMatrixWorld(true));
+    expect(LessonParts.escapingParts([chamber, pipe, far])).toEqual([]);
+  });
+});
+
+test("the prompt explains anchor direction, the center anchor, and keeping parts inside housings", () => {
+  const promptText = readFileSync(join(import.meta.dir, "../../../leanring-buddy/Lessons/LiveLessonAuthor.swift"), "utf8");
+  expect(promptText).toMatch(/extends away from that anchor/);
+  expect(promptText).toMatch(/center anchor/);
+  expect(promptText).toMatch(/INSIDE a housing/);
 });

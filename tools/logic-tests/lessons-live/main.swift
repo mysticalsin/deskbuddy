@@ -156,6 +156,8 @@ do {
     check(prompt.contains("regex"), "system prompt forbids regex literals (the scanner does not parse them)")
     check(!prompt.contains("\"op\""), "system prompt no longer describes the old op set")
     check(prompt.contains("touch another part"), "system prompt says every part must touch another")
+    check(prompt.contains("center anchor") && prompt.contains("INSIDE a housing"), "system prompt explains the center anchor and keeping parts inside housings")
+    check(prompt.contains("extends away from that anchor"), "system prompt says which way attach extends the part")
     check(prompt.contains("attach(rearWheel"), "system prompt shows attach() in the machine example")
 }
 do {

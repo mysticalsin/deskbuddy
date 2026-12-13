@@ -123,6 +123,10 @@ final class MessageLog {
     }
 }
 
+/// Snapshots in which no pixel at all is drawn: the page was not being displayed (screen locked or asleep, window
+/// covered), so the picture says nothing about the lesson. They fail the run (exit 4) instead of passing as "empty".
+var blankSnapshotFileNames: [String] = []
+
 /// Returns the snapshot and the alpha of the four corner pixels (a transparent page keeps all four at 0).
 @MainActor func snapshot(_ webView: WKWebView, to url: URL) async -> [Int] {
     await withCheckedContinuation { continuation in
@@ -130,6 +134,11 @@ final class MessageLog {
             guard let image, let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff) else { continuation.resume(returning: []); return }
             if let png = bitmap.representation(using: .png, properties: [:]) { try? png.write(to: url) }
             let width = bitmap.pixelsWide, height = bitmap.pixelsHigh
+            var drawnPixelCount = 0
+            for rowIndex in stride(from: 0, to: height, by: max(1, height / 40)) {
+                for columnIndex in stride(from: 0, to: width, by: max(1, width / 40)) where (bitmap.colorAt(x: columnIndex, y: rowIndex)?.alphaComponent ?? 0) > 0 { drawnPixelCount += 1 }
+            }
+            if drawnPixelCount == 0 { blankSnapshotFileNames.append(url.lastPathComponent) }
             func alpha(_ x: Int, _ y: Int) -> Int { Int((bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 1) * 255) }
             continuation.resume(returning: [alpha(0, 0), alpha(width - 1, 0), alpha(0, height - 1), alpha(width - 1, height - 1)])
         }
@@ -194,7 +203,8 @@ struct JobResult {
     window.isOpaque = false
     window.backgroundColor = .clear
     window.contentView = webView
-    window.orderFrontRegardless()
+    // Self-test of the blank-snapshot check: LESSON_PREVIEW_SELFTEST_NEVER_SHOW=1 keeps the window off screen.
+    if ProcessInfo.processInfo.environment["LESSON_PREVIEW_SELFTEST_NEVER_SHOW"] == nil { window.orderFrontRegardless() }
     await controller.load(lessonFileURL: lessonsDirectory.appendingPathComponent("lesson-live.html"))
     for _ in 0..<100 {
         if await evaluate(webView, "return typeof window.__live;") == "object" { break }
@@ -204,7 +214,9 @@ struct JobResult {
     let startedAt = Date()
     var programText = ""
     var requestFailure: String?
+    var firstTextDeltaSeconds: Double?
     func feed(_ text: String) {
+        if firstTextDeltaSeconds == nil { firstTextDeltaSeconds = Date().timeIntervalSince(startedAt) }
         programText += text
         controller.feedLiveText(text)
     }
@@ -276,19 +288,46 @@ struct JobResult {
         _ = await evaluate(webView, "window.__metrics && window.__metrics.resume(); return 1;")
     }
     // Three seconds of the finished object spinning, for the frame-time statistics.
-    await pause(3.0)
+    await pause(1.0)
+    // Self-test of the hidden-page handling: LESSON_PREVIEW_SELFTEST_HIDE_SECONDS=2.5 hides the window for that long.
+    // The gap must land in visibility.hiddenGapsMs, not in maxFrameMs.
+    if let hideSecondsText = ProcessInfo.processInfo.environment["LESSON_PREVIEW_SELFTEST_HIDE_SECONDS"], let hideSeconds = Double(hideSecondsText) {
+        window.orderOut(nil)
+        await pause(hideSeconds)
+        window.orderFrontRegardless()
+    }
+    await pause(2.0)
     let frameText = await evaluate(webView, "return JSON.stringify(window.__metrics.frameStatistics());")
     let frameStatistics = (try? JSONSerialization.jsonObject(with: Data(frameText.utf8))) as? [String: Any] ?? [:]
     let callbackText = await evaluate(webView, "return JSON.stringify(window.__metrics.callbackStatistics());")
     let callbackStatistics = (try? JSONSerialization.jsonObject(with: Data(callbackText.utf8))) as? [String: Any] ?? [:]
+    let visibilityText = await evaluate(webView, "return JSON.stringify(window.__metrics.visibility());")
+    let visibility = (try? JSONSerialization.jsonObject(with: Data(visibilityText.utf8))) as? [String: Any] ?? [:]
+    let renderText = await evaluate(webView, "return JSON.stringify(window.__metrics.renderStatistics());")
+    let renderStatistics = (try? JSONSerialization.jsonObject(with: Data(renderText.utf8))) as? [String: Any] ?? [:]
+    let outlierText = await evaluate(webView, "return JSON.stringify(window.__metrics.outliers());")
+    let outlierFrames = (try? JSONSerialization.jsonObject(with: Data(outlierText.utf8))) as? [[String: Any]] ?? []
     let cutawayText = await evaluate(webView, "return JSON.stringify(window.__metrics.cutawayMilliseconds());")
     let cutawayMilliseconds = (try? JSONSerialization.jsonObject(with: Data(cutawayText.utf8))) as? [Double] ?? []
     let triangleCount = Int(await evaluate(webView, "return window.__metrics.triangles();")) ?? -1
     if (frameStatistics["count"] as? Int ?? 0) < 60 { print("WARNING: \(job.slug): fewer than 60 frames were delivered (display asleep or window hidden); frame metrics AND objectFitsPanel are not valid (the camera move is frame driven)") }
+    let escapingText = await evaluate(webView, "return JSON.stringify(window.__metrics.escaping());")
+    let escapingPartNames = (try? JSONSerialization.jsonObject(with: Data(escapingText.utf8))) as? [String] ?? []
+    // Fill: the larger of the object's projected width and height as a share of the panel's width and height.
+    let fillPerBeat: [Double] = fitPerBeat.map { fit in
+        let width = ((fit["maxX"] as? Double) ?? 0) - ((fit["minX"] as? Double) ?? 0)
+        let height = ((fit["maxY"] as? Double) ?? 0) - ((fit["minY"] as? Double) ?? 0)
+        return (max(width, height) / 2 * 1000).rounded() / 1000
+    }
     let objectFitsPanel = !fitPerBeat.isEmpty && fitPerBeat.allSatisfy { ($0["fits"] as? Bool) == true }
 
     let statsText = await evaluate(webView, "return JSON.stringify(window.__live.stats());")
     let stats = (try? JSONSerialization.jsonObject(with: Data(statsText.utf8))) as? [String: Any] ?? [:]
+    var timelineSeconds: [String: Double] = [:]
+    if let firstTextDeltaSeconds { timelineSeconds["firstTextDelta"] = (firstTextDeltaSeconds * 1000).rounded() / 1000 }
+    if let pageTimeline = stats["timelineEpochMs"] as? [String: Any] {
+        for (name, value) in pageTimeline { if let epochMilliseconds = value as? Double { timelineSeconds[name] = ((epochMilliseconds / 1000 - startedAt.timeIntervalSince1970) * 1000).rounded() / 1000 } }
+    }
     let cutawayCount = ["cutawaysCsg", "cutawaysGhost"].reduce(0) { $0 + ((stats[$1] as? Int) ?? 0) }
     var summary: [String: Any] = [
         "topic": job.title,
@@ -300,6 +339,9 @@ struct JobResult {
         "statementsSkipped": stats["statementsSkipped"] ?? -1,
         "skippedReasons": stats["skippedReasons"] ?? [],
         "slowestStatements": stats["slowestStatements"] ?? [],
+        // Seconds after the request: model text reached the preview, the page was fed, the first statement was
+        // scanned, the first statement ran. The gaps between them say where a delay is.
+        "timelineSeconds": timelineSeconds,
         "parts": stats["parts"] ?? -1,
         "cornerAlpha": corners,
         "cornersTransparent": corners.count == 4 && corners.allSatisfy { $0 == 0 },
@@ -310,14 +352,23 @@ struct JobResult {
         "framesMeasured": frameStatistics["count"] ?? 0,
         "meanFrameMs": (((frameStatistics["mean"] as? Double) ?? 0) * 100).rounded() / 100,
         "pageCallbackMs": ["mean": (((callbackStatistics["mean"] as? Double) ?? 0) * 100).rounded() / 100, "p95": ((callbackStatistics["p95"] as? Double) ?? 0).rounded(), "max": ((callbackStatistics["max"] as? Double) ?? 0).rounded()],
+        "visibility": visibility,
+        "outlierFrames": outlierFrames,
+        "renderCallMs": ["mean": (((renderStatistics["mean"] as? Double) ?? 0) * 100).rounded() / 100, "p95": (((renderStatistics["p95"] as? Double) ?? 0) * 10).rounded() / 10, "max": (((renderStatistics["max"] as? Double) ?? 0) * 10).rounded() / 10],
+        "slowRenderFrames": renderStatistics["slowFrames"] ?? [],
         "frameHistogram": frameStatistics["histogram"] ?? [:],
         "cutawayMs": cutawayMilliseconds,
         "triangles": triangleCount,
         "objectFitsPanel": objectFitsPanel,
         "fitPerBeat": fitPerBeat,
+        "fillFraction": fillPerBeat.last ?? 0,
+        "fillPerBeat": fillPerBeat,
+        "escapingParts": escapingPartNames.count,
+        "escapingPartNames": escapingPartNames,
         "floatingParts": finalFloatingNames.count,
         "floatingPartNames": finalFloatingNames,
         "floatingPerBeat": floatingPerBeat,
+        "blankSnapshots": blankSnapshotFileNames.filter { $0.hasPrefix(job.slug + "-") },
         "frameMetricsValid": (frameStatistics["count"] as? Int ?? 0) >= 60,
         "serial": options.runSerially,
         "pacedSeconds": options.pacedSeconds,
@@ -331,7 +382,7 @@ struct JobResult {
     }
     let skipped = summary["statementsSkipped"] ?? "?"
     let framePercentiles = summary["framePercentileMs"] as? [String: Double] ?? [:]
-    print("\(job.slug): beats \(log.beatCount), first statement \(summary["timeToFirstStatementSeconds"]!) s, stream \(summary["streamEndedSeconds"]!) s, run \(summary["statementsRun"]!) skipped \(skipped), corners \(corners), cutaways \(cutawayCount) \(cutawayMilliseconds) ms, frame p50 \(framePercentiles["p50"] ?? 0) p95 \(framePercentiles["p95"] ?? 0) (4-frame \(framePercentiles["p95Smoothed4"] ?? 0)) max \(summary["maxFrameMs"]!) ms, fits \(objectFitsPanel), floating \(finalFloatingNames.count), triangles \(triangleCount)")
+    print("\(job.slug): beats \(log.beatCount), first statement \(summary["timeToFirstStatementSeconds"]!) s, stream \(summary["streamEndedSeconds"]!) s, run \(summary["statementsRun"]!) skipped \(skipped), corners \(corners), cutaways \(cutawayCount) \(cutawayMilliseconds) ms, frame p50 \(framePercentiles["p50"] ?? 0) p95 \(framePercentiles["p95"] ?? 0) (4-frame \(framePercentiles["p95Smoothed4"] ?? 0)) max \(summary["maxFrameMs"]!) ms, fits \(objectFitsPanel), fill \(fillPerBeat.last ?? 0), escaping \(escapingPartNames.count), floating \(finalFloatingNames.count), triangles \(triangleCount)")
     controller.tearDown()
     window.contentView = nil
     window.close()
@@ -394,6 +445,11 @@ MainActor.assumeIsolated {
         }
         results.sort { $0.job.slug < $1.job.slug }
         if !options.authorOnly { writeContactSheet(results) }
+        if !blankSnapshotFileNames.isEmpty {
+            FileHandle.standardError.write(Data("ERROR: blank snapshots (nothing was drawn, the page was not displayed: screen locked or asleep, or the window covered): \(blankSnapshotFileNames.joined(separator: ", "))\n".utf8))
+            print(String(format: "total %.1f s, output %@", Date().timeIntervalSince(overallStart), outputDirectory.path))
+            exit(4)
+        }
         print(String(format: "total %.1f s, output %@", Date().timeIntervalSince(overallStart), outputDirectory.path))
         exit(0)
     }

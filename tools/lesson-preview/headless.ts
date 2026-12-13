@@ -23,8 +23,10 @@ export interface HeadlessReport {
   parts: number;
   triangles: number;
   floatingParts: string[];
+  escapingParts: string[];
   cutaways: number;
   fitsPanelAtAspects: Record<string, boolean>;
+  fillFractionAtAspects: Record<string, number>;
   sceneRadius: number;
 }
 
@@ -48,17 +50,20 @@ export function checkProgram(programText: string): HeadlessReport {
   const floating = Parts.floatingParts(world.parts).map((part: any) => part.userData.kind);
   const box = world.frameBounds();
   const fitsPanelAtAspects: Record<string, boolean> = {};
+  const fillFractionAtAspects: Record<string, number> = {};
   for (const aspect of [0.7, 1, 1.56, 2.4]) {
     const camera = new THREE.PerspectiveCamera(40, aspect, 0.1, 300);
     const fit = Parts.fitCamera(box, { fov: 40, aspect, direction: new THREE.Vector3(0.25, 0.35, 1) });
     camera.position.copy(fit.position); camera.lookAt(fit.target); camera.updateMatrixWorld(true); camera.updateProjectionMatrix();
     const projected = Parts.projectedBounds(world.parts, camera);
+    fillFractionAtAspects[String(aspect)] = Math.round(Parts.fillFraction(world.parts, camera) * 100) / 100;
     fitsPanelAtAspects[String(aspect)] = Math.abs(projected.minX) <= 0.9 && Math.abs(projected.maxX) <= 0.9 && Math.abs(projected.minY) <= 0.9 && Math.abs(projected.maxY) <= 0.9;
   }
   return {
     beats, statementsRun: run, statementsSkipped: skippedReasons.length, skippedReasons,
     parts: world.parts.length, triangles: Parts.triangleCount(world.parts), floatingParts: floating,
-    cutaways: Parts.cutawayLog.length, fitsPanelAtAspects, sceneRadius: box.getSize(new THREE.Vector3()).length() / 2,
+    escapingParts: Parts.escapingParts(world.parts).map((part: any) => part.userData.kind),
+    cutaways: Parts.cutawayLog.length, fitsPanelAtAspects, fillFractionAtAspects, sceneRadius: box.getSize(new THREE.Vector3()).length() / 2,
   };
 }
 

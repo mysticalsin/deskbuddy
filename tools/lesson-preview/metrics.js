@@ -12,6 +12,37 @@
   var lastCameraKey = "";
   var cutawayMilliseconds = [];
   var callbackMilliseconds = [];
+  // A hidden page (screen locked or asleep, window covered, app hidden) stops requestAnimationFrame, and the first
+  // frame after it comes back reports the whole hidden time as one frame delta. That is not a render stall, so such
+  // deltas are kept apart in hiddenGaps and never reach the frame statistics.
+  var hiddenGaps = [];
+  var hiddenDuringThisDelta = document.visibilityState === "hidden";
+  var visibilityChanges = [];
+  document.addEventListener("visibilitychange", function () {
+    visibilityChanges.push({ state: document.visibilityState, atMs: Math.round(performance.now()) });
+    if (document.visibilityState === "hidden") { hiddenDuringThisDelta = true; }
+  });
+  // Frames that took longer than 50 ms while the page was visible, with what the renderer did in them.
+  var slowFrames = [];
+  // Frames over 50 ms while visible, with how long after the last page statement and the last snapshot they came.
+  var outlierFrames = [];
+  var lastResumeAt = 0;
+  var renderMilliseconds = [];
+  var wrappedRenderer = null;
+  function wrapRenderer(current) {
+    if (wrappedRenderer === current.renderer) { return; }
+    wrappedRenderer = current.renderer;
+    var nativeRender = wrappedRenderer.render.bind(wrappedRenderer);
+    wrappedRenderer.render = function (sceneToRender, cameraToRender) {
+      var started = performance.now();
+      var programsBefore = wrappedRenderer.info.programs ? wrappedRenderer.info.programs.length : 0;
+      nativeRender(sceneToRender, cameraToRender);
+      var elapsed = performance.now() - started;
+      var programsAfter = wrappedRenderer.info.programs ? wrappedRenderer.info.programs.length : 0;
+      if (recording && skipFrames === 0) { renderMilliseconds.push(elapsed); }
+      if (elapsed > 40) { slowFrames.push({ renderMs: Math.round(elapsed), newPrograms: programsAfter - programsBefore, programs: programsAfter, triangles: wrappedRenderer.info.render.triangles, geometries: wrappedRenderer.info.memory.geometries, textures: wrappedRenderer.info.memory.textures }); }
+    };
+  }
 
   // Time what the page's own animation callbacks cost per frame (JavaScript plus GL command submission).
   var nativeRequestAnimationFrame = window.requestAnimationFrame.bind(window);
@@ -48,12 +79,21 @@
   function onFrame(timestamp) {
     if (lastTimestamp !== null) {
       var delta = timestamp - lastTimestamp;
-      if (skipFrames > 0) { skipFrames -= 1; }
-      else if (recording) { frames.push(delta); }
+      if (hiddenDuringThisDelta) { hiddenGaps.push(Math.round(delta)); }
+      else if (skipFrames > 0) { skipFrames -= 1; }
+      else if (recording) {
+        frames.push(delta);
+        if (delta > 50) {
+          var liveStats = window.__live ? window.__live.stats() : {};
+          outlierFrames.push({ deltaMs: Math.round(delta), sinceResumeMs: Math.round(performance.now() - lastResumeAt), sinceLastStatementMs: liveStats.lastStatementAtMs ? Math.round(performance.now() - liveStats.lastStatementAtMs) : null, statementsRun: liveStats.statementsRun, pendingCuts: liveStats.pendingCuts });
+        }
+      }
     }
+    hiddenDuringThisDelta = document.visibilityState === "hidden";
     lastTimestamp = timestamp;
     var current = stage();
     if (current) {
+      wrapRenderer(current);
       var p = current.camera.position, t = current.controls.target;
       var key = [p.x, p.y, p.z, t.x, t.y, t.z].map(function (value) { return value.toFixed(4); }).join(",");
       stableFrames = key === lastCameraKey ? stableFrames + 1 : 0;
@@ -85,7 +125,7 @@
     stableFrames: function () { return stableFrames; },
     // Stop counting frames while the harness takes a snapshot (it stalls the page) and skip the frames that follow it.
     pause: function () { recording = false; },
-    resume: function () { recording = true; skipFrames = 3; },
+    resume: function () { recording = true; skipFrames = 3; lastResumeAt = performance.now(); },
     frameStatistics: function () {
       var sorted = frames.slice().sort(function (a, b) { return a - b; });
       var histogram = {};
@@ -102,6 +142,17 @@
       return { mean: mean, p95: percentile(sorted, 0.95), max: sorted.length ? sorted[sorted.length - 1] : 0 };
     },
     cutawayMilliseconds: function () { return cutawayMilliseconds.slice(); },
+    // Parts that stick out of the housing they sit in (the page's own check, so the harness and the tests agree).
+    escaping: function () { return window.LessonParts.escapingParts(parts()).map(function (part) { return part.userData.kind; }); },
+    // Hidden-page gaps (ms each), the visibility changes, the real cost of renderer.render per frame, and any
+    // slow visible frame with the renderer state in it.
+    outliers: function () { return outlierFrames.slice(); },
+    visibility: function () { return { state: document.visibilityState, hiddenGapsMs: hiddenGaps.slice(), changes: visibilityChanges.slice() }; },
+    renderStatistics: function () {
+      var sorted = renderMilliseconds.slice().sort(function (a, b) { return a - b; });
+      var mean = sorted.length ? sorted.reduce(function (sum, value) { return sum + value; }, 0) / sorted.length : 0;
+      return { mean: mean, p95: percentile(sorted, 0.95), max: sorted.length ? sorted[sorted.length - 1] : 0, count: sorted.length, slowFrames: slowFrames.slice(0, 10) };
+    },
     // Normalized (-1..1) screen box of every part's mesh bounds, and whether it sits inside the central 90%.
     fit: function () {
       var THREE = window.THREE, current = stage();

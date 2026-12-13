@@ -1,37 +1,41 @@
-say("Breathing moves air in and out of your lungs so your blood can pick up oxygen. Here is the chest cavity that holds them.");
-const chest = chamber({ width: 4.8, height: 4.4, depth: 2.6 });
-const diaphragm = lathe([[0, 0.5], [0.9, 0.4], [1.8, 0.1], [2.3, -0.1], [2.3, -0.2], [1.8, 0], [0.9, 0.3], [0, 0.4]], { at: [0, -2.2, 0], role: "organic" });
-say("The windpipe, called the trachea, carries air down from the nose and mouth. Rings in its wall keep it open.");
-const trachea = duct({ path: [[0, 3.2, 0], [0, 1.0, 0]], radius: 0.25, ribs: true, role: "body" });
-label(trachea, "Trachea");
-say("The trachea splits into two bronchi, one for each lung. Each lung is a soft, spongy bag that fills the space beside the middle.");
-const bronchusL = duct({ path: [pos(trachea.anchor("outlet")), [-0.6, 0.7, 0], [-1.3, 0.2, 0]], radius: 0.16, ribs: true, role: "body" });
-const bronchusR = duct({ path: [pos(trachea.anchor("outlet")), [0.6, 0.7, 0], [1.3, 0.2, 0]], radius: 0.16, ribs: true, role: "body" });
-const lungL = lathe([[0, -1.6], [0.8, -1.4], [1.1, -0.2], [0.8, 1.3], [0, 1.5], [0, -1.6]], { at: [-1.35, 0, 0], role: "organic" });
-const lungR = lathe([[0, -1.6], [0.8, -1.4], [1.1, -0.2], [0.8, 1.3], [0, 1.5], [0, -1.6]], { at: [1.35, 0, 0], role: "organic" });
-label(bronchusL, "Bronchus");
-label(lungL, "Lung");
-say("Inside each lung the bronchus keeps branching into thinner tubes. Each one ends in tiny air sacs called alveoli.");
-const twigL1 = pipe({ path: [pos(bronchusL.anchor("outlet")), [-1.6, -0.5, 0.1]], radius: 0.07, flanges: false, role: "body" });
-const twigL2 = pipe({ path: [pos(bronchusL.anchor("outlet")), [-1.5, 0.8, 0.1]], radius: 0.07, flanges: false, role: "body" });
-const twigR1 = pipe({ path: [pos(bronchusR.anchor("outlet")), [1.6, -0.5, 0.1]], radius: 0.07, flanges: false, role: "body" });
-const twigR2 = pipe({ path: [pos(bronchusR.anchor("outlet")), [1.5, 0.8, 0.1]], radius: 0.07, flanges: false, role: "body" });
-const sacL1 = sphere(0.25, { at: pos(twigL1.anchor("end")), role: "accent" });
-const sacL2 = sphere(0.25, { at: pos(twigL2.anchor("end")), role: "accent" });
-const sacR1 = sphere(0.25, { at: pos(twigR1.anchor("end")), role: "accent" });
-const sacR2 = sphere(0.25, { at: pos(twigR2.anchor("end")), role: "accent" });
-label(sacL1, "Alveoli");
-say("To breathe in, the diaphragm muscle under the lungs tightens and pulls down. The lungs stretch bigger and air rushes in through the trachea.");
+say("Breathing moves air in and out of your chest. Here is the chest cavity, a glass box that holds the lungs and the muscle underneath them.");
+const chest = chamber({ width: 4, height: 4, depth: 2.5 });
+const c = pos(chest.anchor("center"));
+const fl = pos(chest.anchor("floor"));
+const tp = pos(chest.anchor("top"));
+label(chest, "Chest");
+
+say("Under the lungs sits the diaphragm, a big dome shaped muscle. It is the main muscle that pulls you into a breath.");
+const diaphragm = cyl(1.2, 0.5, { at: [c[0], fl[1] + 0.25, c[2]], role: "accent", solid: true });
 label(diaphragm, "Diaphragm");
-animate(diaphragm, "oscillate", { speed: 0.6 });
-animate(lungL, "pulse", { speed: 0.6 });
-animate(lungR, "pulse", { speed: 0.6 });
-flow([pos(trachea.anchor("inlet")), pos(trachea.anchor("outlet")), pos(bronchusL.anchor("outlet")), pos(twigL1.anchor("end"))], "air");
-flow([pos(trachea.anchor("outlet")), pos(bronchusR.anchor("outlet")), pos(twigR1.anchor("end"))], "air");
-say("To breathe out, the diaphragm relaxes and rises. The lungs shrink and push the used air back up and out.");
-flow([pos(twigL2.anchor("end")), pos(bronchusL.anchor("outlet")), pos(trachea.anchor("outlet")), pos(trachea.anchor("inlet"))], "gas");
-flow([pos(twigR2.anchor("end")), pos(bronchusR.anchor("outlet")), pos(trachea.anchor("outlet"))], "gas");
-say("So the diaphragm pulls down, air flows in, the alveoli fill, then the diaphragm rises and air flows out. That steady rhythm keeps you alive.");
+animate(diaphragm, "oscillate", { speed: 0.5 });
+
+say("Air enters through the windpipe, called the trachea, which splits into two smaller tubes. These tubes are the bronchi, one for each lung.");
+const trachea = pipe({ path: [[c[0], tp[1] + 0.8, c[2]], [c[0], c[1] + 1.0, c[2]]], radius: 0.18, flanges: false, role: "body" });
+const bronchusL = pipe({ path: [[c[0], c[1] + 1.0, c[2]], [c[0] - 0.8, c[1] + 0.2, c[2]]], radius: 0.12, flanges: false, role: "body" });
+const bronchusR = pipe({ path: [[c[0], c[1] + 1.0, c[2]], [c[0] + 0.8, c[1] + 0.2, c[2]]], radius: 0.12, flanges: false, role: "body" });
+label(trachea, "Trachea");
+label(bronchusL, "Bronchi");
+
+say("Each bronchus leads into a lung, a soft spongy bag. The lungs have no muscle of their own, so they simply follow the movement around them.");
+const lungProfile = [[0, -1.1], [0.6, -0.8], [0.85, 0], [0.7, 0.8], [0, 1.1]];
+const lungL = lathe(lungProfile, { at: [c[0] - 1.0, c[1] - 0.5, c[2]], role: "organic", solid: true });
+const lungR = lathe(lungProfile, { at: [c[0] + 1.0, c[1] - 0.5, c[2]], role: "organic", solid: true });
+animate(lungL, "pulse", { speed: 0.5 });
+animate(lungR, "pulse", { speed: 0.5 });
+label(lungL, "Lung");
+
+say("When you breathe in, the diaphragm tightens and moves down. This makes room, the lungs stretch bigger, and fresh air rushes down the trachea.");
+flow([[c[0], tp[1] + 1.2, c[2]], [c[0], c[1] + 1.0, c[2]], [c[0] - 0.8, c[1] + 0.2, c[2]]], "air");
+flow([[c[0], c[1] + 1.0, c[2]], [c[0] + 0.8, c[1] + 0.2, c[2]]], "air");
 highlight(diaphragm);
+
+say("At the ends of the tubes are tiny air sacs, where oxygen passes into the blood. Then the diaphragm relaxes, the lungs shrink, and the used air flows back out.");
+const sacL = sphere(0.22, { at: [c[0] - 0.8, c[1] + 0.0, c[2]], role: "fluid" });
+const sacR = sphere(0.22, { at: [c[0] + 0.8, c[1] + 0.0, c[2]], role: "fluid" });
+label(sacL, "Air sacs");
+flow([[c[0] + 0.8, c[1] + 0.2, c[2]], [c[0], c[1] + 1.0, c[2]], [c[0], tp[1] + 1.2, c[2]]], "gas");
+
+say("So breathing is a cycle. The diaphragm moves down, air flows in and the lungs fill, then it moves up and the air flows out.");
 highlight(lungL);
 highlight(lungR);

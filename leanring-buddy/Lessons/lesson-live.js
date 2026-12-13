@@ -618,8 +618,22 @@
       updaters: context.updaters, housingMeshes: context.housing.length ? context.housing : null, restPositions: restPositions,
       container: spec.container, seeThrough: spec.seeThrough, defaultMotion: spec.defaultMotion
     };
+    addCenterAnchor(context.root, context.body, context.anchors);
     decorate(context.root);
     return attachAnchorMethod(context.root);
+  }
+
+  // Every part has a "center" anchor at the middle of its bounding box (a kind may define its own, as chamber does),
+  // so a part can always be placed by its middle, which keeps it inside the housing it is put in.
+  function addCenterAnchor(root, body, anchors) {
+    if (anchors.center) { return; }
+    root.updateMatrixWorld(true);
+    var middle = new THREE.Box3().setFromObject(root).getCenter(new THREE.Vector3());
+    var node = new THREE.Object3D();
+    node.name = "center";
+    node.position.copy(body.worldToLocal(middle));
+    body.add(node);
+    anchors.center = node;
   }
 
   // ---- Primitives (the model's own shapes) ----------------------------------------------
@@ -632,6 +646,7 @@
       updaters: [], housingMeshes: null, restPositions: {}, container: container !== false, seeThrough: role === "glass", defaultMotion: null, mesh: mesh
     };
     addEdges(mesh);
+    addCenterAnchor(root, root, root.userData.anchors);
     return attachAnchorMethod(root);
   }
 
@@ -991,16 +1006,49 @@
   // Where to put the camera so the whole box sits inside the central 90% of a panel of any shape: the
   // camera looks at the centre of the box's bounding sphere from `direction`, at the distance where that
   // sphere fills about 80% of the narrower view angle. The sphere contains the box, so the box always fits.
+  // Where to put the camera so the box fills the panel: looks at the box centre from `direction` and moves in or
+  // out until the box's eight corners just reach `fill` (default 0.78) of the panel's half-size on the limiting
+  // axis. That leaves a margin inside the 90% fit line and lets the real object, which is smaller than the corner
+  // box, cover about 55% to 80% of the panel. (A bounding sphere, used before, left the object at about a quarter.)
   function fitCamera(box, settings) {
     var center = box.getCenter(new THREE.Vector3());
-    var radius = Math.max(box.getSize(new THREE.Vector3()).length() / 2, settings.minimumRadius || 0.6);
-    var verticalHalf = THREE.MathUtils.degToRad(settings.fov / 2);
-    var horizontalHalf = Math.atan(Math.tan(verticalHalf) * settings.aspect);
-    var distance = radius / Math.sin(Math.min(verticalHalf, horizontalHalf)) * (settings.margin || 1.15);
+    var halfSize = box.getSize(new THREE.Vector3()).multiplyScalar(0.5);
+    var radius = Math.max(halfSize.length(), settings.minimumRadius || 0.6);
+    // A tiny box is treated as at least minimumRadius big, so the camera never dives into a speck.
+    if (halfSize.length() < radius) { halfSize.multiplyScalar(radius / Math.max(halfSize.length(), 1e-6)); }
     var direction = settings.direction.clone();
     if (direction.lengthSq() < 1e-6) { direction.set(0.25, 0.35, 1); }
     direction.normalize();
-    return { position: center.clone().addScaledVector(direction, distance), target: center };
+    var fill = settings.fill || 0.78;
+    var probe = new THREE.PerspectiveCamera(settings.fov, settings.aspect, 0.01, 1000);
+    var corner = new THREE.Vector3();
+    function widestNormalizedExtent(distance) {
+      probe.position.copy(center).addScaledVector(direction, distance);
+      probe.lookAt(center);
+      probe.updateMatrixWorld(true);
+      probe.updateProjectionMatrix();
+      var widest = 0;
+      [-1, 1].forEach(function (sx) { [-1, 1].forEach(function (sy) { [-1, 1].forEach(function (sz) {
+        corner.set(center.x + sx * halfSize.x, center.y + sy * halfSize.y, center.z + sz * halfSize.z).project(probe);
+        widest = Math.max(widest, Math.abs(corner.x), Math.abs(corner.y));
+      }); }); });
+      return widest;
+    }
+    // The camera must stay outside the box's bounding sphere (every corner in front of it); the extent only
+    // shrinks as the camera moves back, so bisect between that and a far point.
+    var near = radius * 1.02, far = radius * 60;
+    for (var step = 0; step < 40; step++) {
+      var middle = (near + far) / 2;
+      if (widestNormalizedExtent(middle) > fill) { near = middle; } else { far = middle; }
+    }
+    return { position: center.clone().addScaledVector(direction, far), target: center };
+  }
+
+  // How much of the panel the object covers on its limiting axis: the larger of its projected width and height,
+  // as a share of the panel's width and height (0..1).
+  function fillFraction(parts, camera) {
+    var projected = projectedBounds(parts, camera);
+    return Math.max(projected.maxX - projected.minX, projected.maxY - projected.minY) / 2;
   }
 
   // Normalized (-1..1) screen box of every mesh of the given parts, as the camera sees them now.
@@ -1064,6 +1112,12 @@
   }
 
   // attach(part, "pin", other.anchor("rod")): move `part` so its named anchor lands exactly on the target.
+  // The part an anchor (or the part itself) belongs to.
+  function owningPart(node) {
+    while (node && !(node.userData && node.userData.anchors)) { node = node.parent; }
+    return node || null;
+  }
+
   function attach(part, ownAnchorName, target) {
     if (!part || !part.isObject3D || !target || !target.isObject3D) { throw new Error("attach needs a part, one of its anchor names, and a target part or anchor"); }
     var ownAnchor = part.anchor ? part.anchor(ownAnchorName) : null;
@@ -1075,7 +1129,39 @@
     part.position.copy(part.parent ? part.parent.worldToLocal(partWorld) : partWorld);
     part.updateMatrixWorld(true);
     if (part.userData.baseScale) { part.userData.baseScale = part.scale.clone(); }
+    part.userData.attachedTo = owningPart(target);
     return part;
+  }
+
+  // Parts that stick out of the housing they are meant to sit in. A part belongs to a see-through housing (chamber,
+  // cabinet) when it was attach()ed to one of its anchors or its middle lies inside it. It escapes when its box leaves
+  // the housing's box by more than `ratio` of the housing's size on any axis. Pipes, wires and ducts (they route out
+  // of housings on purpose) and shafts (they stick out of what they drive) are not checked.
+  var LEAVES_HOUSING_BY_DESIGN = { pipe: true, wire: true, duct: true, shaft: true };
+  function escapingParts(parts, ratio) {
+    var allowed = ratio === undefined ? 0.1 : ratio;
+    var boxes = new Map();
+    parts.forEach(function (part) { part.updateMatrixWorld(true); boxes.set(part, new THREE.Box3().setFromObject(part)); });
+    var escaping = [];
+    parts.forEach(function (part) {
+      if (LEAVES_HOUSING_BY_DESIGN[part.userData.kind] || String(part.userData.kind).indexOf("primitive:") === 0 && part.userData.seeThrough) { return; }
+      var partBox = boxes.get(part);
+      if (partBox.isEmpty()) { return; }
+      var middle = partBox.getCenter(new THREE.Vector3());
+      var escapes = parts.some(function (housing) {
+        if (housing === part || !housing.userData.seeThrough || String(housing.userData.kind).indexOf("primitive:") === 0) { return false; }
+        var housingBox = boxes.get(housing);
+        if (housingBox.isEmpty()) { return false; }
+        if (part.userData.attachedTo !== housing && !housingBox.containsPoint(middle)) { return false; }
+        var housingSize = housingBox.getSize(new THREE.Vector3());
+        return ["x", "y", "z"].some(function (axis) {
+          var overshoot = Math.max(partBox.max[axis] - housingBox.max[axis], housingBox.min[axis] - partBox.min[axis], 0);
+          return overshoot > allowed * housingSize[axis];
+        });
+      });
+      if (escapes) { escaping.push(part); }
+    });
+    return escaping;
   }
 
   function triangleCount(parts) {
@@ -2162,7 +2248,7 @@
     cutaway: cutaway, applyGhost: applyGhost, clearGhost: clearGhost, applyMotion: applyMotion, createFlow: createFlow, flowMedia: FLOW_MEDIA, createWorld: createWorld,
     ownMeshes: ownMeshes, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR,
     fitCamera: fitCamera, projectedBounds: projectedBounds, floatingParts: floatingParts, attach: attach, partBounds: partBounds, triangleCount: triangleCount,
-    frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, edgeSourceGeometry: edgeSourceGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
+    frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, fillFraction: fillFraction, escapingParts: escapingParts, edgeSourceGeometry: edgeSourceGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
   };
 })(typeof window !== "undefined" ? window : globalThis);
 
@@ -2425,7 +2511,7 @@
   var explicitViewThisBeat = false;
   var frameTimer = null;
   var labelCounter = 0;
-  var stats = { statementsRun: 0, statementsSkipped: 0, skippedReasons: [], slowest: [], say: 0, autoCutaways: 0, firstStatementAt: null, lastStatementAt: null };
+  var stats = { statementsRun: 0, statementsSkipped: 0, skippedReasons: [], slowest: [], say: 0, autoCutaways: 0, firstStatementAt: null, lastStatementAt: null, firstFeedEpochMs: null, firstStatementScannedEpochMs: null, firstRunEpochMs: null };
 
   var studio = { steps: [], currentStep: -1, variant: null, pause: function () {}, seekStep: seekStep };
   window.__studio = studio;
@@ -2439,6 +2525,7 @@
   var sandbox = null;
 
   function runStatement(statement) {
+    if (stats.firstRunEpochMs === null) { stats.firstRunEpochMs = Date.now(); }
     var startedAt = performance.now();
     var outcome = sandbox.run(statement);
     var now = performance.now();
@@ -2460,6 +2547,7 @@
   var scanner = window.LessonScanner.create();
 
   function handleStatement(statement) {
+    if (stats.firstStatementScannedEpochMs === null) { stats.firstStatementScannedEpochMs = Date.now(); }
     if (/^say\s*\(/.test(statement)) { runStatement(statement); return; }
     var beat = beats[beats.length - 1];
     // Before the first say(): set-up code runs at once. After it: now if the narrator is already on that beat, else when it gets there.
@@ -2468,6 +2556,7 @@
 
   function feed(text) {
     if (typeof text !== "string") { return; }
+    if (stats.firstFeedEpochMs === null) { stats.firstFeedEpochMs = Date.now(); }
     scanner.push(text).forEach(handleStatement);
   }
 
@@ -2708,7 +2797,7 @@
       return {
         statementsRun: stats.statementsRun, statementsSkipped: stats.statementsSkipped, skippedReasons: stats.skippedReasons.slice(),
         beats: beats.length, parts: world.parts.length, partsByKind: partsByKind, labels: labels.length,
-        cutawaysCsg: cutawaysCsg, cutawaysGhost: cutawaysGhost, autoCutaways: stats.autoCutaways, slowestStatements: stats.slowest.slice()
+        cutawaysCsg: cutawaysCsg, cutawaysGhost: cutawaysGhost, autoCutaways: stats.autoCutaways, slowestStatements: stats.slowest.slice(), lastStatementAtMs: stats.lastStatementAt, pendingCuts: world.pendingCuts(), timelineEpochMs: { firstFeed: stats.firstFeedEpochMs, firstStatementScanned: stats.firstStatementScannedEpochMs, firstRun: stats.firstRunEpochMs }
       };
     },
     // The app asks this (CSS pixels, top-left origin) to decide whether the panel takes mouse events here or lets
