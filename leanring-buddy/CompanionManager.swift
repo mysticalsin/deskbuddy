@@ -89,6 +89,10 @@ final class CompanionManager: ObservableObject {
     private var notchAndRealtimeCancellables = Set<AnyCancellable>()
     /// Draws the model's on-screen marks (circles, arrows, notes…) paced with speech.
     let screenDrawingController = ScreenDrawingController()
+    /// Pictures the companion shows when asked what something looks like ([IMAGES:query] tags).
+    let imageGalleryCardWindowManager = ImageGalleryCardWindowManager()
+    /// The in-flight image search for the current reply; cancelled by the next turn.
+    private var imageCardSearchTask: Task<Void, Never>?
     /// Lets the model operate the Mac (computer use) for a task, but only after
     /// the user allows it on a consent card. Esc or talking hands control back.
     let takeoverSession = TakeoverSession()
@@ -433,6 +437,7 @@ final class CompanionManager: ObservableObject {
         proactiveSuggestionsController.stop()
         localMCP.stop()
         screenDrawingController.clearAll()
+        dismissImageCard()
         buddyDictationManager.cancelCurrentDictation()
         overlayWindowManager.hideOverlay()
         transientHideTask?.cancel()
@@ -653,6 +658,7 @@ final class CompanionManager: ObservableObject {
             elevenLabsTTSClient.stopPlayback()
             clearDetectedElementLocation()
             screenDrawingController.clearAll()
+            dismissImageCard()
 
             // Dismiss the onboarding prompt if it's showing
             if showOnboardingPrompt {
@@ -755,7 +761,8 @@ final class CompanionManager: ObservableObject {
             ScreenDrawingController.modelDrawingInstructions,
             TakeoverSession.modelTakeoverInstructions,
             AgentJobsController.modelJobInstructions,
-            RoutinesController.modelRoutineInstructions
+            RoutinesController.modelRoutineInstructions,
+            ImageGalleryCardWindowManager.modelImageInstructions
         ]
         if UserMemoryStore.shared.isMemoryEnabled {
             promptSections.append(UserMemoryTagParser.modelMemoryInstructions)
@@ -816,9 +823,11 @@ final class CompanionManager: ObservableObject {
                         let liveSpokenText = DrawingProgramExtractor.liveSpokenText(fromStreamingResponse: accumulatedResponseText)
                         let liveSpokenTextWithoutTakeoverTags = TakeoverTagParser.parse(liveSpokenText).textWithoutTakeoverTags
                         let liveSpokenTextWithoutJobTags = AgentJobTagParser.parse(liveSpokenTextWithoutTakeoverTags).spokenText
-                        // Also hides a [REMEMBER:…] tag that has only partly arrived.
+                        // Also hides an [IMAGES:…] or [REMEMBER:…] tag that has only partly arrived.
+                        let liveSpokenTextWithoutImageTags =
+                            ImageCardTagParser.liveSpokenText(fromStreamingResponse: liveSpokenTextWithoutJobTags)
                         self?.notchViewModel.assistantResponseText =
-                            UserMemoryTagParser.liveSpokenText(fromStreamingResponse: liveSpokenTextWithoutJobTags)
+                            UserMemoryTagParser.liveSpokenText(fromStreamingResponse: liveSpokenTextWithoutImageTags)
                     }
                 )
 
@@ -844,7 +853,14 @@ final class CompanionManager: ObservableObject {
                 }
 
                 let agentJobTagParseResult = AgentJobTagParser.parse(memoryTagParseResult.spokenText)
-                let responseTextWithoutTakeoverTag = agentJobTagParseResult.spokenText
+
+                // [IMAGES:<query>] shows a card of pictures; like the other tags it is never spoken.
+                let imageCardTagParseResult = ImageCardTagParser.parse(agentJobTagParseResult.spokenText)
+                if let imageSearchQuery = imageCardTagParseResult.imageSearchQueries.first {
+                    showImageCard(forSearchQuery: imageSearchQuery)
+                }
+
+                let responseTextWithoutTakeoverTag = imageCardTagParseResult.spokenText
                 let cursorScreenCaptureForJobs = screenCaptures.first(where: { $0.isCursorScreen }) ?? screenCaptures.first
                 for jobTaskDescription in agentJobTagParseResult.jobTaskDescriptions {
                     startBackgroundJob(taskDescription: jobTaskDescription, screenshotJPEG: cursorScreenCaptureForJobs?.imageData)
@@ -1146,9 +1162,33 @@ final class CompanionManager: ObservableObject {
             showCursorOverlayTransientlyIfHidden()
             clearDetectedElementLocation()
             screenDrawingController.clearAll()
+            dismissImageCard()
             lastTranscript = typedText
             sendTranscriptToClaudeWithScreenshot(transcript: typedText)
         }
+    }
+
+    /// Searches for pictures matching an [IMAGES:query] tag and shows the card.
+    /// A failed search only logs: the spoken answer already stands on its own.
+    /// Cancelled (and its card dismissed) by the next turn via `dismissImageCard()`.
+    private func showImageCard(forSearchQuery imageSearchQuery: String) {
+        imageCardSearchTask?.cancel()
+        imageCardSearchTask = Task { @MainActor [weak self] in
+            do {
+                let foundImages = try await ImageSearchClient.shared.searchImages(query: imageSearchQuery)
+                guard !Task.isCancelled else { return }
+                self?.imageGalleryCardWindowManager.present(query: imageSearchQuery, images: foundImages)
+            } catch {
+                print("⚠️ Image search failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Cancels a pending image search and removes the picture card.
+    private func dismissImageCard() {
+        imageCardSearchTask?.cancel()
+        imageCardSearchTask = nil
+        imageGalleryCardWindowManager.dismiss()
     }
 
     /// The notch's stop button: silence and cancel whatever is in flight.
@@ -1164,6 +1204,7 @@ final class CompanionManager: ObservableObject {
         voiceState = .idle
         notchViewModel.activity = .idle
         screenDrawingController.clearAll()
+        dismissImageCard()
         if takeoverSession.state.isRunning {
             takeoverSession.handBack(reason: "stopped from the notch")
         }
