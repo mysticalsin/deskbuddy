@@ -199,6 +199,50 @@ do {
     }
 }
 
+// MARK: - Image card tags
+
+print("ImageCardTagParser")
+do {
+    let parseResult = ImageCardTagParser.parse("Here is what it looks like. [IMAGES:golden gate bridge at sunset] Hope that helps.")
+    check(parseResult.imageSearchQueries == ["golden gate bridge at sunset"], "extracts the [IMAGES:query] query")
+    check(parseResult.spokenText == "Here is what it looks like. Hope that helps.", "spoken text drops the tag and tidies spaces")
+
+    let lowercaseResult = ImageCardTagParser.parse("Look [images: red panda ]")
+    check(lowercaseResult.imageSearchQueries == ["red panda"], "tag name is case-insensitive and the query is trimmed")
+
+    let emptyQueryResult = ImageCardTagParser.parse("Nothing [IMAGES:   ] here")
+    check(emptyQueryResult.imageSearchQueries.isEmpty && emptyQueryResult.spokenText == "Nothing here", "an empty query is dropped but the tag is still removed")
+
+    let twoTagResult = ImageCardTagParser.parse("[IMAGES:cats] and [IMAGES:dogs]")
+    check(twoTagResult.imageSearchQueries == ["cats", "dogs"], "several tags come back in reply order")
+
+    let noTagResult = ImageCardTagParser.parse("Plain reply with [POINT:1,2:x] inside.")
+    check(noTagResult.imageSearchQueries.isEmpty && noTagResult.spokenText == "Plain reply with [POINT:1,2:x] inside.", "other tags are left alone")
+
+    let unclosedResult = ImageCardTagParser.parse("Look [IMAGES:never closes")
+    check(unclosedResult.imageSearchQueries.isEmpty && unclosedResult.spokenText == "Look [IMAGES:never closes", "an unclosed tag is left in place by parse")
+
+    let multilineResult = ImageCardTagParser.parse("Line one.\n[IMAGES:cats]\nLine two.")
+    check(multilineResult.spokenText == "Line one.\n\nLine two.", "line breaks are kept")
+}
+
+print("ImageCardTagParser streaming")
+do {
+    check(ImageCardTagParser.liveSpokenText(fromStreamingResponse: "Here it is [") == "Here it is", "a lone trailing bracket is held back")
+    check(ImageCardTagParser.liveSpokenText(fromStreamingResponse: "Here it is [IMA") == "Here it is", "a partial tag name is held back")
+    check(ImageCardTagParser.liveSpokenText(fromStreamingResponse: "Here it is [IMAGES:gold") == "Here it is", "a tag with a half-arrived query is held back")
+    check(ImageCardTagParser.liveSpokenText(fromStreamingResponse: "Here it is [IMAGES:gold] now") == "Here it is now", "a complete tag is removed")
+    check(ImageCardTagParser.liveSpokenText(fromStreamingResponse: "Press [Cmd] now") == "Press [Cmd] now", "an unrelated bracket pair is kept")
+    check(ImageCardTagParser.liveSpokenText(fromStreamingResponse: "Press [Cm") == "Press [Cm", "an unrelated partial bracket is kept")
+    let replyWithTag = "Sure. [IMAGES:eiffel tower] That is it."
+    var everyPrefixIsClean = true
+    for prefixLength in 0...replyWithTag.count {
+        let livePrefixText = ImageCardTagParser.liveSpokenText(fromStreamingResponse: String(replyWithTag.prefix(prefixLength)))
+        if livePrefixText.contains("[") || livePrefixText.contains("IMAGES") { everyPrefixIsClean = false }
+    }
+    check(everyPrefixIsClean, "no streaming prefix ever shows tag markup")
+}
+
 print("\ndrawing logic tests: \(passedCheckCount)/\(passedCheckCount + failedCheckCount) passed")
 if failedCheckCount > 0 {
     exit(1)
