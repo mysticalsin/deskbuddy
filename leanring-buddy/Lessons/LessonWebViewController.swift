@@ -24,6 +24,17 @@
 import AppKit
 import WebKit
 
+/// `WKWebView.acceptsFirstMouse(for:)` is false. On an inactive window (the
+/// lesson panel is non-activating, so it is inactive whenever the user is in
+/// another app) AppKit then spends the first mouseDown on making the window key
+/// and never delivers it to the page, so the first drag did nothing. Returning
+/// true delivers that first click and drag to the page like any later one.
+final class LessonWebView: WKWebView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+}
+
 @MainActor
 final class LessonWebViewController: NSObject {
     static let messageHandlerName = "deskbuddyLesson"
@@ -62,7 +73,7 @@ final class LessonWebViewController: NSObject {
         )
         webViewConfiguration.userContentController.addUserScript(bridgeScript)
 
-        webView = WKWebView(frame: .zero, configuration: webViewConfiguration)
+        webView = LessonWebView(frame: .zero, configuration: webViewConfiguration)
         super.init()
 
         // No box: the page background must not be painted by the web view either.

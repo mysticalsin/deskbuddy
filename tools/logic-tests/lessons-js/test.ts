@@ -174,3 +174,24 @@ describe("lesson image manifests", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// First-drag bug: WKWebView.acceptsFirstMouse(for:) is false, so the first
+// mouseDown on an inactive panel only made it key and never reached the page.
+// The lesson web view must be a subclass that accepts the first mouse.
+// (The behavioural proof is the WebKit harness; this guards the source.)
+// ---------------------------------------------------------------------------
+
+describe("lesson web view accepts the first mouse", () => {
+  const webViewControllerText = readFileSync(join(lessonsDirectory, "LessonWebViewController.swift"), "utf8");
+
+  test("defines a WKWebView subclass whose acceptsFirstMouse returns true", () => {
+    expect(webViewControllerText).toMatch(/final class LessonWebView: WKWebView/);
+    expect(webViewControllerText).toMatch(/override func acceptsFirstMouse\(for event: NSEvent\?\) -> Bool \{\s*true\s*\}/);
+  });
+
+  test("the controller builds that subclass, not a plain WKWebView", () => {
+    expect(webViewControllerText).toMatch(/LessonWebView\(frame: \.zero, configuration: webViewConfiguration\)/);
+    expect(webViewControllerText).not.toMatch(/= WKWebView\(frame: \.zero/);
+  });
+});
