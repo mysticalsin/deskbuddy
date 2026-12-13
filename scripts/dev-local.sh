@@ -31,6 +31,7 @@ OPTIONAL_KEY_NAMES=(
   ASSEMBLYAI_API_KEY      # streaming transcription (else Apple Speech)
   OPENAI_API_KEY          # realtime voice engine, gpt-* agent models
   COMPOSIO_API_KEY        # connected apps (Gmail, Slack, ...)
+  BRAVE_API_KEY           # picture cards and photo() (else keyless Wikimedia Commons)
   SUPABASE_JWT_SECRET     # signed-in accounts (HS256 tokens)
   STRIPE_SECRET_KEY       # billing checkout and portal
   STRIPE_WEBHOOK_SECRET   # billing webhook

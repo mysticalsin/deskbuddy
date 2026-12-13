@@ -39,7 +39,7 @@ var deskbuddyDraw = (function () {
   // be global is shadowed with `undefined` (see SHADOWED_GLOBAL_NAMES).
   var DSL_FUNCTION_NAMES = [
     "say", "arrow", "circle", "box", "underline", "highlight", "label",
-    "point", "check", "cross", "number", "note", "screen", "clear"
+    "point", "check", "cross", "number", "note", "photo", "screen", "clear"
   ];
 
   // Host and runtime globals hidden from model code. JavaScriptCore contexts
@@ -335,6 +335,7 @@ var deskbuddyDraw = (function () {
         anchor: fields.anchor || null,
         frame: fields.frame || null,
         label: fields.label === undefined ? null : fields.label,
+        query: fields.query === undefined ? null : fields.query,
         labelPosition: fields.labelPosition || null,
         labelAlignment: fields.labelAlignment || null,
         style: {
@@ -533,6 +534,26 @@ var deskbuddyDraw = (function () {
           anchor: roundedPoint(noteX, noteY),
           label: noteText,
           tone: "sticky",
+          tiltDegrees: roundToTenth(strokes.randomBetween(-3, 3))
+        }));
+      },
+
+      // A polaroid-style picture: the app looks up `query` and draws the first
+      // result inside the frame, with `caption` (optional) written below it.
+      photo: function photo(photoX, photoY, photoWidth, photoHeight, query, caption) {
+        var signature = "photo(x, y, width, height, query, caption)";
+        requireNumber(signature, "x", photoX);
+        requireNumber(signature, "y", photoY);
+        requirePositiveNumber(signature, "width", photoWidth);
+        requirePositiveNumber(signature, "height", photoHeight);
+        var searchQuery = cleanText(query);
+        if (!searchQuery) throw new TypeError(signature + ": query must not be empty");
+        appendMark(makeMark("photo", {
+          anchor: roundedPoint(photoX + photoWidth / 2, photoY + photoHeight / 2),
+          frame: [roundToTenth(photoX), roundToTenth(photoY), roundToTenth(photoWidth), roundToTenth(photoHeight)],
+          label: cleanText(caption),
+          query: searchQuery,
+          tone: "photo",
           tiltDegrees: roundToTenth(strokes.randomBetween(-3, 3))
         }));
       },

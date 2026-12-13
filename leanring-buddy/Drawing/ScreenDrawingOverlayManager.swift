@@ -44,6 +44,8 @@ final class ScreenDrawingOverlayManager {
 
     private var canvasPanelsByDisplayKey: [String: ScreenDrawingCanvasPanel] = [:]
     private var renderedMarkGroups: [RenderedMarkGroup] = []
+    /// Image lookups still running for photo cards, keyed by the card's container layer.
+    private var photoLoadTasksByContainerLayer: [ObjectIdentifier: Task<Void, Never>] = [:]
     /// The display the Clear button is shown on (the first one drawn on).
     private var clearButtonDisplayFrame: CGRect?
     private var clearButtonPanel: ScreenDrawingClearButtonPanel?
@@ -97,6 +99,8 @@ final class ScreenDrawingOverlayManager {
             addNumberBadge(for: mark, renderContext: renderContext)
         case .note:
             addStickyNoteCard(for: mark, renderContext: renderContext)
+        case .photo:
+            addPhotoCard(for: mark, renderContext: renderContext, containerLayer: containerLayer)
         case .point, .clear:
             break
         }
@@ -116,6 +120,8 @@ final class ScreenDrawingOverlayManager {
             renderedMarkGroup.containerLayer.removeFromSuperlayer()
         }
         renderedMarkGroups.removeAll()
+        photoLoadTasksByContainerLayer.values.forEach { $0.cancel() }
+        photoLoadTasksByContainerLayer.removeAll()
         for canvasPanel in canvasPanelsByDisplayKey.values {
             canvasPanel.orderOut(nil)
         }
@@ -139,6 +145,7 @@ final class ScreenDrawingOverlayManager {
         for renderedMarkGroup in renderedMarkGroups {
             if shouldRemove(renderedMarkGroup) {
                 renderedMarkGroup.containerLayer.removeFromSuperlayer()
+                photoLoadTasksByContainerLayer.removeValue(forKey: ObjectIdentifier(renderedMarkGroup.containerLayer))?.cancel()
             } else {
                 keptMarkGroups.append(renderedMarkGroup)
             }
@@ -424,6 +431,88 @@ final class ScreenDrawingOverlayManager {
 
         addPopInAnimation(to: wrapperLayer, beginTime: renderContext.revealBeginTime)
         renderContext.containerLayer.addSublayer(wrapperLayer)
+    }
+
+    /// A polaroid: white frame, slight tilt, caption in the bottom margin. The
+    /// picture is the first image search result for `mark.query`, fetched
+    /// through the worker; a grey placeholder shows until it arrives (and stays
+    /// if nothing is found). `mark.frame` is the picture area in screenshot space.
+    private func addPhotoCard(for mark: DrawingMark, renderContext: MarkRenderContext, containerLayer: CALayer) {
+        guard let photoFrame = mark.frame, let searchQuery = mark.query else { return }
+
+        let photoTopLeft = renderContext.canvasPoint(DrawingPoint(x: photoFrame.x, y: photoFrame.y))
+        let photoBottomRight = renderContext.canvasPoint(DrawingPoint(x: photoFrame.x + photoFrame.width, y: photoFrame.y + photoFrame.height))
+        let pictureSize = CGSize(width: abs(photoBottomRight.x - photoTopLeft.x), height: abs(photoTopLeft.y - photoBottomRight.y))
+
+        let polaroidBorder: CGFloat = 8
+        let captionText = mark.label
+        var captionTextLayer: CATextLayer?
+        var captionHeight: CGFloat = 0
+        if let captionText {
+            let captionFont = ScreenDrawingInk.handwritingFont(size: 14, isBold: false)
+            let (textLayer, textSize) = makeTextLayer(text: captionText, font: captionFont, textColor: NSColor(white: 0.15, alpha: 1), maximumWidth: pictureSize.width, contentsScale: renderContext.contentsScale)
+            textLayer.alignmentMode = .center
+            captionTextLayer = textLayer
+            captionHeight = textSize.height
+        }
+        // A polaroid always has a wider bottom margin, with or without a caption.
+        let bottomMargin = max(polaroidBorder * 2, captionHeight + polaroidBorder * 2)
+        let cardSize = CGSize(width: pictureSize.width + polaroidBorder * 2, height: pictureSize.height + polaroidBorder + bottomMargin)
+
+        // The frame's top-left in screenshot space is the picture's top-left,
+        // which sits one border inside the card.
+        let cardFrame = Self.frameKeptInside(
+            renderContext.canvasBounds,
+            frame: CGRect(x: photoTopLeft.x - polaroidBorder, y: photoTopLeft.y + polaroidBorder - cardSize.height, width: cardSize.width, height: cardSize.height)
+        )
+
+        // The wrapper pops in; the card inside carries the tilt, so the two
+        // transforms never fight.
+        let wrapperLayer = CALayer()
+        wrapperLayer.frame = cardFrame
+
+        let cardLayer = CALayer()
+        cardLayer.frame = CGRect(origin: .zero, size: cardSize)
+        cardLayer.backgroundColor = NSColor.white.cgColor
+        cardLayer.cornerRadius = 3
+        cardLayer.shadowColor = NSColor.black.cgColor
+        cardLayer.shadowOpacity = 0.35
+        cardLayer.shadowRadius = 8
+        cardLayer.shadowOffset = CGSize(width: 0, height: -4)
+        let tiltRadians = CGFloat(mark.style.tiltDegrees ?? 0) * .pi / 180
+        cardLayer.transform = CATransform3DMakeRotation(-tiltRadians, 0, 0, 1)
+
+        let pictureLayer = CALayer()
+        pictureLayer.frame = CGRect(x: polaroidBorder, y: bottomMargin, width: pictureSize.width, height: pictureSize.height)
+        pictureLayer.backgroundColor = NSColor(white: 0.82, alpha: 1).cgColor
+        pictureLayer.contentsGravity = .resizeAspectFill
+        pictureLayer.masksToBounds = true
+        pictureLayer.contentsScale = renderContext.contentsScale
+        cardLayer.addSublayer(pictureLayer)
+
+        if let captionTextLayer {
+            captionTextLayer.frame = CGRect(x: polaroidBorder, y: (bottomMargin - captionHeight) / 2, width: pictureSize.width, height: captionHeight)
+            cardLayer.addSublayer(captionTextLayer)
+        }
+        wrapperLayer.addSublayer(cardLayer)
+
+        addPopInAnimation(to: wrapperLayer, beginTime: renderContext.revealBeginTime)
+        renderContext.containerLayer.addSublayer(wrapperLayer)
+
+        let photoLoadTask = Task { @MainActor [weak pictureLayer] in
+            guard let firstImage = try? await ImageSearchClient.shared.searchImages(query: searchQuery, count: 1).first,
+                  let imageURL = firstImage.thumbnailURL ?? firstImage.fullImageURL,
+                  let (imageData, _) = try? await URLSession.shared.data(from: imageURL),
+                  !Task.isCancelled,
+                  let loadedImage = NSImage(data: imageData),
+                  let loadedCGImage = loadedImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                return
+            }
+            // The card may have been cleared while the image was loading.
+            guard let pictureLayer, pictureLayer.superlayer != nil else { return }
+            pictureLayer.contents = loadedCGImage
+        }
+        photoLoadTasksByContainerLayer[ObjectIdentifier(containerLayer)] = photoLoadTask
     }
 
     private func makeTextLayer(text: String, font: NSFont, textColor: NSColor, maximumWidth: CGFloat, contentsScale: CGFloat) -> (CATextLayer, CGSize) {

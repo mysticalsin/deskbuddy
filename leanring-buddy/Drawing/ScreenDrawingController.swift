@@ -171,6 +171,7 @@ final class ScreenDrawingController: ObservableObject {
     check(x, y) and cross(x, y): a tick or an x
     number(x, y, n): a numbered step badge
     note(x, y, text): a small sticky note (x, y is its top-left corner)
+    photo(x, y, width, height, query, caption): a polaroid-style picture of whatever the query finds online (x, y is the frame's top-left corner, caption is optional and sits under the picture). use it to show what something looks like next to what you explain
     screen(n): draw the following marks on screen n
     clear(): wipe what was drawn so far
     example:

@@ -199,6 +199,115 @@ do {
     }
 }
 
+// MARK: - Image card tags
+
+print("ImageCardTagParser")
+do {
+    let parseResult = ImageCardTagParser.parse("Here is what it looks like. [IMAGES:golden gate bridge at sunset] Hope that helps.")
+    check(parseResult.imageSearchQueries == ["golden gate bridge at sunset"], "extracts the [IMAGES:query] query")
+    check(parseResult.spokenText == "Here is what it looks like. Hope that helps.", "spoken text drops the tag and tidies spaces")
+
+    let lowercaseResult = ImageCardTagParser.parse("Look [images: red panda ]")
+    check(lowercaseResult.imageSearchQueries == ["red panda"], "tag name is case-insensitive and the query is trimmed")
+
+    let emptyQueryResult = ImageCardTagParser.parse("Nothing [IMAGES:   ] here")
+    check(emptyQueryResult.imageSearchQueries.isEmpty && emptyQueryResult.spokenText == "Nothing here", "an empty query is dropped but the tag is still removed")
+
+    let twoTagResult = ImageCardTagParser.parse("[IMAGES:cats] and [IMAGES:dogs]")
+    check(twoTagResult.imageSearchQueries == ["cats", "dogs"], "several tags come back in reply order")
+
+    let noTagResult = ImageCardTagParser.parse("Plain reply with [POINT:1,2:x] inside.")
+    check(noTagResult.imageSearchQueries.isEmpty && noTagResult.spokenText == "Plain reply with [POINT:1,2:x] inside.", "other tags are left alone")
+
+    let unclosedResult = ImageCardTagParser.parse("Look [IMAGES:never closes")
+    check(unclosedResult.imageSearchQueries.isEmpty && unclosedResult.spokenText == "Look [IMAGES:never closes", "an unclosed tag is left in place by parse")
+
+    let multilineResult = ImageCardTagParser.parse("Line one.\n[IMAGES:cats]\nLine two.")
+    check(multilineResult.spokenText == "Line one.\n\nLine two.", "line breaks are kept")
+}
+
+print("ImageCardTagParser streaming")
+do {
+    check(ImageCardTagParser.liveSpokenText(fromStreamingResponse: "Here it is [") == "Here it is", "a lone trailing bracket is held back")
+    check(ImageCardTagParser.liveSpokenText(fromStreamingResponse: "Here it is [IMA") == "Here it is", "a partial tag name is held back")
+    check(ImageCardTagParser.liveSpokenText(fromStreamingResponse: "Here it is [IMAGES:gold") == "Here it is", "a tag with a half-arrived query is held back")
+    check(ImageCardTagParser.liveSpokenText(fromStreamingResponse: "Here it is [IMAGES:gold] now") == "Here it is now", "a complete tag is removed")
+    check(ImageCardTagParser.liveSpokenText(fromStreamingResponse: "Press [Cmd] now") == "Press [Cmd] now", "an unrelated bracket pair is kept")
+    check(ImageCardTagParser.liveSpokenText(fromStreamingResponse: "Press [Cm") == "Press [Cm", "an unrelated partial bracket is kept")
+    let replyWithTag = "Sure. [IMAGES:eiffel tower] That is it."
+    var everyPrefixIsClean = true
+    for prefixLength in 0...replyWithTag.count {
+        let livePrefixText = ImageCardTagParser.liveSpokenText(fromStreamingResponse: String(replyWithTag.prefix(prefixLength)))
+        if livePrefixText.contains("[") || livePrefixText.contains("IMAGES") { everyPrefixIsClean = false }
+    }
+    check(everyPrefixIsClean, "no streaming prefix ever shows tag markup")
+}
+
+print("Photo marks")
+do {
+    let photoJSON = """
+    {"text":"look","marks":[{"kind":"photo","strokes":[],"anchor":[220,290],"frame":[100,200,240,180],"label":"San Francisco","query":"golden gate bridge","labelPosition":null,"labelAlignment":null,"style":{"tone":"photo","opacity":1,"lineWidth":3.5,"bandHeight":null,"tiltDegrees":-1.5},"screenIndex":null}]}
+    """
+    let photoBeat = try? JSONDecoder().decode(DrawingBeat.self, from: Data(photoJSON.utf8))
+    let photoMark = photoBeat?.marks.first
+    check(photoMark?.kind == .photo, "photo kind decodes")
+    check(photoMark?.query == "golden gate bridge" && photoMark?.label == "San Francisco", "photo query and caption decode")
+    check(photoMark?.frame == DrawingRect(x: 100, y: 200, width: 240, height: 180), "photo frame decodes")
+    check(photoMark?.isScreenPointingMark == true, "a photo is tied to what is on screen")
+    let markWithoutQueryJSON = """
+    {"text":"","marks":[{"kind":"box","strokes":[],"anchor":null,"frame":null,"label":null,"labelPosition":null,"labelAlignment":null,"style":{"tone":"ink","opacity":1,"lineWidth":3.5,"bandHeight":null,"tiltDegrees":null},"screenIndex":null}]}
+    """
+    let boxBeat = try? JSONDecoder().decode(DrawingBeat.self, from: Data(markWithoutQueryJSON.utf8))
+    check(boxBeat?.marks.first?.query == nil, "marks without a query still decode")
+}
+
+print("ImageSearchResponse")
+do {
+    let responseJSON = """
+    {"images":[{"url":"https://a.example/full.jpg","thumbnailUrl":"https://a.example/thumb.jpg","width":2000,"height":1200,"title":"Bridge","sourceDomain":"a.example"},{"url":"https://b.example/x.jpg","thumbnailUrl":"https://b.example/x-t.jpg","width":0,"height":0,"title":"","sourceDomain":"b.example"}]}
+    """
+    let decodedResponse = try? JSONDecoder().decode(ImageSearchResponse.self, from: Data(responseJSON.utf8))
+    check(decodedResponse?.images.count == 2, "images decode")
+    check(decodedResponse?.images.first?.thumbnailURL?.absoluteString == "https://a.example/thumb.jpg", "thumbnail url becomes a URL")
+    check(decodedResponse?.images.first?.fullImageURL?.absoluteString == "https://a.example/full.jpg", "full image url becomes a URL")
+    check(decodedResponse?.images.first?.sourceDomain == "a.example", "source domain decodes")
+    let unsafeSchemeImage = ImageSearchResultItem(url: "javascript:alert(1)", thumbnailUrl: "file:///etc/passwd", width: 1, height: 1, title: "", sourceDomain: "")
+    check(unsafeSchemeImage.fullImageURL == nil && unsafeSchemeImage.thumbnailURL == nil, "only http(s) urls are usable")
+    let requestBody = ImageSearchRequestBody(query: "cat", count: 6)
+    let encodedRequestBody = (try? JSONEncoder().encode(requestBody)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    check(encodedRequestBody?["query"] as? String == "cat" && encodedRequestBody?["count"] as? Int == 6, "request body encodes query and count")
+}
+
+print("\nForegroundApplicationChangeFilter")
+do {
+    let deskbuddyProcessIdentifier: pid_t = 100
+    let terminalProcessIdentifier: pid_t = 200
+    let finderProcessIdentifier: pid_t = 300
+    var foregroundChangeFilter = ForegroundApplicationChangeFilter(
+        ownProcessIdentifier: deskbuddyProcessIdentifier,
+        initialForegroundProcessIdentifier: terminalProcessIdentifier
+    )
+    check(!foregroundChangeFilter.isScreenContentChange(activatedProcessIdentifier: deskbuddyProcessIdentifier),
+          "Deskbuddy coming forward (panel or notch) is not a screen change")
+    check(!foregroundChangeFilter.isScreenContentChange(activatedProcessIdentifier: terminalProcessIdentifier),
+          "focus handed back to the app that was already in front is not a screen change")
+    check(foregroundChangeFilter.isScreenContentChange(activatedProcessIdentifier: finderProcessIdentifier),
+          "a different app coming forward is a screen change")
+    check(!foregroundChangeFilter.isScreenContentChange(activatedProcessIdentifier: finderProcessIdentifier),
+          "the new front app activating again is not another change")
+    check(foregroundChangeFilter.isScreenContentChange(activatedProcessIdentifier: terminalProcessIdentifier),
+          "switching back to the earlier app is a screen change")
+    check(foregroundChangeFilter.isScreenContentChange(activatedProcessIdentifier: nil),
+          "a Space change (no app) is always a screen change")
+
+    var filterWithUnknownStart = ForegroundApplicationChangeFilter(
+        ownProcessIdentifier: deskbuddyProcessIdentifier,
+        initialForegroundProcessIdentifier: nil
+    )
+    check(filterWithUnknownStart.isScreenContentChange(activatedProcessIdentifier: terminalProcessIdentifier),
+          "with no known front app, the first foreign activation is a screen change")
+}
+
 print("\ndrawing logic tests: \(passedCheckCount)/\(passedCheckCount + failedCheckCount) passed")
 if failedCheckCount > 0 {
     exit(1)

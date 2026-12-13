@@ -22,6 +22,7 @@ type Mark = {
   labelAlignment: string | null;
   style: { tone: string; opacity: number; lineWidth: number; bandHeight: number | null; tiltDegrees: number | null };
   screenIndex: number | null;
+  query?: string | null;
 };
 type Beat = { text: string; marks: Mark[] };
 type RunResult = { beats?: Beat[]; error?: string; line?: number | null };
@@ -132,6 +133,36 @@ describe("primitives", () => {
     expect(note.kind).toBe("note");
     expect(note.label).toBe("Remember to save first");
     expect(note.style.tiltDegrees).not.toBeNull();
+  });
+
+  test("photo() carries its frame, query and caption", () => {
+    const photo = onlyMark('photo(100, 200, 240, 180, "golden gate bridge", "San Francisco")');
+    expect(photo.kind).toBe("photo");
+    expect(photo.frame).toEqual([100, 200, 240, 180]);
+    expect(photo.query).toBe("golden gate bridge");
+    expect(photo.label).toBe("San Francisco");
+    expect(photo.anchor).toEqual([220, 290]);
+    expect(photo.strokes).toEqual([]);
+    expect(photo.style.tiltDegrees).not.toBeNull();
+    expect(Math.abs(photo.style.tiltDegrees!)).toBeLessThanOrEqual(3);
+  });
+
+  test("photo() caption is optional and text is tidied", () => {
+    const photo = onlyMark('photo(10, 20, 100, 80, "  red   panda ")');
+    expect(photo.query).toBe("red panda");
+    expect(photo.label).toBeNull();
+  });
+
+  test("photo() rejects bad arguments with a readable error", () => {
+    expect(runProgram('photo(10, 20, 0, 80, "cat")').error).toContain("width");
+    expect(runProgram('photo(10, 20, 100, -5, "cat")').error).toContain("height");
+    expect(runProgram('photo("a", 20, 100, 80, "cat")').error).toContain("x");
+    expect(runProgram("photo(10, 20, 100, 80)").error).toContain("query");
+    expect(runProgram('photo(10, 20, 100, 80, "   ")').error).toContain("query");
+  });
+
+  test("other marks have no query", () => {
+    expect(onlyMark("circle(10, 10, 5)").query ?? null).toBeNull();
   });
 
   test("clear() becomes an ordered clear mark", () => {
