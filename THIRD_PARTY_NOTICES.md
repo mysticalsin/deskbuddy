@@ -43,21 +43,38 @@ SOFTWARE.
 - Repository: https://github.com/mrdoob/three.js
 - Version: 0.187.0 (npm `three`, r187)
 - License: MIT, Copyright © 2010-2026 three.js authors
-- Vendored file: `leanring-buddy/Lessons/three.min.js`. npm `three@0.187.0` ships no
+- Vendored file: `leanring-buddy/Lessons/three.min.js` (783 KB, three.js plus the two libraries below). npm `three@0.187.0` ships no
   `three.module.min.js` (its module build is split over `three.module.js` and
   `three.core.js`, and ES module imports do not load from `file://` in a web view), so
   the classes `lesson-live.js` uses, plus `OrbitControls`, were bundled and minified into
   one classic script that sets `window.THREE`:
 
   ```
-  # entry.js imports WebGLRenderer, Scene, PerspectiveCamera, Group, Mesh, the box,
-  # cylinder, sphere, cone and torus geometries, MeshStandardMaterial, MeshBasicMaterial,
-  # the three light classes, Vector3, Color, Euler, DoubleSide from three/build/three.module.js
-  # and OrbitControls from three/examples/jsm/controls/OrbitControls.js, then sets window.THREE.
-  bun build entry.js --minify --format=iife --target=browser --outfile=three.min.js
+  # entry.js imports the classes lesson-live.js uses (renderer, scene, camera, lights,
+  # the box, cylinder, sphere, cone, torus, lathe, extrude, tube, capsule and ring geometries,
+  # EdgesGeometry, LineSegments, CatmullRomCurve3, standard and basic materials, maths classes)
+  # from three/build/three.module.js, OrbitControls from three/examples/jsm/controls/OrbitControls.js,
+  # and Evaluator, Brush and the operation constants from three-bvh-csg, then sets window.THREE.
+  bun build entry.js --minify --format=iife --target=browser --outfile=raw.js
+  # full-line // comments (which carry URLs) are stripped, then the licence banner is prepended
   ```
 
-The three.js license text:
+### three-bvh-csg (boolean cutaways in the live lesson runtime)
+
+- Project: three-bvh-csg, https://github.com/gkjohnson/three-bvh-csg
+- Version: 0.0.19 (npm `three-bvh-csg`)
+- License: MIT, Copyright (c) 2022 Garrett Johnson
+- Bundled into `leanring-buddy/Lessons/three.min.js` (see above); used by `cutaway()` and `subtract()`.
+
+### three-mesh-bvh (dependency of three-bvh-csg)
+
+- Project: three-mesh-bvh, https://github.com/gkjohnson/three-mesh-bvh
+- Version: 0.10.1 (npm `three-mesh-bvh`)
+- License: MIT, Copyright (c) 2018 Garrett Johnson
+- Bundled into `leanring-buddy/Lessons/three.min.js` (see above).
+
+The MIT license text of both libraries is the same as the three.js text below, with their
+own copyright lines above. The three.js license text:
 
 ```
 The MIT License
