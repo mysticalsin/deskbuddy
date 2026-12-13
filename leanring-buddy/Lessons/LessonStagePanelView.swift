@@ -24,6 +24,9 @@ import WebKit
 @MainActor
 final class LessonPointerHoverModel: ObservableObject {
     @Published var isPointerOverLesson = false
+    /// The move handle's AppKit view, so the panel manager can tell whether a
+    /// mouse-down landed on it (by frame, not hit testing) and start the drag.
+    weak var moveHandleView: NSView?
 }
 
 struct LessonStagePanelView: View {
@@ -53,7 +56,7 @@ struct LessonStagePanelView: View {
                         .allowsHitTesting(false)
                 }
 
-                LessonHoverControlsView(isVisible: pointerHover.isPointerOverLesson, onClose: onClose)
+                LessonHoverControlsView(isVisible: pointerHover.isPointerOverLesson, pointerHover: pointerHover, onClose: onClose)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                     .padding(10)
             }
@@ -98,11 +101,12 @@ private struct LessonFloatingPhotoView: View {
 /// until the pointer is over the lesson, so the object is all that shows.
 private struct LessonHoverControlsView: View {
     let isVisible: Bool
+    let pointerHover: LessonPointerHoverModel
     let onClose: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
-            LessonDragHandleView()
+            LessonDragHandleView(pointerHover: pointerHover)
 
             Button(action: onClose) {
                 Image(systemName: "xmark")
@@ -119,6 +123,7 @@ private struct LessonHoverControlsView: View {
 /// A round handle that moves the whole panel when dragged. Brightens on hover
 /// and shows the pointer cursor, like the other controls.
 private struct LessonDragHandleView: View {
+    let pointerHover: LessonPointerHoverModel
     @State private var isHovered = false
 
     var body: some View {
@@ -128,8 +133,9 @@ private struct LessonDragHandleView: View {
             .frame(width: 26, height: 26)
             .background(Circle().fill(isHovered ? DS.Colors.surface4 : DS.Colors.surface3))
             .overlay(Circle().stroke(DS.Colors.borderSubtle, lineWidth: 1))
-            // Dragging this circle moves the window.
-            .background(LessonWindowDragHandle())
+            // Marks where the handle is, so the panel manager's mouse-down
+            // monitor can start the window drag when it is pressed.
+            .background(LessonMoveHandleFrameMarker(pointerHover: pointerHover))
             .contentShape(Circle())
             .pointerCursor()
             .onHover { isHovered = $0 }
@@ -139,12 +145,19 @@ private struct LessonDragHandleView: View {
     }
 }
 
-/// An invisible view that lets a mouse-down on it drag the whole window.
-private struct LessonWindowDragHandle: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView { DragHandleNSView() }
-    func updateNSView(_ nsView: NSView, context: Context) {}
+/// An invisible AppKit view the size of the move handle. It does not take the
+/// press itself (`mouseDownCanMoveWindow` is ignored for this panel, and SwiftUI
+/// hit-tests on its own); it only gives the manager the handle's frame.
+private struct LessonMoveHandleFrameMarker: NSViewRepresentable {
+    let pointerHover: LessonPointerHoverModel
 
-    private final class DragHandleNSView: NSView {
-        override var mouseDownCanMoveWindow: Bool { true }
+    func makeNSView(context: Context) -> NSView {
+        let markerView = NSView()
+        pointerHover.moveHandleView = markerView
+        return markerView
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        pointerHover.moveHandleView = nsView
     }
 }

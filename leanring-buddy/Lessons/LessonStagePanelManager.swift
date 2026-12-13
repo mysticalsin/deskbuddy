@@ -36,21 +36,8 @@
 import AppKit
 import SwiftUI
 
-/// Borderless non-activating panel that can still become key, so a click on
-/// the lesson reaches the page and Esc works while it is focused.
-private final class LessonStagePanel: NSPanel {
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
-
-    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
-        frameRect
-    }
-}
-
 @MainActor
 final class LessonStagePanelManager {
-    /// One below the notch panel (26) and two below the consent card (27); the same level as the picture card.
-    static let lessonStageWindowLevel = NSWindow.Level(rawValue: 25)
     private static let escapeKeyCode: UInt16 = 53
     /// The object is about this wide: a share of the pointer's screen width.
     private static let panelScreenWidthFraction: CGFloat = 0.55
@@ -177,26 +164,7 @@ final class LessonStagePanelManager {
         let hostingView = NSHostingView(rootView: lessonStageView)
 
         let panelFrame = Self.defaultPanelFrame()
-        let lessonPanel = LessonStagePanel(
-            contentRect: panelFrame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        lessonPanel.level = Self.lessonStageWindowLevel
-        lessonPanel.isFloatingPanel = true
-        lessonPanel.isOpaque = false
-        lessonPanel.backgroundColor = .clear
-        // No box, so no window shadow either: the page draws its own soft drop shadow under the object.
-        lessonPanel.hasShadow = false
-        lessonPanel.hidesOnDeactivate = false
-        lessonPanel.isReleasedWhenClosed = false
-        lessonPanel.isExcludedFromWindowsMenu = true
-        lessonPanel.isMovable = true
-        // Plain left-drag on the page orbits the model; moving the panel is
-        // Option + drag or the hover move-handle (see `installMouseDownMonitor`).
-        lessonPanel.isMovableByWindowBackground = false
-        lessonPanel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+        let lessonPanel = LessonStagePanel.makeHologramPanel(contentRect: panelFrame)
         hostingView.frame = NSRect(origin: .zero, size: panelFrame.size)
         lessonPanel.contentView = hostingView
         HomeSettingsStore.shared.registerWindowForScreenRecordingVisibility(lessonPanel)
@@ -355,7 +323,8 @@ final class LessonStagePanelManager {
 
     // MARK: - Moving the panel
 
-    /// Option + left-drag anywhere on the panel moves it. The monitor sees the
+    /// Option + left-drag anywhere on the panel, or a left-drag on the hover
+    /// move handle, moves it. The monitor sees the
     /// mouse-down before the web view does, asks `LessonPointerGesture` what the
     /// gesture means and, for a move, hands the drag to AppKit (`performDrag`),
     /// which keeps tracking until the button is released. Every other gesture
@@ -364,10 +333,18 @@ final class LessonStagePanelManager {
         removeMouseDownMonitor()
         localMouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
             guard let self, let lessonPanel = self.lessonPanel, event.window === lessonPanel else { return event }
+            let moveHandleFrameInWindow = self.pointerHover.moveHandleView.map { moveHandleView in
+                moveHandleView.convert(moveHandleView.bounds, to: nil)
+            }
+            let isOverMoveHandle = LessonPointerGesture.isPointOverMoveHandle(
+                event.locationInWindow,
+                moveHandleFrameInWindow: moveHandleFrameInWindow,
+                isMoveHandleVisible: self.pointerHover.isPointerOverLesson
+            )
             let gestureAction = LessonPointerGesture.action(
                 forButton: .left,
                 optionKeyHeld: event.modifierFlags.contains(.option),
-                isOverMoveHandle: false // the move handle drags natively (mouseDownCanMoveWindow)
+                isOverMoveHandle: isOverMoveHandle
             )
             guard LessonPointerGesture.shouldHandleNatively(gestureAction) else { return event }
             lessonPanel.performDrag(with: event)

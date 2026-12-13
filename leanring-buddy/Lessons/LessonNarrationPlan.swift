@@ -20,6 +20,7 @@
 //  other than the current one (a line the user skipped or paused) is ignored.
 //
 
+import CoreGraphics
 import Foundation
 
 enum LessonNarrationInput: Equatable {
@@ -386,5 +387,15 @@ enum LessonPointerGesture {
     /// Only moving the panel is done by the app (`performDrag`); the rest goes to the page.
     static func shouldHandleNatively(_ action: Action) -> Bool {
         action == .moveWindow
+    }
+
+    /// Whether a mouse-down lands on the hover move handle. The handle is found
+    /// by its frame in the window (both in window coordinates) rather than by
+    /// AppKit hit testing: SwiftUI's hosting view hit-tests on its own, so an
+    /// AppKit view under the handle never reliably gets the press. A hidden
+    /// handle (pointer away from the lesson) cannot be grabbed.
+    static func isPointOverMoveHandle(_ pointInWindow: CGPoint, moveHandleFrameInWindow: CGRect?, isMoveHandleVisible: Bool) -> Bool {
+        guard isMoveHandleVisible, let moveHandleFrameInWindow else { return false }
+        return moveHandleFrameInWindow.contains(pointInWindow)
     }
 }

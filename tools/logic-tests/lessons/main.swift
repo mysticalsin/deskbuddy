@@ -3,6 +3,7 @@
 // and the speech prefetcher. Compiled with the app files in sources.txt
 // (see ../run.sh).
 
+import CoreGraphics
 import Foundation
 
 var passedCheckCount = 0
@@ -553,6 +554,15 @@ do {
     check(LessonPointerGesture.action(forButton: .right, optionKeyHeld: false, isOverMoveHandle: true) == .panObject, "only a left-drag on the handle moves the panel")
     check(LessonPointerGesture.shouldHandleNatively(.moveWindow), "moving the panel is handled by the app")
     check(!LessonPointerGesture.shouldHandleNatively(.rotateObject) && !LessonPointerGesture.shouldHandleNatively(.panObject), "rotate and pan go to the page")
+
+    // The move handle is found by its frame in the window, so a mouse-down on
+    // it reaches the native drag path whatever SwiftUI's hit testing does.
+    let moveHandleFrame = CGRect(x: 900, y: 560, width: 26, height: 26)
+    check(LessonPointerGesture.isPointOverMoveHandle(CGPoint(x: 913, y: 573), moveHandleFrameInWindow: moveHandleFrame, isMoveHandleVisible: true), "a press on the visible handle is over the handle")
+    check(LessonPointerGesture.isPointOverMoveHandle(CGPoint(x: 900, y: 560), moveHandleFrameInWindow: moveHandleFrame, isMoveHandleVisible: true), "the handle's corner counts")
+    check(!LessonPointerGesture.isPointOverMoveHandle(CGPoint(x: 500, y: 300), moveHandleFrameInWindow: moveHandleFrame, isMoveHandleVisible: true), "a press on the object is not over the handle")
+    check(!LessonPointerGesture.isPointOverMoveHandle(CGPoint(x: 913, y: 573), moveHandleFrameInWindow: moveHandleFrame, isMoveHandleVisible: false), "a hidden handle cannot be grabbed")
+    check(!LessonPointerGesture.isPointOverMoveHandle(CGPoint(x: 913, y: 573), moveHandleFrameInWindow: nil, isMoveHandleVisible: true), "no handle on screen yet, nothing to grab")
 }
 
 // MARK: - Streaming narration plan (live lessons)
