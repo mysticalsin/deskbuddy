@@ -70,9 +70,15 @@ enum LessonPageMessage: Equatable {
     case ready(steps: [LessonStep], title: String)
     case stepChanged(index: Int)
     case error(message: String)
+    /// Live lessons: the page ran a `say()`; `index` is the beat number (0-based, in order).
+    case liveBeat(index: Int, say: String)
+    /// Live lessons: the page ran `photo("query")` in beat `beatIndex`.
+    case livePhoto(beatIndex: Int, query: String)
+    /// Live lessons: the page scanned the last of the model's text; every beat it will ever make has been reported.
+    case liveFinished
 
     /// Parses the body of a `deskbuddyLesson` script message. Anything that
-    /// is not one of the three known shapes returns nil and is dropped.
+    /// is not one of the known shapes returns nil and is dropped.
     static func parse(body: Any) -> LessonPageMessage? {
         guard let fields = body as? [String: Any], let messageType = fields["type"] as? String else { return nil }
         switch messageType {
@@ -85,6 +91,18 @@ enum LessonPageMessage: Equatable {
             return .stepChanged(index: stepIndex)
         case "error":
             return .error(message: (fields["message"] as? String) ?? "The lesson reported an error.")
+        case "liveBeat":
+            guard let beatIndex = (fields["index"] as? NSNumber)?.intValue, beatIndex >= 0,
+                  let spokenText = fields["say"] as? String,
+                  !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return .liveBeat(index: beatIndex, say: spokenText)
+        case "livePhoto":
+            guard let beatIndex = (fields["beatIndex"] as? NSNumber)?.intValue, beatIndex >= 0,
+                  let query = fields["query"] as? String,
+                  !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return .livePhoto(beatIndex: beatIndex, query: query)
+        case "liveFinished":
+            return .liveFinished
         default:
             return nil
         }

@@ -11,7 +11,7 @@
 //    through `configureRequest`. A non-2xx status throws with the worker's
 //    error text and calls `onNonSuccessResponse` (the 402 paywall hook).
 //
-//  - `LiveLessonFixtureProvider` plays a hand-written NDJSON lesson back as an
+//  - `LiveLessonFixtureProvider` plays a hand-written lesson program back as an
 //    SSE stream in small pieces with small delays, so a bundled sample runs
 //    through exactly the same path as a model-authored lesson, with no key.
 //
@@ -79,12 +79,12 @@ nonisolated struct WorkerAnthropicLessonProvider: LiveLessonModelProvider {
 }
 
 nonisolated struct LiveLessonFixtureProvider: LiveLessonModelProvider {
-    let ndjsonText: String
+    let programText: String
     var characterCountPerChunk = 40
     var delayBetweenChunksNanoseconds: UInt64 = 25_000_000
 
     func streamResponseChunks(requestBody: Data) -> AsyncThrowingStream<String, Error> {
-        let sseChunks = LiveLessonFixtureStream.sseChunks(fromNDJSON: ndjsonText, characterCountPerChunk: characterCountPerChunk)
+        let sseChunks = LiveLessonFixtureStream.sseChunks(fromProgramText: programText, characterCountPerChunk: characterCountPerChunk)
         let delayNanoseconds = delayBetweenChunksNanoseconds
         return AsyncThrowingStream { continuation in
             let playbackTask = Task {

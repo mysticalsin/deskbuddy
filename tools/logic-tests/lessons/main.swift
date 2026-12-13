@@ -105,6 +105,25 @@ do {
     } else {
         check(false, "error message parses")
     }
+    if case .liveBeat(let beatIndex, let spokenText)? = LessonPageMessage.parse(body: ["type": "liveBeat", "index": 2, "say": "The pump pushes the fluid."]) {
+        check(beatIndex == 2 && spokenText == "The pump pushes the fluid.", "liveBeat message carries the beat index and the spoken text")
+    } else {
+        check(false, "liveBeat message parses")
+    }
+    check(LessonPageMessage.parse(body: ["type": "liveBeat", "index": 0, "say": "   "]) == nil, "liveBeat with blank text is dropped")
+    check(LessonPageMessage.parse(body: ["type": "liveBeat", "say": "x"]) == nil, "liveBeat without an index is dropped")
+    check(LessonPageMessage.parse(body: ["type": "liveBeat", "index": -1, "say": "x"]) == nil, "liveBeat with a negative index is dropped")
+    if case .livePhoto(let beatIndex, let query)? = LessonPageMessage.parse(body: ["type": "livePhoto", "beatIndex": 1, "query": "refrigerator compressor"]) {
+        check(beatIndex == 1 && query == "refrigerator compressor", "livePhoto message carries the beat and the search words")
+    } else {
+        check(false, "livePhoto message parses")
+    }
+    check(LessonPageMessage.parse(body: ["type": "livePhoto", "beatIndex": 1, "query": ""]) == nil, "livePhoto with an empty query is dropped")
+    if case .liveFinished? = LessonPageMessage.parse(body: ["type": "liveFinished", "beats": 5]) {
+        check(true, "liveFinished message parses")
+    } else {
+        check(false, "liveFinished message parses")
+    }
     check(LessonPageMessage.parse(body: ["type": "launchMissiles"]) == nil, "unknown message type is dropped")
     check(LessonPageMessage.parse(body: "not a dictionary") == nil, "non-dictionary body is dropped")
     check(LessonPageMessage.parse(body: ["type": "stepChanged"]) == nil, "stepChanged without an index is dropped")

@@ -158,11 +158,18 @@ final class LessonWebViewController: NSObject {
         webView.evaluateJavaScript("window.__deskbuddyHideLabels && window.__deskbuddyHideLabels();", completionHandler: nil)
     }
 
-    /// Live lessons: hands the page a validated beat. Nothing moves on screen
-    /// until `seekStep` reaches that beat.
-    func addLiveBeat(_ beat: LiveLessonBeat) {
-        guard let beatJSON = Self.javaScriptLiteral(for: beat.pageJSONObject) else { return }
-        webView.evaluateJavaScript("window.__live && window.__live.addBeat(\(beatJSON));", completionHandler: nil)
+    /// Live lessons: hands the page the next piece of the model's program. The
+    /// page scans it into statements and runs them; a statement after a `say()`
+    /// waits for `seekStep` to reach that beat unless the narrator is already there.
+    func feedLiveText(_ text: String) {
+        // JSON allows only containers at the top level, so the text travels in a one-element array.
+        guard let textInArrayLiteral = Self.javaScriptLiteral(for: [text]) else { return }
+        webView.evaluateJavaScript("window.__live && window.__live.feed(\(textInArrayLiteral)[0]);", completionHandler: nil)
+    }
+
+    /// Live lessons: the model has finished. The page flushes its last statement and reports `liveFinished`.
+    func finishLiveText() {
+        webView.evaluateJavaScript("window.__live && window.__live.finish();", completionHandler: nil)
     }
 
     /// A JSON value as JavaScript source. JSON is a JavaScript subset apart from

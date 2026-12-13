@@ -1940,15 +1940,15 @@ final class CompanionManager: ObservableObject {
     /// `deskbuddy://lesson/sample/bicycle`: the hand-written fixture, streamed
     /// through the same path as a model-authored lesson, with no API key.
     private func startBundledLiveSampleLesson(_ liveLessonSample: LiveLessonSample) {
-        guard let fixtureURL = Bundle.main.url(forResource: liveLessonSample.fixtureFileName, withExtension: "ndjson"),
+        guard let fixtureURL = Bundle.main.url(forResource: liveLessonSample.fixtureFileName, withExtension: "js"),
               let fixtureText = try? String(contentsOf: fixtureURL, encoding: .utf8) else {
-            print("⚠️ Live lesson: the bundled sample \(liveLessonSample.fixtureFileName).ndjson is missing")
+            print("⚠️ Live lesson: the bundled sample \(liveLessonSample.fixtureFileName).js is missing")
             return
         }
         lessonStagePanelManager.presentLive(
             topic: liveLessonSample.topic,
             displayTitle: liveLessonSample.topic,
-            author: LiveLessonAuthor(provider: LiveLessonFixtureProvider(ndjsonText: fixtureText), model: "fixture"),
+            author: LiveLessonAuthor(provider: LiveLessonFixtureProvider(programText: fixtureText), model: "fixture"),
             textToSpeechClient: lessonTextToSpeechClient
         )
     }

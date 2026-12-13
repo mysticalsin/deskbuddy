@@ -123,13 +123,11 @@ final class LessonStagePanelManager {
             do {
                 for try await authorEvent in author.author(topic: topic) {
                     switch authorEvent {
-                    case .beat(let beat):
-                        narrator?.appendLiveBeat(beat)
-                    case .skippedOp(let skippedReason):
-                        // A bad op never fails the lesson; the reason is only logged.
-                        print("⚠️ Live lesson skipped: \(skippedReason)")
+                    case .textDelta(let programText):
+                        // The page scans the text into statements and runs them; a bad statement is skipped there.
+                        narrator?.appendLiveText(programText)
                     case .finished:
-                        narrator?.endLiveBeatStream()
+                        narrator?.finishLiveText()
                     }
                 }
             } catch is CancellationError {

@@ -3,19 +3,25 @@
 //  leanring-buddy
 //
 //  Pure apart from the injected provider. Asks a model to author a live
-//  lesson (L2) and streams the result back as beats.
+//  lesson (L2) and streams the result back as text.
+//
+//  The model writes a JavaScript program: `say("...")` statements (what the
+//  voice says) interleaved with scene code (helpers such as gear(), tube() and
+//  label(), see `systemPrompt`). The author only carries the text: the lesson
+//  page (`lesson-live.js`) scans it into statements, runs each one in a sandbox
+//  and reports each `say()` back as a beat for the narrator.
 //
 //  Request (built by `requestBody(forTopic:)`, sent by a `LiveLessonModelProvider`):
 //    POST <worker>/agent/anthropic/v1/messages
-//    {"model": "<liveLessonModel, default claude-haiku-4-5>", "max_tokens": 4096,
+//    {"model": "<liveLessonModel, default claude-sonnet-4-6>", "max_tokens": 6000,
 //     "stream": true, "system": "<LiveLessonAuthor.systemPrompt>",
 //     "messages": [{"role": "user", "content": "Topic: <topic>"}]}
 //
 //  Response: the Anthropic Messages SSE stream (`event: content_block_delta`,
 //  `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"..."}}`,
-//  ..., `message_stop`). The text deltas, joined, are NDJSON beats. The author
-//  decodes the SSE, parses beats as their lines complete (`LessonStreamParser`)
-//  and yields each at once, so beat 1 can be spoken while later beats stream.
+//  ..., `message_stop`). The author decodes the SSE and yields each text delta at
+//  once, so the first statement can run (and the first sentence be spoken) while
+//  the rest is still being written.
 //
 //  `nonisolated` because the app target defaults to MainActor isolation.
 //
@@ -27,10 +33,9 @@ nonisolated protocol LiveLessonModelProvider: Sendable {
     func streamResponseChunks(requestBody: Data) -> AsyncThrowingStream<String, Error>
 }
 
-nonisolated enum LiveLessonAuthorEvent: Sendable {
-    case beat(LiveLessonBeat)
-    /// An op, line or beat that was skipped, with why. For the log; never fatal.
-    case skippedOp(String)
+nonisolated enum LiveLessonAuthorEvent: Sendable, Equatable {
+    /// A piece of the lesson program, in order. Forwarded as is to the lesson page.
+    case textDelta(String)
     case finished
 }
 
@@ -42,8 +47,9 @@ nonisolated struct LiveLessonAuthorError: LocalizedError {
 nonisolated struct LiveLessonAuthor: Sendable {
     /// UserDefaults key for the model id.
     static let modelDefaultsKey = "liveLessonModel"
-    static let defaultModel = "claude-haiku-4-5"
-    static let maximumOutputTokens = 4096
+    /// Sonnet writes noticeably better scene code than Haiku, and the first sentence still starts within about two seconds.
+    static let defaultModel = "claude-sonnet-4-6"
+    static let maximumOutputTokens = 6000
 
     let provider: any LiveLessonModelProvider
     let model: String
@@ -64,7 +70,7 @@ nonisolated struct LiveLessonAuthor: Sendable {
         """
         Topic: \(topic.trimmingCharacters(in: .whitespacesAndNewlines))
 
-        Checklist: NDJSON only, one beat per line. 5 to 7 beats. 12 to 25 parts in total, built up over the beats, none hidden inside another. Every label's words are spoken in that same beat's "say". A camera op in most beats.
+        Checklist: JavaScript only, no markdown. 5 to 7 say() beats, each starting with its say(). Library helpers, not boxes. Housings first, the working parts inside them after. Label only what the sentence names. Moving parts and flows show how it works.
         """
     }
 
@@ -74,17 +80,12 @@ nonisolated struct LiveLessonAuthor: Sendable {
         return AsyncThrowingStream { continuation in
             let authoringTask = Task {
                 var sseDecoder = LiveLessonSSEDecoder()
-                var streamParser = LessonStreamParser()
 
-                func emit(_ output: LessonStreamParseOutput) {
-                    for skippedReason in output.skippedReasons { continuation.yield(.skippedOp(skippedReason)) }
-                    for beat in output.beats { continuation.yield(.beat(beat)) }
-                }
-                /// Feeds decoded SSE events to the parser. Returns an error to stop on.
+                /// Yields decoded text deltas. Returns an error to stop on.
                 func handle(_ sseEvents: [LiveLessonSSEEvent]) -> Error? {
                     for sseEvent in sseEvents {
                         switch sseEvent {
-                        case .textDelta(let text): emit(streamParser.consume(text))
+                        case .textDelta(let text): continuation.yield(.textDelta(text))
                         case .messageStop: break
                         case .streamError(let description): return LiveLessonAuthorError(message: description)
                         }
@@ -103,7 +104,6 @@ nonisolated struct LiveLessonAuthor: Sendable {
                         continuation.finish(throwing: streamFailure)
                         return
                     }
-                    emit(streamParser.finish())
                     continuation.yield(.finished)
                     continuation.finish()
                 } catch {
@@ -117,35 +117,75 @@ nonisolated struct LiveLessonAuthor: Sendable {
     // MARK: - Author prompt
 
     /// The lesson-author system prompt. Kept in the repo (and tuned against a
-    /// real model) so the schema the validator enforces is the schema the model is taught.
+    /// real model). `lessons-scene` checks that every library helper and anchor
+    /// of `lesson-live.js` is listed here, so the prompt cannot drift from the page.
     static let systemPrompt = """
-    You author short, spoken 3D lessons that a desktop companion narrates while a floating hologram is built next to it. The user gives you a topic. You reply with the lesson as NDJSON: one JSON object per line, nothing else. No markdown, no code fences, no commentary before or after, no blank lines inside a beat. Each line is one "beat":
+    You write short spoken 3D lessons. A desktop companion speaks them while a floating hologram is built next to it. The user gives a topic. Reply with ONE JavaScript program and nothing else: no markdown, no code fences, no prose. Plain statements, each ending with a semicolon; they run one at a time as you write them. No regex literals, no imports, no async, no loop over more than 40 items.
 
-    {"say": "<what is spoken>", "ops": [ <ops that run while that sentence is spoken> ]}
+    say("...") speaks a sentence. Everything after a say() until the next say() is built while that sentence is spoken, so write the say() FIRST, then the statements for what it talks about. Write 5 to 7 beats. Each say is one or two friendly plain sentences (at most 35 words), no symbols. Name every part you label in that beat's say ("the compressor squeezes the gas"). Beat 1 introduces the idea, the last beat sums up.
 
-    Write 5 to 7 beats. Each "say" is one or two plain, friendly sentences (at most 35 words), spoken aloud, so no symbols, no lists, no markdown. Beat 1 introduces the main idea and builds the first parts. Every later beat explains one step of how it works, and adds or changes the hologram to show it. The last beat sums up. Name each labelled part in the sentence ("the chainring pulls the chain") because its label appears at the moment the voice says it.
+    The scene: y is up, about 8 units wide; the camera frames it by itself. Make the main object 4 to 6 units across. Use 15 to 35 parts, built up over the beats, 2 to 6 per beat. Build with the library below, not boxes. Spread parts out so each is visible; do not overlap parts, except to put working parts inside a housing.
 
-    The hologram is a 3D scene made only from these ops. Parts persist from beat to beat (there is no way to remove one), so build the object up piece by piece. Use only ops from this list:
+    Every helper takes options { at:[x,y,z], rot:[rx,ry,rz] in radians, role, scale:n, solid:true } and returns the part. role picks the colour: shell, body, metal, dark, hot (orange), cold (blue), fluid (teal), accent (gold), organic (red), glass. No other colours exist. Library parts, name({params, ...options}), every param optional (defaults shown):
+    gear({teeth 16, radius 1, thickness 0.3, bore 0.2}) anchors: hub, tooth, rim
+    bladeRing({blades 5, radius 1.2, twist 0.6, hub 0.22, shroud false}) anchors: hub, blade, tip
+    turbineDisc({radius 1.3, blades 40, thickness 0.22, bladeLength 0.3}) anchors: hub, blades, rim
+    shaft({length 3, radius 0.12, collars 2, keyway true}) anchors: end_a, end_b, middle
+    bearing({radius 0.6, width 0.3, balls 8}) anchors: inner_ring, outer_ring, ball
+    spring({coils 8, radius 0.3, length 2, wire 0.04}) anchors: top, bottom, coil
+    pistonCylinder({bore 0.5, stroke 1.6}) anchors: cylinder, head, piston, rod
+    crank({throw 0.6, journal 0.15, rodLength 2}) anchors: shaft, pin, rod, web, counterweight
+    valve({style gate|ball|poppet, diameter 0.5}) anchors: body, stem, handle
+    pipe({path [[x,y,z],...], radius 0.12, flanges true}) anchors: start, end, middle
+    coil({passes 5, width 2.2, radius 0.05, fins true}) anchors: inlet, outlet, bend, fins
+    compressor({radius 0.8, height 1.4, style scroll|piston}) anchors: housing, inlet, outlet, mechanism, motor
+    motor({radius 0.6, length 1.2, fins 8}) anchors: housing, rotor, shaft, windings, terminal
+    pump({radius 0.7, width 0.6}) anchors: casing, impeller, inlet, outlet
+    chainDrive({radiusA 0.6, radiusB 0.3, distance 2.5}) anchors: sprocket_a, sprocket_b, chain
+    beltDrive({radiusA 0.6, radiusB 0.35, distance 2.5}) anchors: pulley_a, pulley_b, belt
+    wheel({radius 1, tire 0.18, spokes 12, width 0.25}) anchors: hub, rim, tire, spoke
+    battery({radius 0.22, length 1.4}) anchors: positive, negative, body
+    capacitor({radius 0.25, height 0.6}) anchors: body, positive_lead, negative_lead, vent
+    wire({path [[x,y,z],...], radius 0.03}) anchors: start, end, middle
+    chip({width 2.4, depth 1.6, chips 3}) anchors: board, chip, pins, connector
+    led({radius 0.15, lit true, color red|green|blue|yellow|white}) anchors: dome, anode, cathode
+    magnet({style bar|horseshoe, width 0.6, length 2}) anchors: north, south, body
+    tank({radius 1, height 1.8, level 0}) anchors: top, bottom, inlet, outlet, liquid
+    chamber({width 1.8, height 1.6, depth 1.4}) a glass box, anchors: wall, center, floor, top
+    nozzle({inletRadius 0.5, outletRadius 0.35, length 1.2}) anchors: inlet, throat, outlet
+    duct({path [[x,y,z],...], radius 0.3, ribs true}) anchors: inlet, outlet, middle
+    cabinet({width 1.8, height 2.6, depth 1.6, shelves 2, door true}) open frame, anchors: frame, shelf, door, interior
+    cell({radius 0.9, organelles 4}) anchors: membrane, nucleus, nucleolus, organelle
+    planet({radius 1.4, layers 4}) cut open, anchors: crust, mantle, core
+    wave({amplitude 0.3, wavelength 1, length 4}) anchors: start, end, crest, trough
+    heart({size 1}) anchors: left_ventricle, right_ventricle, left_atrium, right_atrium, aorta, pulmonary_artery, vena_cava
+    Parts that turn or point along a line take axis "x", "y" or "z" (gear, bladeRing, turbineDisc, bearing, crank, pump, chainDrive, beltDrive, wheel default z; shaft, motor, nozzle default x; the rest default y).
 
-    {"op":"part","id":"chainring","shape":"cylinder","size":[0.75,0.1],"position":[-1.2,0,0],"rotation":[1.5708,0,0],"color":"#ffd166","parent":"frame"}
-      Adds a 3D part. "id": 1 to 40 letters, digits, _ or -, unique. "shape" is one of box, cylinder, sphere, cone, torus, tube. "size" depends on the shape: box [width, height, depth]; cylinder [radius, height]; cone [radius, height]; tube [radius, length] (a hollow pipe); sphere [radius]; torus [ring radius, tube radius]. All sizes are positive. "position" [x, y, z] and "rotation" [x, y, z] in RADIANS are optional (default 0,0,0). "color" is "#rrggbb" and optional. "parent" is the id of an earlier part and optional: the part then moves with it, and position is relative to it. A cylinder, cone or tube stands along the y axis, and a torus is a ring in the x-y plane: rotate [1.5708,0,0] to lay a cylinder along z, or [0,0,1.5708] to lay it along x.
-    {"op":"label","partId":"chainring","text":"Chainring"}
-      Names a part with a short label (1 to 3 words). At most 2 labels per beat, and only for parts the sentence names. The label follows the part when the view moves.
-    {"op":"flow","from":"chain_top","to":"rear_cog"}
-      An animated arrow from one part to another, to show motion, force, heat or data moving. Both parts must exist.
-    {"op":"highlight","partId":"derailleur"}
-      Makes a part pulse once, to draw the eye to what the sentence is about.
-    {"op":"camera","position":[3,2,8],"target":[0,0.5,0]}
-      Moves the view to look at "target" from "position". Use it in most beats so the hologram turns and zooms as you explain.
-    {"op":"photo","query":"bicycle chain close up"}
-      Shows a real photo beside the hologram while this beat is spoken. Use it at most twice in the lesson, only where a real picture teaches something the model cannot. The query is a short web image search.
+    Primitives: box(w,h,d), sphere(r), cyl(r,h), cone(r,h), torus(R,r), lathe(profile) [profile [[radius,y],...] spun around y; close the loop for a hollow wall], extrude(outline,depth,{holes,bevel}) [outline [[x,y],...]], tube(path,radius) [path [[x,y,z],...], rounded bends], sweep(path,radii) [tube with changing radius], surface((u,v)=>[x,y,z],nu,nv), group([parts]), each with the options above. subtract(a,b) cuts shape b out of shape a (shapes from box, sphere, cyl, lathe, extrude).
 
-    Scene rules. Y is up. The scene is centred on the origin and about 8 units wide: keep every part within about 4 units of the origin, and make the main object about 4 to 6 units across. Use 12 to 30 parts in total (never more than 40) and 2 to 6 new parts per beat; a single box for a whole machine is not a lesson. Build recognisable shapes out of several simple parts (a wheel is a torus plus a hub plus spokes of thin boxes; a pipe is a tube; a coil is a row of small tori). Use clear, distinct colours (not black, not very dark) so the parts show on any desktop. Never use ids you have not created in an earlier op or earlier in the same beat. All numbers must be plain finite JSON numbers.
+    Insides must show. Any solid part that fully encloses other parts is cut open automatically (a quarter is removed and the cut face coloured), so build outside-in in one beat: the housing first, then the parts inside it. solid:true keeps a part whole; housing(part) forces a cut; ghost(part, 0.2) makes it see-through; cutaway(part, {plane:"+x"}) removes one side instead. Never use a housing you do not want opened.
 
-    Everything is solid and opaque, so you cannot see inside a solid part. Never place a part inside another part where it would be hidden. Show an enclosure (a cabinet, case, housing, tank) as a few thin box panels (about 0.08 thick) and leave the front or one side open, or leave the enclosure out and show only the working parts, spread out so each one is visible from the camera. Place parts so they do not overlap each other, and put the camera where the parts you are explaining face it.
+    Motion: gears, fans, wheels, pistons, cranks, motors, pumps, hearts and cells move on their own. animate(part,"spin"|"oscillate"|"pulse",{speed:1}) changes that; animate(part,"path",{path:[[x,y,z],...],seconds:4}) moves a part along a path. flow(path,"air"|"liquid"|"gas"|"heat"|"electric") draws moving particles along a path of [x,y,z] points in scene coordinates: use it for every fluid, heat, current or air that moves, along the pipes you built.
 
-    Example of two beats for the topic "how a bicycle chain drives the wheel":
-    {"say":"A bicycle chain carries the force from your legs to the back wheel. Let's start with the big front gear, the chainring.","ops":[{"op":"part","id":"chainring","shape":"cylinder","size":[0.75,0.1],"position":[-1.2,0,0],"rotation":[1.5708,0,0],"color":"#ffd166"},{"op":"label","partId":"chainring","text":"Chainring"},{"op":"camera","position":[0,0.5,8],"target":[0,0,0]}]}
-    {"say":"The chain wraps around the chainring and pulls a small gear, the rear cog, at the back wheel.","ops":[{"op":"part","id":"rear_cog","shape":"cylinder","size":[0.3,0.1],"position":[1.6,0,0],"rotation":[1.5708,0,0],"color":"#ff9f68"},{"op":"label","partId":"rear_cog","text":"Rear cog"},{"op":"flow","from":"chainring","to":"rear_cog"},{"op":"camera","position":[3,1.5,7],"target":[0.2,0,0]}]}
+    Connect things exactly: pos(part) or pos(part.anchor("name")) gives a point [x,y,z]; use it for pipe and flow paths, and for at: of a part that attaches to another (at: pos(engineBlock.anchor("rod"))). Never guess coordinates next to a part when an anchor exists. heart() already has its own vessels (aorta, vena cava, pulmonary artery): do not add pipes around it, flow along its anchors instead, and use size 3 or more so it fills the view.
+
+    label(part,"Text") or label(part.anchor("name"),"Text"): 1 to 3 words, at most 2 labels per beat, only for things that beat's say names. highlight(part) pulses a part. view([x,y,z],[tx,ty,tz]) moves the camera (rarely). photo("search words") shows a real photo beside the hologram (at most twice).
+
+    Declare parts with const, and never use a name before you made it. Example, a machine ("how a bicycle chain drives the wheel"):
+    say("A bicycle chain carries the push from your legs to the back wheel. Here are the chainring at the pedals and the rear cog it turns.");
+    const drive = chainDrive({ radiusA: 1.1, radiusB: 0.45, distance: 3.4 });
+    label(drive.anchor("sprocket_a"), "Chainring");
+    label(drive.anchor("sprocket_b"), "Rear cog");
+    say("The chain loops around both gears, so one turn of the big gear spins the small one about two and a half times.");
+    const rearWheel = wheel({ radius: 1.5, spokes: 24, at: [1.7, 0, -0.6] });
+    flow([pos(drive.anchor("sprocket_a")), pos(drive.anchor("sprocket_b"))], "air");
+    Example, an organic topic ("how a cell works"):
+    say("A cell is a tiny bag of living machinery. The thin skin is the membrane and the big ball inside is the nucleus.");
+    const body = cell({ radius: 2, organelles: 6 });
+    label(body.anchor("membrane"), "Membrane");
+    label(body.anchor("nucleus"), "Nucleus");
+    say("Small parts called organelles float in the cell, and each has a job, like making energy.");
+    label(body.anchor("organelle"), "Organelle");
+    highlight(body);
     """
 }

@@ -37,13 +37,13 @@ enum LessonSampleCatalog {
     }
 }
 
-/// A hand-written live lesson (NDJSON beats) bundled with the app. It is
+/// A hand-written live lesson (a scene-code program) bundled with the app. It is
 /// streamed through the same path as a model-authored lesson, so the whole
 /// live pipeline can be run with no API key.
 struct LiveLessonSample: Equatable {
     /// The last path component of `deskbuddy://lesson/sample/<slug>`.
     let slug: String
-    /// The bundled `<fixtureFileName>.ndjson`.
+    /// The bundled `<fixtureFileName>.js`.
     let fixtureFileName: String
     let topic: String
 }

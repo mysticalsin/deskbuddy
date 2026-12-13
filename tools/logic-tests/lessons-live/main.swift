@@ -1,7 +1,8 @@
-// Standalone logic tests for Live Lessons L2 (any topic, built live): the op
-// validator, the NDJSON stream parser, the [LESSON:] tag, the Anthropic SSE
-// decoder, the author (with a fake model provider) and the bundled bicycle
-// fixture. No network, no API key. Compiled with sources.txt (see ../run.sh).
+// Standalone logic tests for Live Lessons L2 (any topic, built live): the
+// [LESSON:] tag, the Anthropic SSE decoder, the author (with a fake model
+// provider, text deltas passed through) and the bundled bicycle fixture. The
+// scene-code scanner, sandbox and helpers are tested in ../lessons-scene.
+// No network, no API key. Compiled with sources.txt (see ../run.sh).
 
 import Foundation
 
@@ -25,177 +26,7 @@ func waitOnMainRunLoop(timeoutSeconds: TimeInterval = 5, until condition: () -> 
     }
 }
 
-func object(_ json: String) -> [String: Any] {
-    (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
-}
-
-func validate(_ json: String, validator: inout LessonBeatValidator) -> LessonBeatValidationResult {
-    validator.validate(beatObject: object(json))
-}
-
 // MARK: - Validator
-
-print("== validator")
-do {
-    var validator = LessonBeatValidator()
-    let result = validate("""
-    {"say":"A bicycle chain links two gears.","ops":[
-      {"op":"part","id":"frame","shape":"box","size":[4,0.2,0.2],"position":[0,1,0],"color":"#88ccff"},
-      {"op":"part","id":"gear","shape":"cylinder","size":[1,0.2],"position":[-1,0,0],"rotation":[1.5708,0,0],"color":"#fff","parent":"frame"},
-      {"op":"label","partId":"gear","text":"Chainring"},
-      {"op":"flow","from":"frame","to":"gear"},
-      {"op":"highlight","partId":"gear"},
-      {"op":"camera","position":[0,2,6],"target":[0,1,0]},
-      {"op":"photo","query":"bicycle chain"}
-    ]}
-    """, validator: &validator)
-    check(result.skippedReasons.isEmpty, "a fully valid beat has no skipped ops")
-    check(result.beat?.say == "A bicycle chain links two gears.", "the say text is kept")
-    check(result.beat?.ops.count == 7, "all seven op kinds are accepted")
-    if case .part(let frame)? = result.beat?.ops.first {
-        check(frame.id == "frame" && frame.shape == .box && frame.size == [4, 0.2, 0.2] && frame.position == [0, 1, 0] && frame.rotation == [0, 0, 0], "part defaults rotation to zero")
-        check(frame.color == "#88ccff" && frame.parentID == nil, "part keeps its colour and has no parent")
-    } else { check(false, "first op is a part") }
-}
-do {
-    var validator = LessonBeatValidator()
-    let result = validate("""
-    {"say":"x","ops":[
-      {"op":"part","id":"a","shape":"pyramid","size":[1],"color":"#fff"},
-      {"op":"part","id":"b","shape":"sphere"},
-      {"op":"part","id":"c","shape":"box","size":[1,1],"color":"#fff"},
-      {"op":"part","id":"d","shape":"box","size":[1,1,"x"],"color":"#fff"},
-      {"op":"part","id":"e","shape":"box","size":[1,1,1],"position":[0,1e9,0]},
-      {"op":"part","id":"f","shape":"box","size":[1,1,1],"color":"red"},
-      {"op":"part","id":"bad id!","shape":"sphere","size":[1]},
-      {"op":"part","id":"g","shape":"sphere","size":[-1]},
-      {"op":"part","id":"h","shape":"sphere","size":[1],"parent":"nope"},
-      {"op":"label","partId":"ghost","text":"Nothing"},
-      {"op":"flow","from":"a","to":"b"},
-      {"op":"explode"},
-      {"nothing":true},
-      {"op":"photo","query":"   "},
-      {"op":"camera","position":[0,0],"target":[0,0,0]},
-      {"op":"part","id":"ok","shape":"torus","size":[1,0.2],"color":"#abc"}
-    ]}
-    """, validator: &validator)
-    check(result.beat?.ops.count == 1, "only the one valid op survives a beat full of bad ones")
-    check(result.skippedReasons.count == 15, "every invalid op is skipped with a reason (\(result.skippedReasons.count))")
-    let reasons = result.skippedReasons.joined(separator: "\n")
-    check(reasons.contains("unknown shape"), "reason names an unknown shape")
-    check(reasons.contains("size"), "reason names a wrong size")
-    check(reasons.contains("not finite") || reasons.contains("finite"), "reason names a non-finite number")
-    check(reasons.contains("colour") || reasons.contains("color"), "reason names a bad colour")
-    check(reasons.contains("unknown part"), "reason names an unknown part reference")
-    check(reasons.contains("unknown op"), "reason names an unknown op")
-    check(reasons.contains("id"), "reason names a bad id")
-}
-do {
-    var validator = LessonBeatValidator()
-    let first = validate(#"{"say":"s","ops":[{"op":"part","id":"a","shape":"sphere","size":[1]}]}"#, validator: &validator)
-    check(first.beat?.ops.count == 1, "part defaults its colour")
-    let duplicate = validate(#"{"say":"s","ops":[{"op":"part","id":"a","shape":"sphere","size":[1]}]}"#, validator: &validator)
-    check(duplicate.beat?.ops.isEmpty == true && duplicate.skippedReasons.first?.contains("duplicate") == true, "a duplicate part id is skipped")
-    let laterRef = validate(#"{"say":"s","ops":[{"op":"label","partId":"a","text":"Ball"},{"op":"part","id":"b","shape":"cone","size":[1,2],"parent":"a"}]}"#, validator: &validator)
-    check(laterRef.beat?.ops.count == 2, "later beats may refer to parts from earlier beats")
-}
-do {
-    var validator = LessonBeatValidator()
-    var acceptedPartCount = 0
-    var skippedForLimit = 0
-    for partNumber in 0..<64 {
-        let result = validate(#"{"say":"s","ops":[{"op":"part","id":"p\#(partNumber)","shape":"box","size":[1,1,1]}]}"#, validator: &validator)
-        acceptedPartCount += result.beat?.ops.count ?? 0
-        if result.skippedReasons.contains(where: { $0.contains("part limit") }) { skippedForLimit += 1 }
-    }
-    check(acceptedPartCount == 60 && skippedForLimit == 4, "at most 60 parts per lesson (\(acceptedPartCount) accepted)")
-}
-do {
-    var validator = LessonBeatValidator()
-    let longSay = String(repeating: "word ", count: 400)
-    let longLabel = String(repeating: "L", count: 120)
-    let longQuery = String(repeating: "q", count: 300)
-    let result = validate("""
-    {"say":"\(longSay)","ops":[{"op":"part","id":"a","shape":"sphere","size":[1]},{"op":"label","partId":"a","text":"\(longLabel)"},{"op":"photo","query":"\(longQuery)"}]}
-    """, validator: &validator)
-    check((result.beat?.say.count ?? 0) <= LessonBeatValidator.maximumSayLength, "say is capped")
-    if case .label(_, let text)? = result.beat?.ops[1] { check(text.count <= LessonBeatValidator.maximumLabelLength, "label text is capped") } else { check(false, "label op present") }
-    if case .photo(let query)? = result.beat?.ops[2] { check(query.count <= LessonBeatValidator.maximumPhotoQueryLength, "photo query is capped") } else { check(false, "photo op present") }
-}
-do {
-    var validator = LessonBeatValidator()
-    check(validate(#"{"say":"  ","ops":[]}"#, validator: &validator).beat == nil, "a beat with no say text is dropped")
-    check(validate(#"{"ops":[]}"#, validator: &validator).skippedReasons.first?.contains("say") == true, "its reason names the missing say")
-    check(validate(#"{"say":"Just talking."}"#, validator: &validator).beat?.ops.isEmpty == true, "a beat without ops is fine")
-    check(validate(#"{"say":"s","ops":"nope"}"#, validator: &validator).beat?.ops.isEmpty == true, "ops that is not an array is treated as empty")
-    let tooMany = (0..<80).map { _ in #"{"op":"highlight","partId":"zz"}"# }.joined(separator: ",")
-    check(validate(#"{"say":"s","ops":[\#(tooMany)]}"#, validator: &validator).skippedReasons.count <= LessonBeatValidator.maximumOpsPerBeat + 1, "ops per beat are capped")
-}
-do {
-    var validator = LessonBeatValidator()
-    let result = validate(##"{"say":"s","ops":[{"op":"part","id":"a","shape":"tube","size":[1,3],"color":"#112233"},{"op":"label","partId":"a","text":"Chain"},{"op":"camera","position":[1,2,3],"target":[0,0,0]}]}"##, validator: &validator)
-    let json = result.beat?.pageJSONObject ?? [:]
-    let ops = json["ops"] as? [[String: Any]] ?? []
-    check(json["say"] as? String == "s" && ops.count == 3, "page JSON carries say and ops")
-    check(ops[0]["op"] as? String == "part" && ops[0]["shape"] as? String == "tube" && (ops[0]["size"] as? [Double]) == [1, 3], "part page JSON uses op, shape and size")
-    check(ops[1]["op"] as? String == "label" && ops[1]["partId"] as? String == "a" && ops[1]["text"] as? String == "Chain", "label page JSON")
-    check(ops[2]["op"] as? String == "camera" && (ops[2]["target"] as? [Double]) == [0, 0, 0], "camera page JSON")
-    check(result.beat?.callouts == [LessonCallout(target: "a", label: "Chain")], "a beat's label ops become callouts for label timing")
-    check(result.beat?.photoQuery == nil, "no photo op, no photo query")
-}
-
-// MARK: - Stream parser
-
-print("== stream parser")
-do {
-    var parser = LessonStreamParser()
-    let line1 = #"{"say":"One.","ops":[{"op":"part","id":"a","shape":"sphere","size":[1]}]}"#
-    let line2 = #"{"say":"Two.","ops":[]}"#
-    var output = parser.consume(String(line1.prefix(20)))
-    check(output.beats.isEmpty, "a partial line yields no beat")
-    output = parser.consume(String(line1.dropFirst(20)))
-    check(output.beats.isEmpty, "a line without its newline is not complete yet")
-    output = parser.consume("\n" + String(line2.prefix(5)))
-    check(output.beats.map(\.say) == ["One."], "the beat is emitted when its newline arrives")
-    output = parser.consume(String(line2.dropFirst(5)) + "\n")
-    check(output.beats.map(\.say) == ["Two."], "the next beat follows")
-}
-do {
-    var parser = LessonStreamParser()
-    let output = parser.consume(#"{"say":"A","ops":[]}"# + "\n" + #"{"say":"B","ops":[]}"# + "\r\n\n" + #"{"say":"C","ops":[]}"#)
-    check(output.beats.map(\.say) == ["A", "B"], "several beats in one chunk, CRLF and blank lines tolerated")
-    check(parser.finish().beats.map(\.say) == ["C"], "finish() parses a last line that has no newline")
-}
-do {
-    var parser = LessonStreamParser()
-    let output = parser.consume("""
-    Here is the lesson:
-    ```json
-    {"say":"A","ops":[]}
-    {this is not json}
-    ```
-    {"say":"B","ops":[]}
-
-    """)
-    check(output.beats.map(\.say) == ["A", "B"], "prose, code fences and broken JSON lines are skipped, good beats kept")
-    check(output.skippedReasons.count == 2, "each skipped line is logged (\(output.skippedReasons.count))")
-    check(output.skippedReasons.contains(where: { $0.contains("not valid JSON") }), "a reason says it was not valid JSON")
-    check(output.skippedReasons.contains(where: { $0.contains("not a JSON object") || $0.contains("not JSON") }), "a reason says the prose line was not JSON")
-}
-do {
-    var parser = LessonStreamParser()
-    let output = parser.consume(#"{"say":"A","ops":[{"op":"part","id":"a","shape":"cube","size":[1]}]}"# + "\n")
-    check(output.beats.count == 1 && output.beats[0].ops.isEmpty, "a bad op does not fail the beat")
-    check(output.skippedReasons.count == 1 && output.skippedReasons[0].contains("unknown shape"), "the bad op's reason is reported")
-    check(parser.beatCount == 1, "the parser counts emitted beats")
-    var capped = LessonStreamParser()
-    var emitted = 0
-    for beatNumber in 0..<40 { emitted += capped.consume(#"{"say":"b\#(beatNumber)","ops":[]}"# + "\n").beats.count }
-    check(emitted == LessonStreamParser.maximumBeatCount, "a lesson is capped at \(LessonStreamParser.maximumBeatCount) beats")
-}
-
-// MARK: - [LESSON:] tag
-
 print("== lesson tag")
 do {
     let result = LiveLessonTagParser.parse("Sure, let me show you. [LESSON:how a bicycle drivetrain works] Watch the panel.")
@@ -281,8 +112,7 @@ final class AuthorEventCollector: @unchecked Sendable {
     var events: [LiveLessonAuthorEvent] = []
     var failure: Error?
     var isDone = false
-    var beats: [LiveLessonBeat] { events.compactMap { if case .beat(let beat) = $0 { return beat } else { return nil } } }
-    var skipped: [String] { events.compactMap { if case .skippedOp(let reason) = $0 { return reason } else { return nil } } }
+    var programText: String { events.compactMap { if case .textDelta(let text) = $0 { return text } else { return nil } }.joined() }
 }
 func runAuthor(_ author: LiveLessonAuthor, topic: String) -> AuthorEventCollector {
     let collector = AuthorEventCollector()
@@ -295,75 +125,87 @@ func runAuthor(_ author: LiveLessonAuthor, topic: String) -> AuthorEventCollecto
 }
 do {
     let requestBodyObject: [String: Any] = {
-        let author = LiveLessonAuthor(provider: FakeLessonModelProvider(chunks: []), model: "claude-haiku-4-5")
+        let author = LiveLessonAuthor(provider: FakeLessonModelProvider(chunks: []), model: "claude-sonnet-4-6")
         return (try? JSONSerialization.jsonObject(with: author.requestBody(forTopic: "how a fridge works"))) as? [String: Any] ?? [:]
     }()
-    check(requestBodyObject["model"] as? String == "claude-haiku-4-5", "request carries the model")
+    check(requestBodyObject["model"] as? String == "claude-sonnet-4-6", "request carries the model")
     check(requestBodyObject["stream"] as? Bool == true, "request asks for a stream")
-    check((requestBodyObject["max_tokens"] as? Int ?? 0) >= 1024, "request sets max_tokens")
-    check((requestBodyObject["system"] as? String)?.contains("\"op\"") == true, "system prompt describes the op set")
+    check((requestBodyObject["max_tokens"] as? Int ?? 0) >= 4096, "request sets max_tokens")
     let messages = requestBodyObject["messages"] as? [[String: Any]] ?? []
     check(messages.count == 1 && messages[0]["role"] as? String == "user" && (messages[0]["content"] as? String)?.contains("how a fridge works") == true, "one user message with the topic")
-    for operationName in ["part", "label", "flow", "highlight", "camera", "photo"] {
-        check(LiveLessonAuthor.systemPrompt.contains("\"\(operationName)\""), "system prompt documents the \(operationName) op")
-    }
-    check(LiveLessonAuthor.systemPrompt.contains("NDJSON") || LiveLessonAuthor.systemPrompt.contains("one JSON object per line"), "system prompt demands one JSON object per line")
-    check(LiveLessonAuthor.defaultModel == "claude-haiku-4-5", "default model is claude-haiku-4-5")
+    check(LiveLessonAuthor.defaultModel == "claude-sonnet-4-6", "default model is claude-sonnet-4-6")
+    check(LiveLessonAuthor.modelDefaultsKey == "liveLessonModel", "the model is chosen by the liveLessonModel default")
 }
 do {
-    let beat1 = #"{"say":"Beat one.","ops":[{"op":"part","id":"a","shape":"sphere","size":[1]}]}"#
-    let beat2 = #"{"say":"Beat two.","ops":[{"op":"label","partId":"a","text":"Ball"},{"op":"part","id":"z","shape":"nope","size":[1]}]}"#
+    let prompt = LiveLessonAuthor.systemPrompt
+    check(prompt.contains("say(\"") && prompt.contains("ONE JavaScript program"), "system prompt asks for one JavaScript program with say() beats")
+    check(prompt.count < 14_000, "system prompt stays well under about 4k tokens (\(prompt.count) characters)")
+    let helperNames = [
+        "gear", "bladeRing", "turbineDisc", "shaft", "bearing", "spring", "pistonCylinder", "crank", "valve", "pipe", "coil",
+        "compressor", "motor", "pump", "chainDrive", "beltDrive", "wheel", "battery", "capacitor", "wire", "chip", "led",
+        "magnet", "tank", "chamber", "nozzle", "duct", "cabinet", "cell", "planet", "wave", "heart",
+        "box", "sphere", "cyl", "cone", "torus", "lathe", "extrude", "tube", "sweep", "surface", "group", "subtract",
+        "cutaway", "housing", "ghost", "animate", "flow", "label", "highlight", "view", "photo", "say", "pos",
+    ]
+    for helperName in helperNames {
+        check(prompt.contains(helperName + "("), "system prompt documents \(helperName)()")
+    }
+    for roleName in ["shell", "body", "metal", "dark", "hot", "cold", "fluid", "accent", "organic", "glass"] {
+        check(prompt.contains(roleName), "system prompt names the \(roleName) role")
+    }
+    check(prompt.contains("regex"), "system prompt forbids regex literals (the scanner does not parse them)")
+    check(!prompt.contains("\"op\""), "system prompt no longer describes the old op set")
+}
+do {
+    let programPart1 = "say(\"Beat one.\");\nconst a = sphere(1"
+    let programPart2 = ");\nsay(\"Beat two.\");\nlabel(a, \"Ball\");\n"
     let provider = FakeLessonModelProvider(chunks: [
-        sseTextDelta(String(beat1.prefix(30))), sseTextDelta(String(beat1.dropFirst(30)) + "\n" + String(beat2.prefix(10))),
-        sseTextDelta(String(beat2.dropFirst(10)) + "\n"),
+        sseTextDelta(programPart1), sseTextDelta(programPart2),
         "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
     ])
-    let collector = runAuthor(LiveLessonAuthor(provider: provider, model: "claude-haiku-4-5"), topic: "t")
+    let collector = runAuthor(LiveLessonAuthor(provider: provider, model: "claude-sonnet-4-6"), topic: "t")
     check(collector.failure == nil && collector.isDone, "the author finishes without error")
-    check(collector.beats.map(\.say) == ["Beat one.", "Beat two."], "beats come out in order")
-    check(collector.skipped.count == 1 && collector.skipped[0].contains("unknown shape"), "the bad op is reported, not fatal")
+    check(collector.events.first == .textDelta(programPart1), "text deltas are passed through untouched, in order")
+    check(collector.programText == programPart1 + programPart2, "the program text is complete and unchanged")
     if case .finished? = collector.events.last { check(true, "the last event is finished") } else { check(false, "the last event is finished") }
     check(provider.receivedRequestBodies.count == 1, "one request per lesson")
 }
 do {
-    // The first beat is delivered while later ones are still streaming.
-    let provider = FakeLessonModelProvider(chunks: [
-        sseTextDelta(#"{"say":"First.","ops":[]}"# + "\n"),
-        sseTextDelta(#"{"say":"Second.","ops":[]}"# + "\n"),
-    ])
+    // The first text is delivered while later text is still streaming.
+    let provider = FakeLessonModelProvider(chunks: [sseTextDelta("say(\"First.\");\n"), sseTextDelta("say(\"Second.\");\n")])
     provider.delayNanoseconds = 150_000_000
     let collector = AuthorEventCollector()
     let startTime = Date()
-    var firstBeatSeconds: TimeInterval?
+    var firstTextSeconds: TimeInterval?
     Task {
         do {
             for try await event in LiveLessonAuthor(provider: provider, model: "m").author(topic: "t") {
                 collector.events.append(event)
-                if case .beat = event, firstBeatSeconds == nil { firstBeatSeconds = Date().timeIntervalSince(startTime) }
+                if case .textDelta = event, firstTextSeconds == nil { firstTextSeconds = Date().timeIntervalSince(startTime) }
             }
         } catch { collector.failure = error }
         collector.isDone = true
     }
     waitOnMainRunLoop { collector.isDone }
-    check((firstBeatSeconds ?? 9) < 0.28 && collector.beats.count == 2, "beat 1 arrives after the first chunk, before the stream ends (\(String(format: "%.2f", firstBeatSeconds ?? -1)) s)")
+    check((firstTextSeconds ?? 9) < 0.28 && collector.programText.contains("Second."), "text arrives after the first chunk, before the stream ends (\(String(format: "%.2f", firstTextSeconds ?? -1)) s)")
 }
 do {
-    let provider = FakeLessonModelProvider(chunks: [sseTextDelta(#"{"say":"Only.","ops":[]}"# + "\n"), sseTextDelta("x")])
+    let provider = FakeLessonModelProvider(chunks: [sseTextDelta("say(\"Only.\");\n"), sseTextDelta("x")])
     provider.failureAfterChunks = 1
     let collector = runAuthor(LiveLessonAuthor(provider: provider, model: "m"), topic: "t")
-    check(collector.beats.map(\.say) == ["Only."], "beats already received survive a dropped connection")
+    check(collector.programText == "say(\"Only.\");\n", "text already received survives a dropped connection")
     check(collector.failure != nil, "the failure is reported to the caller")
 }
 do {
     let provider = FakeLessonModelProvider(chunks: ["event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"])
     let collector = runAuthor(LiveLessonAuthor(provider: provider, model: "m"), topic: "t")
-    check(collector.failure != nil && collector.beats.isEmpty, "an SSE error event fails the lesson")
+    check(collector.failure != nil && collector.programText.isEmpty, "an SSE error event fails the lesson")
 }
 do {
-    // A final line with no newline is parsed when the stream ends.
-    let provider = FakeLessonModelProvider(chunks: [sseTextDelta(#"{"say":"No newline.","ops":[]}"#)])
+    // A final event with no blank line after it is decoded when the stream ends.
+    let provider = FakeLessonModelProvider(chunks: [String(sseTextDelta("say(\"No newline.\");").dropLast(2))])
     let collector = runAuthor(LiveLessonAuthor(provider: provider, model: "m"), topic: "t")
-    check(collector.beats.map(\.say) == ["No newline."], "a last line without a newline is still a beat")
+    check(collector.programText == "say(\"No newline.\");", "a last event without a trailing blank line is still delivered")
 }
 
 // MARK: - Bicycle fixture through the same path
@@ -372,27 +214,18 @@ print("== fixture")
 do {
     // main.swift lives in <repo>/tools/logic-tests/lessons-live/, whatever the working directory.
     let repositoryRootURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    let fixtureURL = repositoryRootURL.appendingPathComponent("leanring-buddy/Lessons/Samples/bicycle.live.ndjson")
+    let fixtureURL = repositoryRootURL.appendingPathComponent("leanring-buddy/Lessons/Samples/bicycle.live.js")
     let fixtureText = (try? String(contentsOf: fixtureURL, encoding: .utf8)) ?? ""
     check(!fixtureText.isEmpty, "the bicycle fixture exists")
-    let chunks = LiveLessonFixtureStream.sseChunks(fromNDJSON: fixtureText, characterCountPerChunk: 37)
+    let chunks = LiveLessonFixtureStream.sseChunks(fromProgramText: fixtureText, characterCountPerChunk: 37)
     check(chunks.count > 5 && chunks.allSatisfy { $0.hasPrefix("event: ") }, "the fixture is cut into SSE events")
     let provider = FakeLessonModelProvider(chunks: chunks)
     let collector = runAuthor(LiveLessonAuthor(provider: provider, model: "fixture"), topic: "bicycle")
     check(collector.failure == nil, "the fixture streams without error")
-    check(collector.beats.count == 5, "the bicycle lesson has 5 beats (\(collector.beats.count))")
-    check(collector.skipped.isEmpty, "the fixture has no invalid ops: \(collector.skipped)")
-    let allOps = collector.beats.flatMap(\.ops)
-    let partCount = allOps.filter { if case .part = $0 { return true } else { return false } }.count
-    check(partCount >= 8 && partCount <= 60, "the bicycle has a real set of parts (\(partCount))")
-    check(collector.beats.allSatisfy { !$0.callouts.isEmpty }, "every beat labels at least one part")
-    check(allOps.contains { if case .flow = $0 { return true } else { return false } }, "the fixture uses flow arrows")
-    check(allOps.contains { if case .camera = $0 { return true } else { return false } }, "the fixture moves the camera")
-    check(collector.beats.contains { $0.photoQuery != nil }, "the fixture asks for a photo")
-    for beat in collector.beats {
-        let offsets = LessonLabelTiming.labelRevealOffsets(narration: beat.say, callouts: beat.callouts, speechDurationSeconds: nil)
-        check(offsets.contains { $0 > 0 }, "a label in beat '\(beat.say.prefix(24))...' is revealed after the start (named in the narration)")
-    }
+    check(collector.programText == fixtureText, "the fixture comes out of the author byte for byte")
+    let sayCount = collector.programText.components(separatedBy: "say(\"").count - 1
+    check(sayCount == 5, "the bicycle lesson has 5 say() beats (\(sayCount))")
+    check(collector.programText.contains("label(") && collector.programText.contains("flow("), "the fixture labels parts and shows flow")
 }
 
 print("")

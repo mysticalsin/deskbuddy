@@ -23,9 +23,11 @@
 //  hidden again when the step ends.
 //
 //  Live lessons (L2): `isStreamingLesson` lessons grow while the model streams.
-//  `appendLiveBeat` adds a beat (held for the page until it is ready), tells the
-//  plan so beat 1 is spoken as soon as it arrives, and `endLiveBeatStream` /
-//  `failLiveLesson` close the stream.
+//  The model's text goes to the page (`appendLiveText`, held until the page is
+//  ready); the page scans it, and reports each `say()` as a `liveBeat` message,
+//  which becomes a step and tells the plan, so beat 1 is spoken as soon as it
+//  arrives. `liveFinished` closes the stream; `finishLiveText` / `failLiveLesson`
+//  end it from this side.
 //
 //  Speech, in order of preference:
 //    1. ElevenLabs through the worker (`ElevenLabsTTSClient`), with the next
@@ -75,8 +77,10 @@ final class LessonNarrator: ObservableObject {
 
     private let isStreamingLesson: Bool
     private var narrationPlan: LessonNarrationPlan
-    /// Live lessons: beats that arrived before the page was ready, handed over in order at `ready`.
-    private var liveBeatsWaitingForPage: [LiveLessonBeat] = []
+    /// Live lessons: model text that arrived before the page was ready, handed over in order at `ready`.
+    private var liveTextWaitingForPage: [String] = []
+    /// Live lessons: the model finished before the page was ready; the page is told at `ready`.
+    private var liveTextStreamEndedBeforePageReady = false
     private var speechTask: Task<Void, Never>?
     private var hasStarted = false
     private var hasClosed = false
@@ -156,8 +160,9 @@ final class LessonNarrator: ObservableObject {
             if !isStreamingLesson { steps = reportedSteps }
             if !reportedTitle.isEmpty && !isStreamingLesson { lessonTitle = reportedTitle }
             isPageReady = true
-            for waitingBeat in liveBeatsWaitingForPage { webViewController.addLiveBeat(waitingBeat) }
-            liveBeatsWaitingForPage = []
+            for waitingText in liveTextWaitingForPage { webViewController.feedLiveText(waitingText) }
+            liveTextWaitingForPage = []
+            if liveTextStreamEndedBeforePageReady { webViewController.finishLiveText() }
             apply(narrationPlan.handle(.pageReady(steps: reportedSteps)))
 
         case .stepChanged(let reportedStepIndex):
@@ -165,6 +170,18 @@ final class LessonNarrator: ObservableObject {
             // a different step means the user used the page's own controls.
             guard reportedStepIndex != currentStepIndex else { return }
             selectStep(reportedStepIndex)
+
+        case .liveBeat(let beatIndex, let spokenText):
+            appendLiveBeat(index: beatIndex, say: spokenText)
+
+        case .livePhoto(let beatIndex, let query):
+            // Search as soon as the page asks, so the photo is there when the beat is spoken.
+            guard isStreamingLesson, steps.indices.contains(beatIndex) else { return }
+            applyImageTimeline(.queryAvailable(stepIndex: beatIndex, query: query))
+
+        case .liveFinished:
+            guard isStreamingLesson else { return }
+            apply(narrationPlan.handle(.beatStreamEnded))
 
         case .error(let errorDescription):
             if isPageReady {
@@ -182,23 +199,23 @@ final class LessonNarrator: ObservableObject {
 
     // MARK: - Live lessons
 
-    /// A beat the model finished. It goes to the page (once ready) and to the plan.
-    func appendLiveBeat(_ beat: LiveLessonBeat) {
+    /// The next piece of the model's program. It goes to the page (held until the page is ready).
+    func appendLiveText(_ text: String) {
         guard isStreamingLesson, !hasClosed else { return }
-        let stepIndex = steps.count
-        steps.append(LessonStep(index: stepIndex, title: "", narration: beat.say, callouts: beat.callouts))
-        if isPageReady { webViewController.addLiveBeat(beat) } else { liveBeatsWaitingForPage.append(beat) }
-        // Search for the photo as soon as the beat arrives, so it is there when the beat is spoken.
-        if let photoQuery = beat.photoQuery {
-            applyImageTimeline(.queryAvailable(stepIndex: stepIndex, query: photoQuery))
-        }
-        apply(narrationPlan.handle(.beatsAppended([steps[stepIndex]])))
+        if isPageReady { webViewController.feedLiveText(text) } else { liveTextWaitingForPage.append(text) }
     }
 
-    /// The model's stream is complete: after the last beat the lesson finishes.
-    func endLiveBeatStream() {
+    /// The model's text is complete. The page flushes its last statement, then reports `liveFinished`.
+    func finishLiveText() {
         guard isStreamingLesson, !hasClosed else { return }
-        apply(narrationPlan.handle(.beatStreamEnded))
+        if isPageReady { webViewController.finishLiveText() } else { liveTextStreamEndedBeforePageReady = true }
+    }
+
+    /// The page ran a `say()`: that is the next beat. Beats arrive in order; one that is not the next one is dropped.
+    private func appendLiveBeat(index beatIndex: Int, say spokenText: String) {
+        guard isStreamingLesson, !hasClosed, beatIndex == steps.count else { return }
+        steps.append(LessonStep(index: beatIndex, title: "", narration: spokenText, callouts: []))
+        apply(narrationPlan.handle(.beatsAppended([steps[beatIndex]])))
     }
 
     /// The model stream failed. Beats already received still play; with none, the lesson closes.
@@ -210,7 +227,7 @@ final class LessonNarrator: ObservableObject {
             apply(narrationPlan.handle(.pageFailed))
             onLessonFailed?()
         } else {
-            endLiveBeatStream()
+            finishLiveText()
         }
     }
 

@@ -2,10 +2,10 @@
 //  LiveLessonFixtureStream.swift
 //  leanring-buddy
 //
-//  Pure (Foundation-only). Dresses a hand-written NDJSON lesson as the
+//  Pure (Foundation-only). Dresses a hand-written lesson program as the
 //  Anthropic SSE stream a real model would send, cut into small pieces, so a
 //  bundled sample lesson (and the tests) go through exactly the same path as a
-//  live one: SSE decoder, stream parser, validator, narrator, page.
+//  live one: SSE decoder, author, narrator, page scanner and sandbox.
 //
 //  `nonisolated` because the app target defaults to MainActor isolation.
 //
@@ -14,9 +14,9 @@ import Foundation
 
 nonisolated enum LiveLessonFixtureStream {
     /// `message_start`, one `content_block_delta` per `characterCountPerChunk`
-    /// characters of `ndjsonText`, then `content_block_stop`, `message_delta`
+    /// characters of `programText`, then `content_block_stop`, `message_delta`
     /// and `message_stop`. Each element is one complete SSE event.
-    static func sseChunks(fromNDJSON ndjsonText: String, characterCountPerChunk: Int) -> [String] {
+    static func sseChunks(fromProgramText programText: String, characterCountPerChunk: Int) -> [String] {
         func sseEvent(_ eventType: String, _ payload: [String: Any]) -> String {
             let payloadData = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data()
             return "event: \(eventType)\ndata: \(String(decoding: payloadData, as: UTF8.self))\n\n"
@@ -26,7 +26,7 @@ nonisolated enum LiveLessonFixtureStream {
             sseEvent("message_start", ["type": "message_start", "message": ["id": "fixture", "role": "assistant", "content": []]]),
             sseEvent("content_block_start", ["type": "content_block_start", "index": 0, "content_block": ["type": "text", "text": ""]]),
         ]
-        let characters = Array(ndjsonText)
+        let characters = Array(programText)
         let pieceLength = max(1, characterCountPerChunk)
         var pieceStart = 0
         while pieceStart < characters.count {
