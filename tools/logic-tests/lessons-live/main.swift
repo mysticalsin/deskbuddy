@@ -145,7 +145,7 @@ do {
         "compressor", "motor", "pump", "chainDrive", "beltDrive", "wheel", "battery", "capacitor", "wire", "chip", "led",
         "magnet", "tank", "chamber", "nozzle", "duct", "cabinet", "cell", "planet", "wave", "heart",
         "box", "sphere", "cyl", "cone", "torus", "lathe", "extrude", "tube", "sweep", "surface", "group", "subtract",
-        "cutaway", "housing", "ghost", "animate", "flow", "label", "highlight", "view", "photo", "say", "pos", "attach", "remove",
+        "cutaway", "housing", "ghost", "animate", "flow", "label", "highlight", "view", "photo", "say", "pos", "attach", "remove", "sculpt",
     ]
     for helperName in helperNames {
         check(prompt.contains(helperName + "("), "system prompt documents \(helperName)()")
@@ -155,6 +155,8 @@ do {
     }
     check(prompt.contains("regex"), "system prompt forbids regex literals (the scanner does not parse them)")
     check(!prompt.contains("\"op\""), "system prompt no longer describes the old op set")
+    check(prompt.contains("sculpt(shapes"), "system prompt documents sculpt")
+    check(prompt.contains("Never wrap parts in a glass box"), "system prompt tells the model not to wrap things in glass")
     check(prompt.contains("touch another part"), "system prompt says every part must touch another")
     check(prompt.contains("center anchor") && prompt.contains("INSIDE a housing"), "system prompt explains the center anchor and keeping parts inside housings")
     check(prompt.contains("extends away from that anchor"), "system prompt says which way attach extends the part")

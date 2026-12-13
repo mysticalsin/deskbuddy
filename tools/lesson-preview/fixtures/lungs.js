@@ -1,41 +1,40 @@
-say("Breathing moves air in and out of your chest. Here is the chest cavity, a glass box that holds the lungs and the muscle underneath them.");
-const chest = chamber({ width: 4, height: 4, depth: 2.5 });
-const c = pos(chest.anchor("center"));
-const fl = pos(chest.anchor("floor"));
-const tp = pos(chest.anchor("top"));
-label(chest, "Chest");
-
-say("Under the lungs sits the diaphragm, a big dome shaped muscle. It is the main muscle that pulls you into a breath.");
-const diaphragm = cyl(1.2, 0.5, { at: [c[0], fl[1] + 0.25, c[2]], role: "accent", solid: true });
-label(diaphragm, "Diaphragm");
-animate(diaphragm, "oscillate", { speed: 0.5 });
-
-say("Air enters through the windpipe, called the trachea, which splits into two smaller tubes. These tubes are the bronchi, one for each lung.");
-const trachea = pipe({ path: [[c[0], tp[1] + 0.8, c[2]], [c[0], c[1] + 1.0, c[2]]], radius: 0.18, flanges: false, role: "body" });
-const bronchusL = pipe({ path: [[c[0], c[1] + 1.0, c[2]], [c[0] - 0.8, c[1] + 0.2, c[2]]], radius: 0.12, flanges: false, role: "body" });
-const bronchusR = pipe({ path: [[c[0], c[1] + 1.0, c[2]], [c[0] + 0.8, c[1] + 0.2, c[2]]], radius: 0.12, flanges: false, role: "body" });
+say("Your lungs are two soft, spongy bags that swap air with your blood. Here are the left and right lungs, sitting side by side.");
+const lungR = sculpt([{ shape: "ellipsoid", at: [1.6, 0.1, 0], radii: [1.1, 1.8, 0.9], name: "lung" }, { shape: "ellipsoid", at: [1.7, -0.7, 0.05], radii: [1.2, 1.1, 0.95] }, { shape: "sphere", at: [0.35, 0.2, 0], radius: 0.7, op: "subtract" }], { blend: 0.25, role: "organic" });
+const lungL = sculpt([{ shape: "ellipsoid", at: [-1.6, 0.1, 0], radii: [1.1, 1.8, 0.9], name: "lung" }, { shape: "ellipsoid", at: [-1.7, -0.7, 0.05], radii: [1.2, 1.1, 0.95] }, { shape: "sphere", at: [-0.35, 0.2, 0], radius: 0.7, op: "subtract" }], { blend: 0.25, role: "organic" });
+label(lungR.anchor("lung"), "Right lung");
+label(lungL.anchor("lung"), "Left lung");
+say("Air enters through the windpipe, called the trachea. It splits into two branches, the bronchi, one going into each lung.");
+const trachea = pipe({ path: [[0, 3.4, 0], [0, 1.7, 0]], radius: 0.25, flanges: false, role: "shell" });
+const bronchR = pipe({ path: [pos(trachea.anchor("end")), [0.9, 1.0, 0], [1.4, 0.5, 0]], radius: 0.16, flanges: false, role: "shell" });
+const bronchL = pipe({ path: [pos(trachea.anchor("end")), [-0.9, 1.0, 0], [-1.4, 0.5, 0]], radius: 0.16, flanges: false, role: "shell" });
 label(trachea, "Trachea");
-label(bronchusL, "Bronchi");
-
-say("Each bronchus leads into a lung, a soft spongy bag. The lungs have no muscle of their own, so they simply follow the movement around them.");
-const lungProfile = [[0, -1.1], [0.6, -0.8], [0.85, 0], [0.7, 0.8], [0, 1.1]];
-const lungL = lathe(lungProfile, { at: [c[0] - 1.0, c[1] - 0.5, c[2]], role: "organic", solid: true });
-const lungR = lathe(lungProfile, { at: [c[0] + 1.0, c[1] - 0.5, c[2]], role: "organic", solid: true });
-animate(lungL, "pulse", { speed: 0.5 });
-animate(lungR, "pulse", { speed: 0.5 });
-label(lungL, "Lung");
-
-say("When you breathe in, the diaphragm tightens and moves down. This makes room, the lungs stretch bigger, and fresh air rushes down the trachea.");
-flow([[c[0], tp[1] + 1.2, c[2]], [c[0], c[1] + 1.0, c[2]], [c[0] - 0.8, c[1] + 0.2, c[2]]], "air");
-flow([[c[0], c[1] + 1.0, c[2]], [c[0] + 0.8, c[1] + 0.2, c[2]]], "air");
+label(bronchR.anchor("middle"), "Bronchus");
+say("Inside each lung the bronchus divides into ever thinner tubes, and each tiny tube ends in a cluster of little air sacs called alveoli.");
+const tubeA = pipe({ path: [pos(bronchR.anchor("end")), [1.9, 1.2, 0.1]], radius: 0.07, flanges: false, role: "shell" });
+const tubeB = pipe({ path: [pos(bronchR.anchor("end")), [1.9, -0.7, 0.2]], radius: 0.07, flanges: false, role: "shell" });
+const tubeC = pipe({ path: [pos(bronchL.anchor("end")), [-1.9, 1.2, 0.1]], radius: 0.07, flanges: false, role: "shell" });
+const tubeD = pipe({ path: [pos(bronchL.anchor("end")), [-1.9, -0.7, 0.2]], radius: 0.07, flanges: false, role: "shell" });
+const tubes = [tubeA, tubeB, tubeC, tubeD];
+const sacs = [];
+for (let i = 0; i < 4; i++) {
+  const sac = sculpt([{ shape: "sphere", at: [0, 0, 0], radius: 0.2 }, { shape: "sphere", at: [0.18, 0.12, 0.05], radius: 0.16 }, { shape: "sphere", at: [-0.12, 0.15, 0.1], radius: 0.16 }, { shape: "sphere", at: [0.05, -0.15, 0.12], radius: 0.16 }], { blend: 0.12, role: "accent" });
+  attach(sac, "center", tubes[i].anchor("end"));
+  sacs.push(sac);
+}
+label(sacs[0], "Alveoli");
+say("Under the lungs sits a dome shaped muscle, the diaphragm. When you breathe in, it tightens and flattens, pulling the lungs down and making them bigger.");
+const diaphragm = sculpt([{ shape: "ellipsoid", at: [0, -2.2, 0], radii: [3.2, 0.6, 1.2], name: "muscle" }], { blend: 0.2, role: "body" });
+label(diaphragm.anchor("muscle"), "Diaphragm");
+animate(diaphragm, "oscillate", { speed: 0.5 });
+say("As the lungs expand, air pressure inside drops, so air rushes in down the trachea and through the bronchi. That is breathing in.");
+flow([pos(trachea.anchor("start")), pos(trachea.anchor("end")), pos(bronchR.anchor("end")), pos(tubeA.anchor("end"))], "air");
+flow([pos(trachea.anchor("start")), pos(trachea.anchor("end")), pos(bronchL.anchor("end")), pos(tubeC.anchor("end"))], "air");
+flow([pos(bronchR.anchor("end")), pos(tubeB.anchor("end"))], "air");
+flow([pos(bronchL.anchor("end")), pos(tubeD.anchor("end"))], "air");
+highlight(trachea);
+say("In the alveoli, oxygen passes into the blood, and carbon dioxide passes out. Then the diaphragm relaxes, the lungs shrink, and the used air flows back out.");
+flow([pos(tubeA.anchor("end")), pos(bronchR.anchor("end")), pos(trachea.anchor("end")), pos(trachea.anchor("start"))], "gas");
+flow([pos(tubeC.anchor("end")), pos(bronchL.anchor("end")), pos(trachea.anchor("end")), pos(trachea.anchor("start"))], "gas");
+highlight(sacs[0]);
+say("So breathing is a loop: the diaphragm pulls, air flows in through the trachea and bronchi, the alveoli trade gases, and the air flows out again.");
 highlight(diaphragm);
-
-say("At the ends of the tubes are tiny air sacs, where oxygen passes into the blood. Then the diaphragm relaxes, the lungs shrink, and the used air flows back out.");
-const sacL = sphere(0.22, { at: [c[0] - 0.8, c[1] + 0.0, c[2]], role: "fluid" });
-const sacR = sphere(0.22, { at: [c[0] + 0.8, c[1] + 0.0, c[2]], role: "fluid" });
-label(sacL, "Air sacs");
-flow([[c[0] + 0.8, c[1] + 0.2, c[2]], [c[0], c[1] + 1.0, c[2]], [c[0], tp[1] + 1.2, c[2]]], "gas");
-
-say("So breathing is a cycle. The diaphragm moves down, air flows in and the lungs fill, then it moves up and the air flows out.");
-highlight(lungL);
-highlight(lungR);

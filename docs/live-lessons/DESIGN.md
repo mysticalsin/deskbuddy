@@ -72,6 +72,10 @@ Any topic, authored by a model while Deskbuddy talks, in hologram style. The fir
 8. **Verified without a key.** Scanner, sandbox, every helper at default and extreme parameters within a triangle budget, auto-cutaway, prompt-versus-library drift, and the page in a WebKit harness (corner alpha stays 0, no network); the real author against a stand-in worker that relays the `claude` CLI as SSE.
 9. **Known limits.** Quality still depends on the model placing parts sensibly (anchors and `pos()` help). Weak: crank rod, chain and belt do not move, the wave oscillates, perspective camera only, label reveal not synced to audio offsets, no regex literals, no infinite-loop watchdog beyond a pattern check. Repair loop and saving lessons are not built.
 
+### Sculpt and real housings
+
+Rounded natural forms (organs, food, animals) are built with `sculpt()`: a smooth-union signed distance field of spheres, ellipsoids, capsules and rounded boxes, meshed with surface nets (own code, smooth SDF normals, adaptive cell size, 36k triangle cap, about 12 to 25 ms). Appliances and machines get one opaque hollow shell (`chamber()`), opened by the automatic cutaway, instead of a glass box; anatomy gets no box. Glass is kept only when the real object is glass, and the `glassEnclosures` metric (budget 0) flags the diagram look.
+
 ## Verified tier (phase L3)
 
 `[JOB:visualize <topic>]` runs the full Visualize skill in the agent harness (sources, Evidence panel, two blind reviewers). When the job finishes, the notch offers "Your lesson on X is ready", which opens it in the same panel with the same narrator. Requirements: Node 24+ (this Mac has 22) and Chrome (present).

@@ -143,6 +143,9 @@
     },
     cutawayMilliseconds: function () { return cutawayMilliseconds.slice(); },
     // Parts that stick out of the housing they sit in (the page's own check, so the harness and the tests agree).
+    // Transparent (glass or ghosted) housings with parts inside, and how long each sculpt() took to build (ms).
+    glassEnclosures: function () { return window.LessonParts.glassEnclosures(parts()).map(function (part) { return part.userData.kind; }); },
+    sculptMilliseconds: function () { return window.LessonParts.sculptLog.map(function (entry) { return entry.ms; }); },
     escaping: function () { return window.LessonParts.escapingParts(parts()).map(function (part) { return part.userData.kind; }); },
     // Hidden-page gaps (ms each), the visibility changes, the real cost of renderer.render per frame, and any
     // slow visible frame with the renderer state in it.

@@ -313,6 +313,10 @@ struct JobResult {
     if (frameStatistics["count"] as? Int ?? 0) < 60 { print("WARNING: \(job.slug): fewer than 60 frames were delivered (display asleep or window hidden); frame metrics AND objectFitsPanel are not valid (the camera move is frame driven)") }
     let escapingText = await evaluate(webView, "return JSON.stringify(window.__metrics.escaping());")
     let escapingPartNames = (try? JSONSerialization.jsonObject(with: Data(escapingText.utf8))) as? [String] ?? []
+    let glassText = await evaluate(webView, "return JSON.stringify(window.__metrics.glassEnclosures());")
+    let glassEnclosureNames = (try? JSONSerialization.jsonObject(with: Data(glassText.utf8))) as? [String] ?? []
+    let sculptText = await evaluate(webView, "return JSON.stringify(window.__metrics.sculptMilliseconds());")
+    let sculptMilliseconds = (try? JSONSerialization.jsonObject(with: Data(sculptText.utf8))) as? [Double] ?? []
     // Fill: the larger of the object's projected width and height as a share of the panel's width and height.
     let fillPerBeat: [Double] = fitPerBeat.map { fit in
         let width = ((fit["maxX"] as? Double) ?? 0) - ((fit["minX"] as? Double) ?? 0)
@@ -363,6 +367,9 @@ struct JobResult {
         "fitPerBeat": fitPerBeat,
         "fillFraction": fillPerBeat.last ?? 0,
         "fillPerBeat": fillPerBeat,
+        "glassEnclosures": glassEnclosureNames.count,
+        "glassEnclosureNames": glassEnclosureNames,
+        "sculptMs": sculptMilliseconds,
         "escapingParts": escapingPartNames.count,
         "escapingPartNames": escapingPartNames,
         "floatingParts": finalFloatingNames.count,
@@ -382,7 +389,7 @@ struct JobResult {
     }
     let skipped = summary["statementsSkipped"] ?? "?"
     let framePercentiles = summary["framePercentileMs"] as? [String: Double] ?? [:]
-    print("\(job.slug): beats \(log.beatCount), first statement \(summary["timeToFirstStatementSeconds"]!) s, stream \(summary["streamEndedSeconds"]!) s, run \(summary["statementsRun"]!) skipped \(skipped), corners \(corners), cutaways \(cutawayCount) \(cutawayMilliseconds) ms, frame p50 \(framePercentiles["p50"] ?? 0) p95 \(framePercentiles["p95"] ?? 0) (4-frame \(framePercentiles["p95Smoothed4"] ?? 0)) max \(summary["maxFrameMs"]!) ms, fits \(objectFitsPanel), fill \(fillPerBeat.last ?? 0), escaping \(escapingPartNames.count), floating \(finalFloatingNames.count), triangles \(triangleCount)")
+    print("\(job.slug): beats \(log.beatCount), first statement \(summary["timeToFirstStatementSeconds"]!) s, stream \(summary["streamEndedSeconds"]!) s, run \(summary["statementsRun"]!) skipped \(skipped), corners \(corners), cutaways \(cutawayCount) \(cutawayMilliseconds) ms, frame p50 \(framePercentiles["p50"] ?? 0) p95 \(framePercentiles["p95"] ?? 0) (4-frame \(framePercentiles["p95Smoothed4"] ?? 0)) max \(summary["maxFrameMs"]!) ms, fits \(objectFitsPanel), fill \(fillPerBeat.last ?? 0), escaping \(escapingPartNames.count), glass \(glassEnclosureNames.count), sculpt \(sculptMilliseconds) ms, floating \(finalFloatingNames.count), triangles \(triangleCount)")
     controller.tearDown()
     window.contentView = nil
     window.close()

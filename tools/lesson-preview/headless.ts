@@ -24,6 +24,8 @@ export interface HeadlessReport {
   triangles: number;
   floatingParts: string[];
   escapingParts: string[];
+  glassEnclosures: string[];
+  sculptMs: number[];
   cutaways: number;
   fitsPanelAtAspects: Record<string, boolean>;
   fillFractionAtAspects: Record<string, number>;
@@ -41,6 +43,7 @@ export function checkProgram(programText: string): HeadlessReport {
   let run = 0;
   const skippedReasons: string[] = [];
   Parts.cutawayLog.length = 0;
+  Parts.sculptLog.length = 0;
   for (const statement of [...scanner.push(programText), ...scanner.finish()]) {
     const outcome = sandbox.run(statement);
     if (outcome.ok) run += 1;
@@ -63,6 +66,8 @@ export function checkProgram(programText: string): HeadlessReport {
     beats, statementsRun: run, statementsSkipped: skippedReasons.length, skippedReasons,
     parts: world.parts.length, triangles: Parts.triangleCount(world.parts), floatingParts: floating,
     escapingParts: Parts.escapingParts(world.parts).map((part: any) => part.userData.kind),
+    glassEnclosures: Parts.glassEnclosures(world.parts).map((part: any) => part.userData.kind),
+    sculptMs: Parts.sculptLog.map((entry: any) => entry.ms),
     cutaways: Parts.cutawayLog.length, fitsPanelAtAspects, fillFractionAtAspects, sceneRadius: box.getSize(new THREE.Vector3()).length() / 2,
   };
 }

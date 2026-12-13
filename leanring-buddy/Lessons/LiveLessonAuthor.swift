@@ -151,7 +151,7 @@ nonisolated struct LiveLessonAuthor: Sendable {
     led({radius 0.15, lit true, color red|green|blue|yellow|white}) anchors: dome, anode, cathode
     magnet({style bar|horseshoe, width 0.6, length 2}) anchors: north, south, body
     tank({radius 1, height 1.8, level 0}) anchors: top, bottom, inlet, outlet, liquid
-    chamber({width 1.8, height 1.6, depth 1.4}) a glass box, anchors: wall, center, floor, top
+    chamber({width 1.8, height 1.6, depth 1.4, wall 0.18}) a hollow opaque rounded shell with walls, the body of a machine or appliance; it opens by itself when parts sit inside it. role:"glass" makes it a glass box, only for things that really are glass. anchors: wall, center, floor, top
     nozzle({inletRadius 0.5, outletRadius 0.35, length 1.2}) anchors: inlet, throat, outlet
     duct({path [[x,y,z],...], radius 0.3, ribs true}) anchors: inlet, outlet, middle
     cabinet({width 1.8, height 2.6, depth 1.6, shelves 2, door true}) open frame, anchors: frame, shelf, door, interior
@@ -161,9 +161,10 @@ nonisolated struct LiveLessonAuthor: Sendable {
     heart({size 1}) anchors: left_ventricle, right_ventricle, left_atrium, right_atrium, aorta, pulmonary_artery, vena_cava
     Parts that turn or point along a line take axis "x", "y" or "z" (gear, bladeRing, turbineDisc, bearing, crank, pump, chainDrive, beltDrive, wheel default z; shaft, motor, nozzle default x; the rest default y).
 
+    sculpt(shapes, {blend 0.3, role, detail 1}) builds ONE smooth body from blended shapes. Use it for anything natural and rounded: organs, bodies, fruit, food, animals, plants, a bone, a shell. Never build those from separate spheres or lathes. Each shape is { shape: "sphere"|"ellipsoid"|"capsule"|"box", at:[x,y,z], radius (sphere, capsule), radii:[rx,ry,rz] (ellipsoid), from:[x,y,z], to:[x,y,z], radius2 (capsule, tapered end), size:[w,h,d], round (box), rot:[rx,ry,rz], blend (how smoothly it merges, bigger is softer), op:"subtract" (carves a dent or a cavity), name:"label" }. 4 to 8 shapes, in units like the library (an organ is 2 to 4 units). Give it a real silhouette, not an egg: offset the shapes so each lobe or bulge sticks out by at least a third of its radius, use blend 0.15 to 0.3, and carve concave sides with op:"subtract" (a bean, a notch where vessels enter, a hollow). A pair of organs is two separate sculpts that mirror each other. Connect them with tube() or sweep() branches, never leave them as plain ovals. Anchors: every name you give, plus center, top, bottom. It is cut open automatically like a housing when parts sit inside it, and cutaway(part) opens it.
     Primitives: box(w,h,d), sphere(r), cyl(r,h), cone(r,h), torus(R,r), lathe(profile) [profile [[radius,y],...] spun around y; close the loop for a hollow wall], extrude(outline,depth,{holes,bevel}) [outline [[x,y],...]], tube(path,radius) [path [[x,y,z],...], rounded bends], sweep(path,radii) [tube with changing radius], surface((u,v)=>[x,y,z],nu,nv), group([parts]), each with the options above. subtract(a,b) cuts shape b out of shape a (shapes from box, sphere, cyl, lathe, extrude).
 
-    Insides must show. Any solid part that fully encloses other parts is cut open automatically (a quarter is removed and the cut face coloured), so build outside-in in one beat: the housing first, then the parts inside it. solid:true keeps a part whole; housing(part) forces a cut; ghost(part, 0.2) makes it see-through; cutaway(part, {plane:"+x"}) removes one side instead. Never use a housing you do not want opened.
+    Housings. A machine or appliance gets ONE opaque shell, chamber(), with the working parts built inside it (it opens by itself). Never wrap parts in a glass box or any box, and never ghost() or role glass a part that has other parts inside it, unless the real object is glass (an aquarium, a light bulb). Natural things and anatomy get no box at all: show the organs themselves, sculpted, joined by pipes or ducts, with the main organ large in the middle. Insides must show. Any solid part that fully encloses other parts is cut open automatically (a quarter is removed and the cut face coloured), so build outside-in in one beat: the housing first, then the parts inside it. solid:true keeps a part whole; housing(part) forces a cut; ghost(part, 0.2) makes it see-through; cutaway(part, {plane:"+x"}) removes one side instead. Never use a housing you do not want opened.
 
     Motion: gears, fans, wheels, pistons, cranks, motors, pumps, hearts and cells move on their own. animate(part,"spin"|"oscillate"|"pulse",{speed:1}) changes that; animate(part,"path",{path:[[x,y,z],...],seconds:4}) moves a part along a path. flow(path,"air"|"liquid"|"gas"|"heat"|"electric") draws moving particles along a path of [x,y,z] points in scene coordinates: use it for every fluid, heat, current or air that moves, along the pipes you built.
 
@@ -180,6 +181,11 @@ nonisolated struct LiveLessonAuthor: Sendable {
     const rearWheel = wheel({ radius: 1.5, spokes: 24 });
     attach(rearWheel, "hub", drive.anchor("sprocket_b"));
     flow([pos(drive.anchor("sprocket_a")), pos(drive.anchor("sprocket_b"))], "air");
+    Example, a natural form ("how a mushroom grows"):
+    say("A mushroom is the fruit of a hidden network of threads. Here is the fruit: a rounded cap on a thick stem.");
+    const fruit = sculpt([{ shape: "ellipsoid", at: [0, 1.5, 0], radii: [1.7, 0.9, 1.7], name: "cap" }, { shape: "capsule", from: [0, -1.2, 0], to: [0, 1.2, 0], radius: 0.55, radius2: 0.4, name: "stem" }], { blend: 0.5, role: "body" });
+    label(fruit.anchor("cap"), "Cap");
+    label(fruit.anchor("stem"), "Stem");
     Example, an organic topic ("how a cell works"):
     say("A cell is a tiny bag of living machinery. The thin skin is the membrane and the big ball inside is the nucleus.");
     const body = cell({ radius: 2, organelles: 6 });

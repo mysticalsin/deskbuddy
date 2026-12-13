@@ -530,7 +530,7 @@
     var materialCache = {};
     var context = {
       kind: kind, params: params, root: root, body: body,
-      anchors: {}, spinners: [], housing: [], updaters: [],
+      anchors: {}, spinners: [], housing: [], updaters: [], role: roleOverride || null,
       mover: null, moverAmplitude: 0.2, oscillateAxis: "y", oscillateScale: false,
       m: function (role) { if (!materialCache[role]) { materialCache[role] = makeMaterial(role); } return materialCache[role]; },
       // The part's main material: the caller's role, else the kind's default.
@@ -547,7 +547,7 @@
     if (definition.axis) { params.axis = choice(definition.axis, ["x", "y", "z"]); }
     kinds[name] = {
       params: params, anchors: definition.anchors, axis: definition.axis || null, build: definition.build,
-      defaultMotion: definition.defaultMotion || null, container: !!definition.container, seeThrough: !!definition.seeThrough
+      defaultMotion: definition.defaultMotion || null, container: !!definition.container, enclosure: !!definition.enclosure, seeThrough: !!definition.seeThrough
     };
   }
 
@@ -616,7 +616,7 @@
       kind: kind, anchors: context.anchors, body: context.body, spinners: context.spinners, mover: context.mover,
       moverAmplitude: context.moverAmplitude, oscillateAxis: context.oscillateAxis, oscillateScale: context.oscillateScale,
       updaters: context.updaters, housingMeshes: context.housing.length ? context.housing : null, restPositions: restPositions,
-      container: spec.container, seeThrough: spec.seeThrough, defaultMotion: spec.defaultMotion
+      container: spec.container, enclosure: spec.enclosure, seeThrough: context.seeThrough !== undefined ? context.seeThrough : spec.seeThrough, glass: !!context.glass, defaultMotion: spec.defaultMotion
     };
     addCenterAnchor(context.root, context.body, context.anchors);
     decorate(context.root);
@@ -643,7 +643,7 @@
     root.add(mesh);
     root.userData = {
       kind: "primitive:" + shapeName, anchors: {}, body: root, spinners: [], mover: null, moverAmplitude: 0.2, oscillateAxis: "y", oscillateScale: false,
-      updaters: [], housingMeshes: null, restPositions: {}, container: container !== false, seeThrough: role === "glass", defaultMotion: null, mesh: mesh
+      updaters: [], housingMeshes: null, restPositions: {}, container: container !== false, seeThrough: role === "glass", glass: role === "glass", defaultMotion: null, mesh: mesh
     };
     addEdges(mesh);
     addCenterAnchor(root, root, root.userData.anchors);
@@ -695,6 +695,254 @@
     var geometry = new THREE.ExtrudeGeometry(shape, { depth: extrudeDepth, bevelEnabled: bevel > 0, bevelThickness: bevel, bevelSize: bevel, bevelSegments: 2, curveSegments: 12 });
     geometry.translate(0, 0, -extrudeDepth / 2);
     return wrapMesh(new THREE.Mesh(geometry, makeMaterial(ROLES[role] ? role : "body")), "extrude", role);
+  }
+
+  // ---- sculpt: one smooth mesh from blended primitives ---------------------------------
+  // A list of spheres, ellipsoids, capsules and rounded boxes is combined with a smooth union (and smooth
+  // subtraction for dents and cavities) into one signed distance field, then meshed with surface nets: a closed,
+  // watertight mesh with normals taken from the field, so organs, food and bodies come out smooth instead of as
+  // stacked blobs. The mesher is plain JavaScript (no library); cell size adapts to the shape's size and to its
+  // thinnest feature, and the triangle count is capped.
+
+  var SCULPT_MAX_PRIMITIVES = 24;
+  var SCULPT_MAX_SAMPLES = 60000;
+  var SCULPT_MAX_TRIANGLES = 36000;
+  // One entry per sculpt: how long it took to build, the cell size and the triangles. Read by the preview and the tests.
+  var sculptLog = [];
+
+  function smoothMinimum(first, second, blend) {
+    if (blend <= 1e-6) { return Math.min(first, second); }
+    var mix = Math.max(blend - Math.abs(first - second), 0) / blend;
+    return Math.min(first, second) - mix * mix * blend * 0.25;
+  }
+
+  function normalizeSculptPrimitive(raw, defaultBlend) {
+    if (!raw || typeof raw !== "object") { return null; }
+    var shape = raw.shape;
+    var blend = typeof raw.blend === "number" && isFinite(raw.blend) ? clampNumber(raw.blend, 0, 6) : defaultBlend;
+    var primitiveDefinition = { shape: shape, blend: blend, subtract: raw.op === "subtract" || raw.subtract === true, name: typeof raw.name === "string" ? raw.name.slice(0, 24) : null, rotation: null };
+    var at = cleanPoint(raw.at) || [0, 0, 0];
+    if (shape === "sphere") {
+      primitiveDefinition.center = at; primitiveDefinition.radius = positive(raw.radius, 0.5, 10);
+      primitiveDefinition.reach = primitiveDefinition.radius; primitiveDefinition.thinnest = primitiveDefinition.radius;
+    } else if (shape === "ellipsoid") {
+      var radii = Array.isArray(raw.radii) ? raw.radii : [];
+      primitiveDefinition.center = at; primitiveDefinition.radii = [positive(radii[0], 0.5, 10), positive(radii[1], 0.5, 10), positive(radii[2], 0.5, 10)];
+      primitiveDefinition.reach = Math.max.apply(null, primitiveDefinition.radii); primitiveDefinition.thinnest = Math.min.apply(null, primitiveDefinition.radii);
+    } else if (shape === "capsule") {
+      var from = cleanPoint(raw.from), to = cleanPoint(raw.to);
+      if (!from || !to) { return null; }
+      primitiveDefinition.from = from; primitiveDefinition.to = to;
+      primitiveDefinition.radius = positive(raw.radius, 0.3, 10); primitiveDefinition.radiusEnd = positive(raw.radius2, primitiveDefinition.radius, 10);
+      primitiveDefinition.center = [(from[0] + to[0]) / 2, (from[1] + to[1]) / 2, (from[2] + to[2]) / 2];
+      primitiveDefinition.reach = Math.hypot(to[0] - from[0], to[1] - from[1], to[2] - from[2]) / 2 + Math.max(primitiveDefinition.radius, primitiveDefinition.radiusEnd);
+      primitiveDefinition.thinnest = Math.min(primitiveDefinition.radius, primitiveDefinition.radiusEnd);
+    } else if (shape === "box") {
+      var size = Array.isArray(raw.size) ? raw.size : [];
+      primitiveDefinition.center = at; primitiveDefinition.half = [positive(size[0], 1, 20) / 2, positive(size[1], 1, 20) / 2, positive(size[2], 1, 20) / 2];
+      var smallestHalf = Math.min.apply(null, primitiveDefinition.half);
+      primitiveDefinition.round = clampNumber(typeof raw.round === "number" && isFinite(raw.round) ? raw.round : smallestHalf * 0.3, 0, smallestHalf);
+      primitiveDefinition.reach = Math.hypot(primitiveDefinition.half[0], primitiveDefinition.half[1], primitiveDefinition.half[2]);
+      primitiveDefinition.thinnest = smallestHalf;
+    } else { return null; }
+    if (Array.isArray(raw.rot) && shape !== "sphere" && shape !== "capsule") {
+      var rotationMatrix = new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(Number(raw.rot[0]) || 0, Number(raw.rot[1]) || 0, Number(raw.rot[2]) || 0));
+      primitiveDefinition.rotation = rotationMatrix.invert().elements; // world offset -> primitive space
+    }
+    return primitiveDefinition;
+  }
+
+  // Signed distance from (x, y, z) to one primitive: negative inside.
+  function primitiveDistance(primitiveDefinition, x, y, z) {
+    var shape = primitiveDefinition.shape;
+    if (shape === "capsule") {
+      var from = primitiveDefinition.from, to = primitiveDefinition.to;
+      var ax = to[0] - from[0], ay = to[1] - from[1], az = to[2] - from[2];
+      var px = x - from[0], py = y - from[1], pz = z - from[2];
+      var lengthSquared = ax * ax + ay * ay + az * az;
+      var along = lengthSquared > 1e-12 ? clampNumber((px * ax + py * ay + pz * az) / lengthSquared, 0, 1) : 0;
+      var dx = px - ax * along, dy = py - ay * along, dz = pz - az * along;
+      return Math.sqrt(dx * dx + dy * dy + dz * dz) - (primitiveDefinition.radius + (primitiveDefinition.radiusEnd - primitiveDefinition.radius) * along);
+    }
+    var offsetX = x - primitiveDefinition.center[0], offsetY = y - primitiveDefinition.center[1], offsetZ = z - primitiveDefinition.center[2];
+    var inverse = primitiveDefinition.rotation;
+    if (inverse) {
+      var rotatedX = inverse[0] * offsetX + inverse[4] * offsetY + inverse[8] * offsetZ;
+      var rotatedY = inverse[1] * offsetX + inverse[5] * offsetY + inverse[9] * offsetZ;
+      var rotatedZ = inverse[2] * offsetX + inverse[6] * offsetY + inverse[10] * offsetZ;
+      offsetX = rotatedX; offsetY = rotatedY; offsetZ = rotatedZ;
+    }
+    if (shape === "sphere") { return Math.sqrt(offsetX * offsetX + offsetY * offsetY + offsetZ * offsetZ) - primitiveDefinition.radius; }
+    if (shape === "ellipsoid") {
+      var radii = primitiveDefinition.radii;
+      var scaledX = offsetX / radii[0], scaledY = offsetY / radii[1], scaledZ = offsetZ / radii[2];
+      var firstLength = Math.sqrt(scaledX * scaledX + scaledY * scaledY + scaledZ * scaledZ);
+      var secondX = scaledX / radii[0], secondY = scaledY / radii[1], secondZ = scaledZ / radii[2];
+      var secondLength = Math.sqrt(secondX * secondX + secondY * secondY + secondZ * secondZ);
+      return secondLength > 1e-9 ? firstLength * (firstLength - 1) / secondLength : -Math.min(radii[0], radii[1], radii[2]);
+    }
+    // rounded box
+    var half = primitiveDefinition.half, round = primitiveDefinition.round;
+    var qx = Math.abs(offsetX) - half[0] + round, qy = Math.abs(offsetY) - half[1] + round, qz = Math.abs(offsetZ) - half[2] + round;
+    var outside = Math.sqrt(Math.pow(Math.max(qx, 0), 2) + Math.pow(Math.max(qy, 0), 2) + Math.pow(Math.max(qz, 0), 2));
+    return outside + Math.min(Math.max(qx, qy, qz), 0) - round;
+  }
+
+  function createSculptField(primitives) {
+    var additive = primitives.filter(function (item) { return !item.subtract; });
+    var cutters = primitives.filter(function (item) { return item.subtract; });
+    // A primitive whose bounding sphere is farther than (current distance + its blend) cannot change a smooth union,
+    // so its exact (costlier) distance is not computed there.
+    function boundsDistance(item, x, y, z) { return Math.sqrt(Math.pow(x - item.center[0], 2) + Math.pow(y - item.center[1], 2) + Math.pow(z - item.center[2], 2)) - item.reach; }
+    return function field(x, y, z) {
+      var distance = Infinity;
+      for (var index = 0; index < additive.length; index++) {
+        var item = additive[index];
+        if (index > 0 && boundsDistance(item, x, y, z) > distance + item.blend) { continue; }
+        var next = primitiveDistance(item, x, y, z);
+        distance = index === 0 ? next : smoothMinimum(distance, next, item.blend);
+      }
+      for (var cutIndex = 0; cutIndex < cutters.length; cutIndex++) {
+        var cutter = cutters[cutIndex];
+        if (boundsDistance(cutter, x, y, z) > -distance + cutter.blend) { continue; }
+        distance = -smoothMinimum(-distance, primitiveDistance(cutter, x, y, z), cutter.blend);
+      }
+      return distance;
+    };
+  }
+
+  // Surface nets: one vertex per grid cell the surface passes through (the mean of its edge crossings), one quad per
+  // grid edge that crosses it. Returns positions and triangle indices in world units.
+  function surfaceNets(field, origin, cellSize, cellsX, cellsY, cellsZ) {
+    var samplesX = cellsX + 1, samplesY = cellsY + 1, samplesZ = cellsZ + 1;
+    var values = new Float32Array(samplesX * samplesY * samplesZ);
+    function sampleIndex(i, j, k) { return i + samplesX * (j + samplesY * k); }
+    for (var k = 0; k < samplesZ; k++) { for (var j = 0; j < samplesY; j++) { for (var i = 0; i < samplesX; i++) {
+      values[sampleIndex(i, j, k)] = field(origin[0] + i * cellSize, origin[1] + j * cellSize, origin[2] + k * cellSize);
+    } } }
+    var cellVertex = new Int32Array(cellsX * cellsY * cellsZ).fill(-1);
+    function cellIndex(i, j, k) { return i + cellsX * (j + cellsY * k); }
+    var positions = [];
+    var cornerValues = new Float32Array(8);
+    var edgePairs = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
+    for (var cellZ = 0; cellZ < cellsZ; cellZ++) { for (var cellY = 0; cellY < cellsY; cellY++) { for (var cellX = 0; cellX < cellsX; cellX++) {
+      var mask = 0;
+      for (var corner = 0; corner < 8; corner++) {
+        var value = values[sampleIndex(cellX + (corner & 1), cellY + ((corner >> 1) & 1), cellZ + ((corner >> 2) & 1))];
+        cornerValues[corner] = value;
+        if (value < 0) { mask |= 1 << corner; }
+      }
+      if (mask === 0 || mask === 255) { continue; }
+      var sumX = 0, sumY = 0, sumZ = 0, crossings = 0;
+      for (var edge = 0; edge < 12; edge++) {
+        var cornerA = edgePairs[edge][0], cornerB = edgePairs[edge][1];
+        if (((mask >> cornerA) & 1) === ((mask >> cornerB) & 1)) { continue; }
+        var valueA = cornerValues[cornerA], valueB = cornerValues[cornerB];
+        var crossing = valueA / (valueA - valueB);
+        sumX += (cornerA & 1) + ((cornerB & 1) - (cornerA & 1)) * crossing;
+        sumY += ((cornerA >> 1) & 1) + (((cornerB >> 1) & 1) - ((cornerA >> 1) & 1)) * crossing;
+        sumZ += ((cornerA >> 2) & 1) + (((cornerB >> 2) & 1) - ((cornerA >> 2) & 1)) * crossing;
+        crossings += 1;
+      }
+      cellVertex[cellIndex(cellX, cellY, cellZ)] = positions.length / 3;
+      positions.push(origin[0] + (cellX + sumX / crossings) * cellSize, origin[1] + (cellY + sumY / crossings) * cellSize, origin[2] + (cellZ + sumZ / crossings) * cellSize);
+    } } }
+    var indices = [];
+    function addQuad(cellA, cellB, cellC, cellD, startInside) {
+      var a = cellVertex[cellA], b = cellVertex[cellB], c = cellVertex[cellC], d = cellVertex[cellD];
+      if (a < 0 || b < 0 || c < 0 || d < 0) { return; }
+      if (startInside) { indices.push(a, b, c, a, c, d); } else { indices.push(a, d, c, a, c, b); }
+    }
+    for (var gridZ = 0; gridZ < samplesZ; gridZ++) { for (var gridY = 0; gridY < samplesY; gridY++) { for (var gridX = 0; gridX < samplesX; gridX++) {
+      var here = values[sampleIndex(gridX, gridY, gridZ)] < 0;
+      if (gridX < cellsX && gridY > 0 && gridY < cellsY && gridZ > 0 && gridZ < cellsZ && here !== (values[sampleIndex(gridX + 1, gridY, gridZ)] < 0)) {
+        addQuad(cellIndex(gridX, gridY - 1, gridZ - 1), cellIndex(gridX, gridY, gridZ - 1), cellIndex(gridX, gridY, gridZ), cellIndex(gridX, gridY - 1, gridZ), here);
+      }
+      if (gridY < cellsY && gridX > 0 && gridX < cellsX && gridZ > 0 && gridZ < cellsZ && here !== (values[sampleIndex(gridX, gridY + 1, gridZ)] < 0)) {
+        addQuad(cellIndex(gridX - 1, gridY, gridZ - 1), cellIndex(gridX - 1, gridY, gridZ), cellIndex(gridX, gridY, gridZ), cellIndex(gridX, gridY, gridZ - 1), here);
+      }
+      if (gridZ < cellsZ && gridX > 0 && gridX < cellsX && gridY > 0 && gridY < cellsY && here !== (values[sampleIndex(gridX, gridY, gridZ + 1)] < 0)) {
+        addQuad(cellIndex(gridX - 1, gridY - 1, gridZ), cellIndex(gridX, gridY - 1, gridZ), cellIndex(gridX, gridY, gridZ), cellIndex(gridX - 1, gridY, gridZ), here);
+      }
+    } } }
+    return { positions: positions, indices: indices };
+  }
+
+  // The geometry of a sculpt: { geometry, anchors: {name: [x,y,z]}, cellSize, triangles }. Used by sculptShape and by
+  // library parts (the chamber's hollow shell).
+  function sculptGeometry(rawPrimitives, options) {
+    var settings = options || {};
+    var defaultBlend = typeof settings.blend === "number" && isFinite(settings.blend) ? clampNumber(settings.blend, 0, 6) : 0.3;
+    var primitives = (Array.isArray(rawPrimitives) ? rawPrimitives : []).slice(0, SCULPT_MAX_PRIMITIVES).map(function (raw) { return normalizeSculptPrimitive(raw, defaultBlend); }).filter(Boolean);
+    var additive = primitives.filter(function (item) { return !item.subtract; });
+    if (!additive.length) { primitives = [normalizeSculptPrimitive({ shape: "sphere", radius: 0.5 }, defaultBlend)]; additive = primitives; }
+    var minimum = [Infinity, Infinity, Infinity], maximum = [-Infinity, -Infinity, -Infinity], largestBlend = 0, thinnest = Infinity;
+    additive.forEach(function (item) {
+      var reach = item.shape === "capsule" ? Math.max(item.radius, item.radiusEnd) : item.reach;
+      var corners = item.shape === "capsule" ? [item.from, item.to] : [item.center];
+      corners.forEach(function (point) { for (var axis = 0; axis < 3; axis++) { minimum[axis] = Math.min(minimum[axis], point[axis] - reach); maximum[axis] = Math.max(maximum[axis], point[axis] + reach); } });
+      largestBlend = Math.max(largestBlend, item.blend);
+      thinnest = Math.min(thinnest, item.thinnest);
+    });
+    var padding = largestBlend * 0.3 + 0.02;
+    var longest = Math.max(maximum[0] - minimum[0], maximum[1] - minimum[1], maximum[2] - minimum[2]) + 2 * padding;
+    var volumeEstimate = Math.max((maximum[0] - minimum[0] + 2 * padding) * (maximum[1] - minimum[1] + 2 * padding) * (maximum[2] - minimum[2] + 2 * padding), 1e-6);
+    var detail = clampNumber(typeof settings.detail === "number" && isFinite(settings.detail) ? settings.detail : 1, 0.4, 2.5);
+    // Fine enough for the thinnest primitive and for a smooth outline, never more samples than the budget allows.
+    var wantedCell = typeof settings.cellSize === "number" && isFinite(settings.cellSize) && settings.cellSize > 0 ? settings.cellSize : Math.min(thinnest / 2.5, longest / 48);
+    var cellSize = Math.max(wantedCell, Math.cbrt(volumeEstimate / (SCULPT_MAX_SAMPLES * detail * detail * detail)), 0.004) / detail;
+    var field = createSculptField(primitives);
+    var mesh = null, attempts = 0;
+    while (attempts < 4) {
+      var origin = [minimum[0] - padding - cellSize, minimum[1] - padding - cellSize, minimum[2] - padding - cellSize];
+      var cells = [0, 1, 2].map(function (axis) { return Math.ceil((maximum[axis] - minimum[axis] + 2 * padding + 2 * cellSize) / cellSize) + 1; });
+      if (cells[0] * cells[1] * cells[2] > SCULPT_MAX_SAMPLES * 1.6) { cellSize *= 1.15; attempts += 1; continue; }
+      mesh = surfaceNets(field, origin, cellSize, cells[0], cells[1], cells[2]);
+      if (mesh.indices.length / 3 <= SCULPT_MAX_TRIANGLES) { break; }
+      cellSize *= Math.sqrt(mesh.indices.length / 3 / SCULPT_MAX_TRIANGLES) * 1.05;
+      attempts += 1;
+    }
+    var vertexCount = mesh.positions.length / 3;
+    var positionArray = new Float32Array(mesh.positions);
+    var normalArray = new Float32Array(positionArray.length);
+    var step = cellSize * 0.5;
+    for (var vertex = 0; vertex < vertexCount; vertex++) {
+      var x = positionArray[vertex * 3], y = positionArray[vertex * 3 + 1], z = positionArray[vertex * 3 + 2];
+      // Forward differences give the smooth normal; the same gradient pulls the vertex onto the true surface.
+      var surfaceDistance = field(x, y, z);
+      var gradientX = field(x + step, y, z) - surfaceDistance, gradientY = field(x, y + step, z) - surfaceDistance, gradientZ = field(x, y, z + step) - surfaceDistance;
+      var gradientLength = Math.sqrt(gradientX * gradientX + gradientY * gradientY + gradientZ * gradientZ) || 1;
+      var pull = clampNumber(surfaceDistance, -cellSize * 0.5, cellSize * 0.5);
+      positionArray[vertex * 3] = x - gradientX / gradientLength * pull; positionArray[vertex * 3 + 1] = y - gradientY / gradientLength * pull; positionArray[vertex * 3 + 2] = z - gradientZ / gradientLength * pull;
+      normalArray[vertex * 3] = gradientX / gradientLength; normalArray[vertex * 3 + 1] = gradientY / gradientLength; normalArray[vertex * 3 + 2] = gradientZ / gradientLength;
+    }
+    var geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positionArray, 3));
+    geometry.setAttribute("normal", new THREE.Float32BufferAttribute(normalArray, 3));
+    geometry.setAttribute("uv", new THREE.Float32BufferAttribute(new Float32Array(vertexCount * 2), 2));
+    geometry.setIndex(mesh.indices);
+    geometry.computeBoundingBox();
+    var anchors = {};
+    primitives.forEach(function (item) { if (item.name) { anchors[item.name] = item.center.slice(); } });
+    var bounds = geometry.boundingBox;
+    var middleX = (bounds.min.x + bounds.max.x) / 2, middleZ = (bounds.min.z + bounds.max.z) / 2;
+    if (!anchors.top) { anchors.top = [middleX, bounds.max.y, middleZ]; }
+    if (!anchors.bottom) { anchors.bottom = [middleX, bounds.min.y, middleZ]; }
+    return { geometry: geometry, anchors: anchors, cellSize: cellSize, triangles: mesh.indices.length / 3 };
+  }
+
+  function sculptShape(rawPrimitives, options, role) {
+    var startedAt = performance.now();
+    var built = sculptGeometry(rawPrimitives, options);
+    var mesh = new THREE.Mesh(built.geometry, makeMaterial(ROLES[role] ? role : "organic"));
+    var root = wrapMesh(mesh, "sculpt", role, true);
+    Object.keys(built.anchors).forEach(function (name) {
+      var node = new THREE.Object3D();
+      node.name = name; node.position.set(built.anchors[name][0], built.anchors[name][1], built.anchors[name][2]);
+      root.add(node); root.userData.anchors[name] = node;
+    });
+    sculptLog.push({ ms: Math.round((performance.now() - startedAt) * 10) / 10, cellSize: built.cellSize, triangles: built.triangles });
+    return root;
   }
 
   function tubeShape(rawPath, radius, role) {
@@ -1149,7 +1397,7 @@
       if (partBox.isEmpty()) { return; }
       var middle = partBox.getCenter(new THREE.Vector3());
       var escapes = parts.some(function (housing) {
-        if (housing === part || !housing.userData.seeThrough || String(housing.userData.kind).indexOf("primitive:") === 0) { return false; }
+        if (housing === part || !housing.userData.enclosure) { return false; }
         var housingBox = boxes.get(housing);
         if (housingBox.isEmpty()) { return false; }
         if (part.userData.attachedTo !== housing && !housingBox.containsPoint(middle)) { return false; }
@@ -1162,6 +1410,18 @@
       if (escapes) { escaping.push(part); }
     });
     return escaping;
+  }
+
+  // Transparent enclosures (glass role, or ghosted) that have other parts inside them. A glass box around a machine
+  // or an organ is the "diagram" look; the budget is 0 unless the real object is glass.
+  function glassEnclosures(parts) {
+    var boxes = new Map();
+    parts.forEach(function (part) { part.updateMatrixWorld(true); boxes.set(part, new THREE.Box3().setFromObject(part)); });
+    return parts.filter(function (part) {
+      if (!part.userData.glass && !part.userData.isGhost) { return false; }
+      var box = boxes.get(part);
+      return !box.isEmpty() && parts.some(function (other) { return other !== part && !boxes.get(other).isEmpty() && box.containsPoint(boxes.get(other).getCenter(new THREE.Vector3())); });
+    });
   }
 
   function triangleCount(parts) {
@@ -1883,18 +2143,33 @@
     }
   });
 
+  // A machine or appliance body: a hollow, opaque, rounded shell with a wall thickness, opened by the automatic
+  // cutaway when parts sit inside it. Glass only when the real object is glass (role: "glass"): the old glass box.
   define("chamber", {
-    container: true, seeThrough: true, anchors: ["wall", "center", "floor", "top"],
-    params: { width: number(1.8, 0.6, 4), height: number(1.6, 0.6, 4), depth: number(1.4, 0.6, 4) },
+    container: true, enclosure: true, seeThrough: false, anchors: ["wall", "center", "floor", "top"],
+    params: { width: number(1.8, 0.6, 5), height: number(1.6, 0.6, 5), depth: number(1.4, 0.6, 5), wall: number(0.22, 0.05, 0.6) },
     build: function (c, p) {
       var W = p.width, H = p.height, D = p.depth;
-      c.body.add(boxMesh(W, H, D, c.m("glass")));
-      var bar = 0.035, frame = c.main("metal");
-      [-1, 1].forEach(function (a) { [-1, 1].forEach(function (b) {
-        c.body.add(place(boxMesh(bar, H, bar, frame), a * W / 2, 0, b * D / 2));
-        c.body.add(place(boxMesh(W, bar, bar, frame), 0, a * H / 2, b * D / 2));
-        c.body.add(place(boxMesh(bar, bar, D, frame), a * W / 2, b * H / 2, 0));
-      }); });
+      if (c.role === "glass") {
+        c.seeThrough = true; c.glass = true;
+        c.body.add(boxMesh(W, H, D, c.m("glass")));
+        var bar = 0.035, frame = c.main("metal");
+        [-1, 1].forEach(function (a) { [-1, 1].forEach(function (b) {
+          c.body.add(place(boxMesh(bar, H, bar, frame), a * W / 2, 0, b * D / 2));
+          c.body.add(place(boxMesh(W, bar, bar, frame), 0, a * H / 2, b * D / 2));
+          c.body.add(place(boxMesh(bar, bar, D, frame), a * W / 2, b * H / 2, 0));
+        }); });
+      } else {
+        var smallest = Math.min(W, H, D);
+        // About 9k triangles however big the housing is: a wall of at least 1.5 cells, so it stays cheap to build and to cut open.
+        var wall = Math.min(Math.max(p.wall, 0.075 * Math.max(W, H, D)), smallest / 4);
+        var rounding = Math.min(smallest * 0.1, 0.35);
+        var shell = sculptGeometry([
+          { shape: "box", at: [0, 0, 0], size: [W, H, D], round: rounding, blend: 0 },
+          { shape: "box", at: [0, 0, 0], size: [W - 2 * wall, H - 2 * wall, D - 2 * wall], round: Math.max(rounding - wall * 0.6, 0.02), op: "subtract", blend: 0.03 }
+        ], { cellSize: wall / 1.2 });
+        c.body.add(new THREE.Mesh(shell.geometry, c.main("shell")));
+      }
       c.anchor("wall", W / 2, 0, 0); c.anchor("center", 0, 0, 0); c.anchor("floor", 0, -H / 2, 0); c.anchor("top", 0, H / 2, 0);
     }
   });
@@ -1940,7 +2215,7 @@
   });
 
   define("cabinet", {
-    container: true, seeThrough: true, anchors: ["frame", "shelf", "door", "interior"],
+    container: true, enclosure: true, seeThrough: true, anchors: ["frame", "shelf", "door", "interior"],
     params: { width: number(1.8, 0.8, 4), height: number(2.6, 0.8, 5), depth: number(1.6, 0.6, 3), shelves: integer(2, 0, 6), door: flag(true) },
     build: function (c, p) {
       var W = p.width, H = p.height, D = p.depth, post = 0.05;
@@ -2244,11 +2519,11 @@
 
   global.LessonParts = {
     kinds: kinds, roles: ROLE_NAMES, build: build, clampParams: clampParams, describe: describe, isPaletteMaterial: isPaletteMaterial,
-    primitive: primitive, lathe: latheShape, extrude: extrudeShape, tube: tubeShape, sweep: sweepShape, surface: surfaceShape, subtract: subtract,
+    primitive: primitive, sculpt: sculptShape, sculptGeometry: sculptGeometry, sculptLog: sculptLog, lathe: latheShape, extrude: extrudeShape, tube: tubeShape, sweep: sweepShape, surface: surfaceShape, subtract: subtract,
     cutaway: cutaway, applyGhost: applyGhost, clearGhost: clearGhost, applyMotion: applyMotion, createFlow: createFlow, flowMedia: FLOW_MEDIA, createWorld: createWorld,
     ownMeshes: ownMeshes, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR,
     fitCamera: fitCamera, projectedBounds: projectedBounds, floatingParts: floatingParts, attach: attach, partBounds: partBounds, triangleCount: triangleCount,
-    frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, fillFraction: fillFraction, escapingParts: escapingParts, edgeSourceGeometry: edgeSourceGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
+    frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, fillFraction: fillFraction, escapingParts: escapingParts, glassEnclosures: glassEnclosures, edgeSourceGeometry: edgeSourceGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
   };
 })(typeof window !== "undefined" ? window : globalThis);
 
@@ -2313,6 +2588,7 @@
       torus: function (radius, tube, options) { return addPart(Parts.primitive("torus", [radius, tube], roleOf(options)), options); },
       lathe: function (profile, options) { return addPart(Parts.lathe(profile, roleOf(options)), options); },
       extrude: function (outline, depth, options) { return addPart(Parts.extrude(outline, depth, options, roleOf(options)), options); },
+      sculpt: function (shapes, options) { return addPart(Parts.sculpt(shapes, options && typeof options === "object" ? options : {}, roleOf(options)), options); },
       tube: function (path, radius, options) { return addPart(Parts.tube(path, radius, roleOf(options)), options); },
       sweep: function (path, radii, options) { return addPart(Parts.sweep(path, radii, roleOf(options)), options); },
       surface: function (callback, columns, rows, options) { return addPart(Parts.surface(callback, columns, rows, roleOf(options)), options); },

@@ -829,7 +829,7 @@ describe("saved lesson programs meet the design budgets", () => {
 
   // The toaster program puts its timer capacitor half outside the box on purpose-looking placement; it is kept as the
   // standing example the escape check catches, so a change in either the check or the program shows up here.
-  const knownEscapes: Record<string, string[]> = { "toaster.js": ["capacitor"] };
+  const knownEscapes: Record<string, string[]> = {};
 
   test("there are fixtures to check", () => {
     expect(fixtureNames.length).toBeGreaterThanOrEqual(5);
@@ -845,6 +845,8 @@ describe("saved lesson programs meet the design budgets", () => {
       for (const [aspect, fits] of Object.entries(report.fitsPanelAtAspects)) expect(fits, `panel aspect ${aspect}`).toBe(true);
       expect(report.fillFractionAtAspects["1.56"], "fills the panel").toBeGreaterThanOrEqual(0.55);
       expect(report.fillFractionAtAspects["1.56"]).toBeLessThanOrEqual(0.8);
+      expect(report.glassEnclosures, "transparent housings with parts inside").toEqual([]);
+      for (const milliseconds of report.sculptMs) expect(milliseconds).toBeLessThan(120);
       expect(report.escapingParts, "parts that stick out of the housing they sit in").toEqual(knownEscapes[fixtureName] ?? []);
     });
   }
@@ -974,4 +976,204 @@ test("the prompt explains anchor direction, the center anchor, and keeping parts
   expect(promptText).toMatch(/extends away from that anchor/);
   expect(promptText).toMatch(/center anchor/);
   expect(promptText).toMatch(/INSIDE a housing/);
+});
+
+// ---------------------------------------------------------------------------
+// sculpt(): one smooth mesh from blended primitives
+// ---------------------------------------------------------------------------
+
+describe("sculpt", () => {
+  function meshOf(part: any) {
+    let found: any = null;
+    part.traverse((node: any) => { if (node.isMesh && !found) found = node; });
+    return found;
+  }
+  function signedVolume(geometry: any) {
+    const position = geometry.attributes.position, index = geometry.index;
+    const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+    let volume = 0;
+    const triangleCount = index.count / 3;
+    for (let t = 0; t < triangleCount; t++) {
+      a.fromBufferAttribute(position, index.getX(t * 3)); b.fromBufferAttribute(position, index.getX(t * 3 + 1)); c.fromBufferAttribute(position, index.getX(t * 3 + 2));
+      volume += a.dot(b.clone().cross(c)) / 6;
+    }
+    return volume;
+  }
+
+  test("a single sphere becomes a closed, outward-facing, smooth mesh of the right size", () => {
+    const part = LessonParts.sculpt([{ shape: "sphere", at: [0, 0, 0], radius: 1 }], {}, "organic");
+    const geometry = meshOf(part).geometry;
+    expect(geometry.index.count / 3).toBeGreaterThan(500);
+    expect(signedVolume(geometry)).toBeGreaterThan(4 / 3 * Math.PI * 0.92);
+    expect(signedVolume(geometry)).toBeLessThan(4 / 3 * Math.PI * 1.04);
+    const position = geometry.attributes.position, normal = geometry.attributes.normal;
+    let outward = 0;
+    for (let v = 0; v < position.count; v++) {
+      const radius = Math.hypot(position.getX(v), position.getY(v), position.getZ(v));
+      expect(Math.abs(radius - 1)).toBeLessThan(0.05);
+      const dot = (position.getX(v) * normal.getX(v) + position.getY(v) * normal.getY(v) + position.getZ(v) * normal.getZ(v)) / radius;
+      if (dot > 0.97) outward += 1;
+    }
+    expect(outward / position.count).toBeGreaterThan(0.98); // smooth normals follow the surface
+  });
+
+  test("blending joins two spheres into one body with a neck; no blend leaves a crease", () => {
+    const shapes = (blend: number) => [{ shape: "sphere", at: [-0.7, 0, 0], radius: 0.8, blend }, { shape: "sphere", at: [0.7, 0, 0], radius: 0.8, blend }];
+    const blended = signedVolume(meshOf(LessonParts.sculpt(shapes(0.8), {}, "organic")).geometry);
+    const sharp = signedVolume(meshOf(LessonParts.sculpt(shapes(0), {}, "organic")).geometry);
+    expect(blended).toBeGreaterThan(sharp * 1.03);
+  });
+
+  test("a subtract primitive carves a dent (a bean shape: ellipsoid minus sphere)", () => {
+    const whole = signedVolume(meshOf(LessonParts.sculpt([{ shape: "ellipsoid", at: [0, 0, 0], radii: [1, 1.5, 0.8] }], {}, "organic")).geometry);
+    const bean = signedVolume(meshOf(LessonParts.sculpt([{ shape: "ellipsoid", at: [0, 0, 0], radii: [1, 1.5, 0.8] }, { shape: "sphere", at: [1, 0, 0], radius: 0.6, op: "subtract", blend: 0.3 }], {}, "organic")).geometry);
+    expect(bean).toBeLessThan(whole * 0.93);
+  });
+
+  test("capsules, tapered capsules and rounded boxes all mesh", () => {
+    const part = LessonParts.sculpt([
+      { shape: "capsule", from: [0, -1, 0], to: [0, 1, 0], radius: 0.4, radius2: 0.15 },
+      { shape: "box", at: [1.5, 0, 0], size: [1, 1, 1], round: 0.2 },
+    ], {}, "body");
+    expect(signedVolume(meshOf(part).geometry)).toBeGreaterThan(1.5);
+  });
+
+  test("resolution adapts to size and the triangle count stays under the cap", () => {
+    const big = LessonParts.sculpt([{ shape: "ellipsoid", at: [0, 0, 0], radii: [9, 7, 6] }], {}, "organic");
+    const small = LessonParts.sculpt([{ shape: "ellipsoid", at: [0, 0, 0], radii: [0.3, 0.2, 0.2] }], {}, "organic");
+    expect(LessonParts.triangleCount([big])).toBeLessThanOrEqual(40000);
+    expect(LessonParts.triangleCount([small])).toBeGreaterThan(300);   // a small sculpt is not left coarse
+    expect(LessonParts.triangleCount([small])).toBeLessThanOrEqual(40000);
+  });
+
+  test("a lung-sized sculpt of eight primitives builds quickly and is logged", () => {
+    LessonParts.sculptLog.length = 0;
+    const started = performance.now();
+    LessonParts.sculpt([
+      { shape: "ellipsoid", at: [0, 0, 0], radii: [1.1, 2, 0.9], name: "lobe_a" },
+      { shape: "ellipsoid", at: [0.5, -0.6, 0.1], radii: [0.9, 1.3, 0.8], name: "lobe_b" },
+      { shape: "ellipsoid", at: [-0.3, 0.9, 0], radii: [0.7, 0.9, 0.7], name: "lobe_c" },
+      { shape: "capsule", from: [0, 2, 0], to: [0, 3, 0], radius: 0.2 },
+      { shape: "sphere", at: [0.9, 0, 0], radius: 0.4, op: "subtract" },
+      { shape: "sphere", at: [-0.2, -1.5, 0.3], radius: 0.6 },
+      { shape: "sphere", at: [0.3, 0.3, -0.5], radius: 0.7 },
+      { shape: "sphere", at: [-0.6, 0.2, 0.5], radius: 0.6 },
+    ], { blend: 0.5 }, "organic");
+    const elapsed = performance.now() - started;
+    expect(LessonParts.sculptLog.length).toBe(1);
+    expect(LessonParts.sculptLog[0].ms).toBeLessThan(120); // the target is 40 ms in the page; the test bound leaves room for a busy CI machine
+    expect(elapsed).toBeLessThan(250);
+  });
+
+  test("anchors come from the named primitives, plus center, top and bottom", () => {
+    const part = LessonParts.sculpt([
+      { shape: "sphere", at: [0, 0, 0], radius: 1, name: "body" },
+      { shape: "capsule", from: [0, 1, 0], to: [0, 2.5, 0], radius: 0.3, name: "neck" },
+    ], {}, "organic");
+    part.updateMatrixWorld(true);
+    const neck = new THREE.Vector3().setFromMatrixPosition(part.anchor("neck").matrixWorld);
+    expect(Math.abs(neck.y - 1.75)).toBeLessThan(0.01);
+    expect(part.anchor("center")).not.toBe(part);
+    const top = new THREE.Vector3().setFromMatrixPosition(part.anchor("top").matrixWorld);
+    const bottom = new THREE.Vector3().setFromMatrixPosition(part.anchor("bottom").matrixWorld);
+    expect(top.y).toBeGreaterThan(2.3);
+    expect(bottom.y).toBeLessThan(-0.9);
+  });
+
+  test("a sculpted organ can be cut open with a cap", () => {
+    const part = LessonParts.sculpt([{ shape: "ellipsoid", at: [0, 0, 0], radii: [1.2, 1.8, 0.9] }], {}, "organic");
+    part.updateMatrixWorld(true);
+    const before = LessonParts.triangleCount([part]);
+    const outcome = LessonParts.cutaway(part, { wedge: true });
+    expect(outcome.method).toBe("csg");
+    expect(part.userData.isCutAway).toBe(true);
+    let capFound = false;
+    part.traverse((node: any) => { if (node.isMesh && [].concat(node.material).some((material: any) => material.userData && material.userData.isCap)) capFound = true; });
+    expect(capFound).toBe(true);
+    expect(LessonParts.triangleCount([part])).toBeGreaterThan(0);
+    expect(before).toBeGreaterThan(0);
+  });
+
+  test("bad input is ignored instead of throwing: missing shapes, NaN, too many primitives", () => {
+    expect(() => LessonParts.sculpt([], {}, "organic")).not.toThrow();
+    expect(() => LessonParts.sculpt([{ shape: "sphere", at: [NaN, 0, 0], radius: -1 }, null, { shape: "nonsense" }], {}, "organic")).not.toThrow();
+    const many = Array.from({ length: 60 }, (_, index) => ({ shape: "sphere", at: [index * 0.1, 0, 0], radius: 0.3 }));
+    expect(() => LessonParts.sculpt(many, {}, "organic")).not.toThrow();
+  });
+
+  test("the page API exposes sculpt and adds it as a part", () => {
+    const scene = new THREE.Scene();
+    const world = LessonParts.createWorld(scene);
+    const built = scope.LessonApi.create({ scene, world, hooks: { say() {}, photo() {}, label() {}, highlight() {}, view() {} } });
+    const lung = built.api.sculpt([{ shape: "ellipsoid", at: [0, 0, 0], radii: [1, 1.6, 0.8] }], { at: [1, 0, 0], role: "organic" });
+    expect(world.parts).toContain(lung);
+    expect(lung.position.x).toBe(1);
+  });
+});
+
+describe("real housings instead of glass boxes", () => {
+  function meshesOf(part: any) { const found: any[] = []; part.traverse((node: any) => { if (node.isMesh) found.push(node); }); return found; }
+  function volumeOf(geometry: any) {
+    const position = geometry.attributes.position, index = geometry.index;
+    const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+    let volume = 0;
+    for (let t = 0; t < index.count / 3; t++) {
+      a.fromBufferAttribute(position, index.getX(t * 3)); b.fromBufferAttribute(position, index.getX(t * 3 + 1)); c.fromBufferAttribute(position, index.getX(t * 3 + 2));
+      volume += a.dot(b.clone().cross(c)) / 6;
+    }
+    return volume;
+  }
+
+  test("chamber defaults to an opaque, hollow, rounded shell with a wall, not glass", () => {
+    const chamber = LessonParts.build("chamber", { width: 4, height: 3, depth: 2.4 }, null);
+    expect(chamber.userData.seeThrough).toBe(false);
+    expect(chamber.userData.glass).toBe(false);
+    const meshes = meshesOf(chamber).filter((mesh: any) => mesh.geometry.index);
+    expect(meshes.length).toBe(1);
+    const materials = [].concat(meshes[0].material);
+    expect(materials.every((material: any) => !material.transparent && material.opacity === 1)).toBe(true);
+    const outerVolume = 4 * 3 * 2.4;
+    const shellVolume = volumeOf(meshes[0].geometry);
+    expect(shellVolume).toBeGreaterThan(outerVolume * 0.05);   // it has walls
+    expect(shellVolume).toBeLessThan(outerVolume * 0.55);      // and is hollow inside
+    expect(LessonParts.triangleCount([chamber])).toBeLessThan(30000);
+  });
+
+  test("chamber with role glass is still the glass box, and counts as transparent", () => {
+    const chamber = LessonParts.build("chamber", { width: 4, height: 3, depth: 2.4 }, "glass");
+    expect(chamber.userData.seeThrough).toBe(true);
+    expect(chamber.userData.glass).toBe(true);
+  });
+
+  test("an opaque chamber with parts inside is opened by the automatic cutaway", () => {
+    const world = LessonParts.createWorld(new THREE.Scene());
+    const chamber = LessonParts.build("chamber", { width: 4, height: 3, depth: 2.4 }, null);
+    const coil = LessonParts.build("coil", { passes: 4, width: 2 }, null);
+    world.register(chamber);
+    world.register(coil);
+    LessonParts.attach(coil, "center", chamber.anchor("center"));
+    world.checkHousings();
+    let guard = 0;
+    while (world.pendingCuts() > 0 && guard++ < 100) world.update(guard * 16);
+    expect(chamber.userData.isCutAway).toBe(true);
+  });
+
+  test("glassEnclosures counts transparent housings with something inside, and only those", () => {
+    const glassChamber = LessonParts.build("chamber", { width: 4, height: 3, depth: 2.4 }, "glass");
+    const opaqueChamber = LessonParts.build("chamber", { width: 4, height: 3, depth: 2.4 }, null);
+    const inside = LessonParts.build("gear", {}, null);
+    const emptyGlass = LessonParts.build("chamber", { width: 1, height: 1, depth: 1 }, "glass");
+    emptyGlass.position.set(30, 0, 0);
+    [glassChamber, opaqueChamber, inside, emptyGlass].forEach((part: any) => part.updateMatrixWorld(true));
+    expect(LessonParts.glassEnclosures([glassChamber, inside, emptyGlass])).toEqual([glassChamber]);
+    expect(LessonParts.glassEnclosures([opaqueChamber, inside])).toEqual([]);
+  });
+
+  test("a ghosted housing counts as transparent too", () => {
+    const housing = LessonParts.build("chamber", { width: 4, height: 3, depth: 2.4 }, null);
+    const inside = LessonParts.build("gear", {}, null);
+    [housing, inside].forEach((part: any) => part.updateMatrixWorld(true));
+    LessonParts.applyGhost(housing, 0.2);
+    expect(LessonParts.glassEnclosures([housing, inside])).toEqual([housing]);
+  });
 });
