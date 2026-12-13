@@ -1,0 +1,330 @@
+//
+//  LessonWebViewController.swift
+//  leanring-buddy
+//
+//  Owns the `WKWebView` for one lesson (a fresh one per lesson) and is its
+//  only bridge to the app. Model-written or vendored JavaScript runs in that
+//  page, so it is locked down:
+//    - a `WKContentRuleList` blocks every http, https, ws and wss load, and the
+//      lesson is not loaded at all if that list fails to compile;
+//    - `LessonNavigationPolicy` cancels any navigation away from the lesson
+//      file (a clicked web link opens in the default browser instead);
+//    - the page is loaded with read access to its own folder only;
+//    - a non-persistent data store keeps nothing between lessons;
+//    - the one script message handler, `deskbuddyLesson`, only understands
+//      `ready`, `stepChanged` and `error` (see `LessonPageMessage`).
+//
+//  The user script injected at document end also makes Deskbuddy the only
+//  voice: see `injectedBridgeScriptSource`.
+//
+
+import AppKit
+import WebKit
+
+@MainActor
+final class LessonWebViewController: NSObject {
+    static let messageHandlerName = "deskbuddyLesson"
+    /// A page that has not reported `ready` by now is treated as broken.
+    static let readyTimeoutSeconds: TimeInterval = 8
+
+    let webView: WKWebView
+    /// Called for every message from the page, and for `error` when loading or the ready timeout fails.
+    var onPageMessage: ((LessonPageMessage) -> Void)?
+
+    private var lessonFileURL: URL?
+    private var readyTimeoutTask: Task<Void, Never>?
+    private var hasReceivedReady = false
+    private var hasReportedLoadFailure = false
+
+    override init() {
+        let webViewConfiguration = WKWebViewConfiguration()
+        webViewConfiguration.websiteDataStore = .nonPersistent()
+        webViewConfiguration.preferences.javaScriptCanOpenWindowsAutomatically = false
+
+        let bridgeScript = WKUserScript(
+            source: Self.injectedBridgeScriptSource,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        )
+        webViewConfiguration.userContentController.addUserScript(bridgeScript)
+
+        webView = WKWebView(frame: .zero, configuration: webViewConfiguration)
+        super.init()
+
+        // The user content controller keeps its handler alive, so it gets a weak
+        // proxy; otherwise this controller (and the web view) could never be freed.
+        webViewConfiguration.userContentController.add(
+            WeakLessonScriptMessageHandler(target: self),
+            name: Self.messageHandlerName
+        )
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+    }
+
+    // MARK: - Loading
+
+    /// Blocks the network, then loads `lessonFileURL` with read access to its
+    /// own folder only. Reports an `error` message (and loads nothing) when the
+    /// block list cannot be installed.
+    func load(lessonFileURL: URL) async {
+        self.lessonFileURL = lessonFileURL
+        do {
+            let networkBlockingRuleList = try await Self.compileNetworkBlockingRuleList()
+            webView.configuration.userContentController.add(networkBlockingRuleList)
+        } catch {
+            reportLoadFailure("Could not lock down the lesson page: \(error.localizedDescription)")
+            return
+        }
+
+        startReadyTimeout()
+        webView.loadFileURL(lessonFileURL, allowingReadAccessTo: lessonFileURL.deletingLastPathComponent())
+    }
+
+    private static func compileNetworkBlockingRuleList() async throws -> WKContentRuleList {
+        // One rule per scheme: WebKit content blockers do not support "(a|b)" alternation in a url-filter.
+        let ruleListJSON = """
+        [
+          {"trigger": {"url-filter": "^https?://"}, "action": {"type": "block"}},
+          {"trigger": {"url-filter": "^wss?://"}, "action": {"type": "block"}}
+        ]
+        """
+        guard let compiledRuleList = try await WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "deskbuddy.lesson.block-network",
+            encodedContentRuleList: ruleListJSON
+        ) else {
+            throw NSError(domain: "LessonWebView", code: 1, userInfo: [NSLocalizedDescriptionKey: "empty rule list"])
+        }
+        return compiledRuleList
+    }
+
+    // MARK: - Commands to the page
+
+    /// Moves the scene to step `stepIndex`. `stepIndex` is an Int, so it is safe to put in the script text.
+    func seekStep(_ stepIndex: Int) {
+        webView.evaluateJavaScript("window.__studio && window.__studio.seekStep(\(stepIndex));", completionHandler: nil)
+    }
+
+    func pauseLessonPage() {
+        webView.evaluateJavaScript("window.__studio && window.__studio.pause();", completionHandler: nil)
+    }
+
+    /// Removes the bridge and stops the page. The controller is not reusable afterwards.
+    func tearDown() {
+        readyTimeoutTask?.cancel()
+        readyTimeoutTask = nil
+        onPageMessage = nil
+        webView.stopLoading()
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.messageHandlerName)
+        webView.configuration.userContentController.removeAllUserScripts()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+    }
+
+    // MARK: - Messages from the page
+
+    fileprivate func receive(scriptMessage: WKScriptMessage) {
+        guard scriptMessage.frameInfo.isMainFrame, let pageMessage = LessonPageMessage.parse(body: scriptMessage.body) else { return }
+        if case .ready = pageMessage {
+            hasReceivedReady = true
+            readyTimeoutTask?.cancel()
+        }
+        onPageMessage?(pageMessage)
+    }
+
+    private func startReadyTimeout() {
+        readyTimeoutTask?.cancel()
+        readyTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(Self.readyTimeoutSeconds))
+            guard let self, !Task.isCancelled, !self.hasReceivedReady else { return }
+            self.reportLoadFailure("The lesson did not become ready in time.")
+        }
+    }
+
+    private func reportLoadFailure(_ failureDescription: String) {
+        // One failure report is enough; a later timeout must not repeat it.
+        guard !hasReportedLoadFailure else { return }
+        hasReportedLoadFailure = true
+        readyTimeoutTask?.cancel()
+        onPageMessage?(.error(message: failureDescription))
+    }
+
+    // MARK: - The injected bridge script
+
+    /// Runs at document end in the lesson page.
+    ///
+    /// Muting the page's own voice. Visualize's director has no speech
+    /// synthesis; its only audio is pre-baked clips played through
+    /// `new Audio(...)` when its own Play button is pressed while sound is on.
+    /// So the script (1) calls `__studio.pause()`, (2) presses the page's Sound
+    /// button once so the director's `soundOn` is false, (3) hides the page's
+    /// Play and Sound buttons so they cannot be turned back on, (4) replaces
+    /// `HTMLMediaElement.prototype.play` and `speechSynthesis.speak` with
+    /// no-ops, and (5) swallows the Space shortcut that would start the
+    /// director's own playback (which would advance steps by itself).
+    ///
+    /// Reporting. It waits for `window.__studio`, then posts `ready` with the
+    /// steps (only title, narration and narrationByVariant, not the heavy
+    /// fields). The director has no step-change event, so it polls
+    /// `currentStep` every 500 ms and posts `stepChanged` when the page's own
+    /// controls move it. Script errors are posted as `error`.
+    private static let injectedBridgeScriptSource = #"""
+    (function () {
+      "use strict";
+      if (window.__deskbuddyLessonBridgeInstalled) { return; }
+      window.__deskbuddyLessonBridgeInstalled = true;
+
+      var post = function (message) {
+        try { window.webkit.messageHandlers.deskbuddyLesson.postMessage(message); } catch (ignored) {}
+      };
+
+      // Only Deskbuddy speaks.
+      try {
+        HTMLMediaElement.prototype.play = function () {
+          try { this.muted = true; this.pause(); } catch (ignored) {}
+          return Promise.resolve();
+        };
+      } catch (ignored) {}
+      try {
+        if (window.speechSynthesis) { window.speechSynthesis.speak = function () {}; }
+      } catch (ignored) {}
+      var hidePageVoiceControls = document.createElement("style");
+      hidePageVoiceControls.textContent = "#sd-play, #sd-sound-btn { display: none !important; }";
+      (document.head || document.documentElement).appendChild(hidePageVoiceControls);
+      window.addEventListener("keydown", function (event) {
+        var tagName = event.target && event.target.tagName;
+        var isTypingOrButton = tagName === "INPUT" || tagName === "TEXTAREA" || tagName === "SELECT" || tagName === "BUTTON";
+        if (event.key === " " && !isTypingOrButton) {
+          event.stopImmediatePropagation();
+          event.preventDefault();
+        }
+      }, true);
+
+      // Errors, at most a few so a broken animation loop cannot flood the bridge.
+      var postedErrorCount = 0;
+      var postError = function (text) {
+        if (postedErrorCount >= 3) { return; }
+        postedErrorCount += 1;
+        post({ type: "error", message: String(text || "Script error") });
+      };
+      window.addEventListener("error", function (event) { postError(event && event.message); });
+      window.addEventListener("unhandledrejection", function (event) {
+        postError(event && event.reason && event.reason.message ? event.reason.message : "Unhandled promise rejection");
+      });
+
+      var announceReadyIfStudioExists = function () {
+        var studio = window.__studio;
+        if (!studio || !studio.steps) { return false; }
+
+        studio.pause();
+        var soundButton = document.getElementById("sd-sound-btn");
+        if (soundButton && soundButton.getAttribute("aria-pressed") === "true") { soundButton.click(); }
+
+        var reportedSteps = Array.prototype.map.call(studio.steps, function (step) {
+          return {
+            step: step.step,
+            title: step.title,
+            narration: step.narration,
+            narrationByVariant: step.narrationByVariant || null
+          };
+        });
+        post({ type: "ready", title: document.title || "", variant: studio.variant || null, steps: reportedSteps });
+
+        var lastReportedStep = studio.currentStep;
+        setInterval(function () {
+          var currentStep = studio.currentStep;
+          if (currentStep !== lastReportedStep) {
+            lastReportedStep = currentStep;
+            post({ type: "stepChanged", index: currentStep });
+          }
+        }, 500);
+        return true;
+      };
+
+      if (!announceReadyIfStudioExists()) {
+        var waitForStudio = setInterval(function () {
+          if (announceReadyIfStudioExists()) { clearInterval(waitForStudio); }
+        }, 50);
+      }
+    })();
+    """#
+}
+
+// MARK: - Navigation and window requests
+
+extension LessonWebViewController: WKNavigationDelegate {
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let lessonFileURL else {
+            decisionHandler(.cancel)
+            return
+        }
+        let navigationDecision = LessonNavigationPolicy.decision(
+            for: navigationAction.request.url,
+            isUserClickedLink: navigationAction.navigationType == .linkActivated,
+            lessonFileURL: lessonFileURL
+        )
+        switch navigationDecision {
+        case .allow:
+            decisionHandler(.allow)
+        case .openInDefaultBrowser:
+            if let requestedURL = navigationAction.request.url { NSWorkspace.shared.open(requestedURL) }
+            decisionHandler(.cancel)
+        case .cancel:
+            decisionHandler(.cancel)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        reportLoadFailure("The lesson failed to load: \(error.localizedDescription)")
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        reportLoadFailure("The lesson failed to load: \(error.localizedDescription)")
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        reportLoadFailure("The lesson page stopped unexpectedly.")
+    }
+}
+
+extension LessonWebViewController: WKUIDelegate {
+    /// `target="_blank"` links and `window.open` land here. No extra web view is
+    /// ever created; a clicked web link goes to the default browser.
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let lessonFileURL {
+            let navigationDecision = LessonNavigationPolicy.decision(
+                for: navigationAction.request.url,
+                isUserClickedLink: navigationAction.navigationType == .linkActivated,
+                lessonFileURL: lessonFileURL
+            )
+            if navigationDecision == .openInDefaultBrowser, let requestedURL = navigationAction.request.url {
+                NSWorkspace.shared.open(requestedURL)
+            }
+        }
+        return nil
+    }
+}
+
+/// Forwards script messages to the controller without the user content
+/// controller owning the controller.
+private final class WeakLessonScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    private weak var target: LessonWebViewController?
+
+    init(target: LessonWebViewController) {
+        self.target = target
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        MainActor.assumeIsolated {
+            target?.receive(scriptMessage: message)
+        }
+    }
+}
