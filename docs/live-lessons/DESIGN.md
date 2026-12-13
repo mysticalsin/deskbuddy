@@ -1,6 +1,6 @@
 # Live Lessons: interactive explainers built on screen, narrated by voice
 
-Status: proposal, 2026-12-13. Nothing here is built yet.
+Status: L1 built (PR #7), presentation is hologram mode. L2 and later are proposals.
 
 ## Goal
 
@@ -43,14 +43,18 @@ Voice providers, in order:
 2. macOS `AVSpeechSynthesizer`, used when ElevenLabs is missing or failing. It needs no key, and today's ElevenLabs key is a placeholder.
 3. Kokoro offline, optional and later.
 
-## Lesson panel (UI)
+## Presentation: hologram mode (the default and only one)
 
-- `LessonStagePanel`: a borderless floating `NSPanel` at level 25, `[.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]`, so it shows over full-screen apps. It is non-activating until clicked; a click makes it key so orbit and sliders work, then focus goes back.
-- Default size is 60% of the screen, centered under the notch. It can be resized and moved.
-- Dark rounded chrome matching `DS`. The header holds the title, step dots (clickable, each one jumps and speaks), play/pause, "Open in browser" and close.
-- Every button has a pointer cursor and a hover state.
-- Esc or close dismisses it. The next push-to-talk pauses it but keeps it open.
-- `WKWebView` sandbox: a content rule list blocks every network load, file access is limited to the lesson's folder, and there is one `WKScriptMessageHandler` (`deskbuddyLesson`) that only receives `{ready, stepChanged, error}`. There is no other bridge.
+The user wants no box and no text. Only the requested object floats over their real screen, with the voice explaining it, like a hologram being built while it is described.
+
+- The panel is fully transparent (`isOpaque = false`, clear background, no shadow), about 55% of the screen width, centred under the notch, at window level 25 with `[.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]`. It is non-activating until the object is clicked; a click makes it key so orbit and scroll-zoom work, and closing it hands focus back.
+- No header, step dots, play button or subtitle strip. A close "x" and a drag handle fade in at the top-right corner only while the pointer is over the lesson. Esc closes it (or only pauses the voice when another app is in front and the pointer is elsewhere). Push-to-talk pauses the voice and keeps the lesson open.
+- All page chrome is hidden by `lesson-hologram.js` (title, step pills, telemetry, Evidence / Theme / Sound, dock with prev, next, play, presets, Tune, Challenge and reset, captions, callout labels, the "Now you try" card). Every key event is swallowed so the page's shortcuts cannot change steps; the narrator drives the steps. The mouse is the only interaction: drag to orbit, right-drag to pan, scroll to zoom.
+- Transparency: the web view draws no background; html, body, stage and canvas are transparent; WebGL contexts are forced to `alpha: true, premultipliedAlpha: true` and the scene clears to alpha 0 with `scene.background` disabled. The floor shadow (`baseMount`) is removed. Engine C's paper gradient and dot grid are swapped for a clear.
+- Readability: a faint light rim glow and a soft drop shadow on the stage, and a light outline on SVG text, so the object reads over dark and light desktops.
+- No text near the object: when the Mac is muted the narration goes to the notch (`NotchViewModel` transient message), and so does a failure message.
+- Step photos: an optional per-lesson manifest maps a step to an image query. The existing worker `/images/search` finds it, the app downloads the first result, and it floats beside the object as a borderless photo with a soft shadow while the step is spoken, then fades out. The web view's network block stays in place.
+- The WKWebView sandbox is unchanged: a content rule list blocks every network load, file access is limited to the lesson's folder, and there is one `WKScriptMessageHandler` (`deskbuddyLesson`) that only receives `{ready, stepChanged, error}`.
 
 ## Live tier generation (phase L2)
 
