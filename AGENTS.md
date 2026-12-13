@@ -287,6 +287,20 @@ open leanring-buddy.xcodeproj
 
 **Do NOT run `xcodebuild` from the terminal** — it invalidates TCC (Transparency, Consent, and Control) permissions and the app will need to re-request screen recording, accessibility, etc.
 
+## Dev Loop (fast paths, measured 2026-12-13)
+
+Slowness is a bug: when a loop drags, measure the bottleneck and fix it before running it again.
+
+| Loop | Command | Time |
+|------|---------|------|
+| Logic tests | `zsh tools/logic-tests/run.sh` (parallel; Swift suites cached by input hash; `--all` ignores the cache; suite names limit the run) | 20 s cold, 1 to 2 s warm |
+| Lesson look, no app build | `tools/lesson-preview/run.sh --fixtures`, or `--worker http://localhost:8788 --topic "..."` for a model-written lesson | about 9 s for 3 fixtures; model-bound with `--worker` |
+| Worker routes without API keys | `bun tools/dev-worker/main.ts` (port 8788; `/chat` and `/agent/anthropic/v1/messages` through the local `claude` CLI, `/images/search`, `/tts` through `say`), then `defaults write com.deskbuddy.app WorkerBaseURL http://localhost:8788` | first token about 1 to 2 s |
+| A live lesson in the app | `open "deskbuddy://lesson/live?topic=how+a+toaster+works"` (fixture: `deskbuddy://lesson/sample/bicycle`) | model-bound |
+| Local signing | `zsh scripts/dev-sign.sh --create-identity` once, then `zsh scripts/dev-sign.sh <Deskbuddy.app>` after each build: a stable self-signed identity instead of ad hoc, so the designated requirement stays the same across builds | about 2 s |
+
+An incremental app build is about 5 s, so the build itself is not the bottleneck: viewing the result and macOS permission grants are. Tune lesson visuals in `tools/lesson-preview`, and install the app only for checks that need it (voice, panel, gestures).
+
 ## Cloudflare Worker
 
 ```bash
