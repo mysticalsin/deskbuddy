@@ -180,7 +180,15 @@ final class CompanionManager: ObservableObject {
     /// The live lesson panel and its own voice client. A separate client so the
     /// companion's `stopPlayback()` calls (every new turn) never cut a lesson
     /// line off behind the narrator's back; push-to-talk pauses the lesson explicitly.
-    private lazy var lessonStagePanelManager = LessonStagePanelManager()
+    private lazy var lessonStagePanelManager: LessonStagePanelManager = {
+        let lessonStagePanelManager = LessonStagePanelManager()
+        // Hologram mode has no text box: a muted Mac's narration (and a lesson
+        // failure) is shown in the notch instead.
+        lessonStagePanelManager.onNarrationNotice = { [weak self] noticeText, noticeDuration in
+            self?.notchViewModel.showTransientMessage(noticeText, duration: noticeDuration)
+        }
+        return lessonStagePanelManager
+    }()
     private lazy var lessonTextToSpeechClient: ElevenLabsTTSClient = {
         return ElevenLabsTTSClient(proxyURL: "\(Self.workerBaseURL)/tts")
     }()

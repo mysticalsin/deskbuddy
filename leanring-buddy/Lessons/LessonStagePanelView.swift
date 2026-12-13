@@ -2,53 +2,63 @@
 //  LessonStagePanelView.swift
 //  leanring-buddy
 //
-//  SwiftUI chrome for the lesson panel: a header (title, step dots, play or
-//  pause, open in browser, close), the lesson page, and a subtitle strip with
-//  the current narration. Before the page is ready a quiet shimmer placeholder
-//  fills the stage; when it is ready the page fades in over 250 ms (a plain
-//  cross-fade, with no movement, when Reduce Motion is on).
+//  Hologram mode: the panel has no box and no text. Only the lesson's object
+//  floats over the user's real screen (the page itself is transparent; see
+//  `lesson-hologram.js`). This view adds exactly two things on top of it:
+//    - the step's photo, when the lesson has one: borderless, no caption, a
+//      soft shadow, in the lower-right corner;
+//    - a close "x" and a drag handle that fade in at the top-right corner only
+//      while the pointer is over the lesson.
+//  The page fades in over 250 ms when it is ready (a plain cross-fade, with no
+//  scale, under Reduce Motion).
 //
 
 import AppKit
+import Combine
 import SwiftUI
 import WebKit
 
+/// Whether the pointer is over the lesson panel. Fed by the panel manager,
+/// which polls the pointer position: SwiftUI hover tracking only works while
+/// the app is active, and this panel never activates the app.
+@MainActor
+final class LessonPointerHoverModel: ObservableObject {
+    @Published var isPointerOverLesson = false
+}
+
 struct LessonStagePanelView: View {
     @ObservedObject var narrator: LessonNarrator
+    @ObservedObject var pointerHover: LessonPointerHoverModel
     let webView: WKWebView
-    let onOpenInBrowser: () -> Void
     let onClose: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private static let pageFadeInDuration: Double = 0.25
+    private static let photoFadeDuration: Double = 0.35
 
     var body: some View {
-        VStack(spacing: 0) {
-            LessonStageHeaderView(narrator: narrator, onOpenInBrowser: onOpenInBrowser, onClose: onClose)
-            stage
-            LessonSubtitleStripView(narrator: narrator)
-        }
-        .background(DS.Colors.background)
-        .clipShape(RoundedRectangle(cornerRadius: DS.CornerRadius.extraLarge, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: DS.CornerRadius.extraLarge, style: .continuous)
-                .stroke(DS.Colors.borderSubtle, lineWidth: 1)
-        )
-    }
+        GeometryReader { geometry in
+            ZStack {
+                LessonWebViewHost(webView: webView)
+                    .opacity(narrator.isPageReady ? 1 : 0)
+                    // A touch of scale-in on top of the fade, only when motion is welcome.
+                    .scaleEffect(narrator.isPageReady || reduceMotion ? 1 : 0.985)
+                    .animation(.easeInOut(duration: Self.pageFadeInDuration), value: narrator.isPageReady)
 
-    /// The page and its placeholder, cross-faded on `isPageReady`.
-    private var stage: some View {
-        ZStack {
-            LessonWebViewHost(webView: webView)
-                .opacity(narrator.isPageReady ? 1 : 0)
-                // A touch of scale-in on top of the fade, only when motion is welcome.
-                .scaleEffect(narrator.isPageReady || reduceMotion ? 1 : 0.985)
+                if let stepImage = narrator.stepImage {
+                    LessonFloatingPhotoView(image: stepImage, maximumWidth: geometry.size.width * 0.26)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                        .padding(24)
+                        .transition(.opacity)
+                        .allowsHitTesting(false)
+                }
 
-            LessonLoadingPlaceholderView(reduceMotion: reduceMotion, errorMessage: narrator.errorMessage)
-                .opacity(narrator.isPageReady ? 0 : 1)
-                .allowsHitTesting(false)
+                LessonHoverControlsView(isVisible: pointerHover.isPointerOverLesson, onClose: onClose)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .padding(10)
+            }
+            .animation(.easeInOut(duration: Self.photoFadeDuration), value: narrator.stepImage.map(ObjectIdentifier.init))
         }
-        .animation(.easeInOut(duration: Self.pageFadeInDuration), value: narrator.isPageReady)
     }
 }
 
@@ -63,44 +73,36 @@ private struct LessonWebViewHost: NSViewRepresentable {
     func updateNSView(_ nsView: WKWebView, context: Context) {}
 }
 
-// MARK: - Header
+// MARK: - Photo
 
-private struct LessonStageHeaderView: View {
-    @ObservedObject var narrator: LessonNarrator
-    let onOpenInBrowser: () -> Void
+/// A real photo beside the object: no frame, no caption, only a soft shadow so
+/// it separates from a busy screen.
+private struct LessonFloatingPhotoView: View {
+    let image: NSImage
+    let maximumWidth: CGFloat
+
+    var body: some View {
+        Image(nsImage: image)
+            .resizable()
+            .scaledToFit()
+            .frame(maxWidth: maximumWidth, maxHeight: maximumWidth * 0.8)
+            .clipShape(RoundedRectangle(cornerRadius: DS.CornerRadius.medium, style: .continuous))
+            .shadow(color: .black.opacity(0.45), radius: 16, x: 0, y: 8)
+            .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Hover controls
+
+/// Close and drag handle, in the top-right corner. Invisible (and click-through)
+/// until the pointer is over the lesson, so the object is all that shows.
+private struct LessonHoverControlsView: View {
+    let isVisible: Bool
     let onClose: () -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
-            Text(narrator.lessonTitle)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(DS.Colors.textPrimary)
-                .lineLimit(1)
-
-            HStack(spacing: 0) {
-                ForEach(narrator.steps, id: \.index) { lessonStep in
-                    LessonStepDotButton(
-                        stepTitle: lessonStep.title,
-                        isCurrentStep: narrator.currentStepIndex == lessonStep.index,
-                        onSelect: { narrator.selectStep(lessonStep.index) }
-                    )
-                }
-            }
-
-            Spacer(minLength: 8)
-
-            Button(action: { narrator.isFinished ? narrator.selectStep(0) : narrator.togglePlayPause() }) {
-                Image(systemName: playPauseSymbolName)
-            }
-            .dsIconButtonStyle(size: 26, tooltip: playPauseTooltip, tooltipAlignment: .trailing)
-            .disabled(!narrator.isPageReady && narrator.errorMessage != nil)
-            .accessibilityLabel(playPauseTooltip)
-
-            Button(action: onOpenInBrowser) {
-                Image(systemName: "arrow.up.right.square")
-            }
-            .dsIconButtonStyle(size: 26, tooltip: "Open in browser", tooltipAlignment: .trailing)
-            .accessibilityLabel("Open in browser")
+        HStack(spacing: 8) {
+            LessonDragHandleView()
 
             Button(action: onClose) {
                 Image(systemName: "xmark")
@@ -108,53 +110,32 @@ private struct LessonStageHeaderView: View {
             .dsIconButtonStyle(size: 26, isDestructiveOnHover: true, tooltip: "Close", tooltipAlignment: .trailing)
             .accessibilityLabel("Close lesson")
         }
-        .padding(.horizontal, 12)
-        .frame(height: 40)
-        .background(DS.Colors.surface1)
-        // Dragging the header moves the panel; the buttons above still get their clicks.
-        .background(LessonWindowDragHandle())
-    }
-
-    private var playPauseSymbolName: String {
-        if narrator.isFinished { return "arrow.counterclockwise" }
-        return narrator.isNarrating ? "pause.fill" : "play.fill"
-    }
-
-    private var playPauseTooltip: String {
-        if narrator.isFinished { return "Replay" }
-        return narrator.isNarrating ? "Pause" : "Play"
+        .opacity(isVisible ? 1 : 0)
+        .allowsHitTesting(isVisible)
+        .animation(.easeOut(duration: DS.Animation.fast), value: isVisible)
     }
 }
 
-/// One dot per step: click to jump there and hear it. The hit area is larger
-/// than the dot, and the dot grows on hover so it reads as clickable.
-private struct LessonStepDotButton: View {
-    let stepTitle: String
-    let isCurrentStep: Bool
-    let onSelect: () -> Void
-
+/// A round handle that moves the whole panel when dragged. Brightens on hover
+/// and shows the pointer cursor, like the other controls.
+private struct LessonDragHandleView: View {
     @State private var isHovered = false
 
     var body: some View {
-        Button(action: onSelect) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 8, height: 8)
-                .scaleEffect(isHovered ? 1.35 : 1.0)
-                .frame(width: 20, height: 28)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .pointerCursor()
-        .onHover { isHovered = $0 }
-        .animation(.easeOut(duration: DS.Animation.fast), value: isHovered)
-        .help(stepTitle)
-        .accessibilityLabel("Step: \(stepTitle)")
-    }
-
-    private var dotColor: Color {
-        if isCurrentStep { return DS.Colors.accentText }
-        return isHovered ? DS.Colors.textSecondary : DS.Colors.borderStrong
+        Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundColor(isHovered ? DS.Colors.textPrimary : DS.Colors.textSecondary)
+            .frame(width: 26, height: 26)
+            .background(Circle().fill(isHovered ? DS.Colors.surface4 : DS.Colors.surface3))
+            .overlay(Circle().stroke(DS.Colors.borderSubtle, lineWidth: 1))
+            // Dragging this circle moves the window.
+            .background(LessonWindowDragHandle())
+            .contentShape(Circle())
+            .pointerCursor()
+            .onHover { isHovered = $0 }
+            .animation(.easeOut(duration: DS.Animation.fast), value: isHovered)
+            .help("Move")
+            .accessibilityLabel("Move lesson")
     }
 }
 
@@ -165,102 +146,5 @@ private struct LessonWindowDragHandle: NSViewRepresentable {
 
     private final class DragHandleNSView: NSView {
         override var mouseDownCanMoveWindow: Bool { true }
-    }
-}
-
-// MARK: - Placeholder
-
-/// What the stage shows before the page is ready: soft skeleton bars with a
-/// shimmer sweep (static under Reduce Motion), or the error if loading failed.
-private struct LessonLoadingPlaceholderView: View {
-    let reduceMotion: Bool
-    let errorMessage: String?
-
-    @State private var shimmerPhase: CGFloat = -1
-
-    var body: some View {
-        ZStack {
-            DS.Colors.background
-
-            if let errorMessage {
-                VStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 20))
-                        .foregroundColor(DS.Colors.textTertiary)
-                    Text(errorMessage)
-                        .font(.system(size: 13))
-                        .foregroundColor(DS.Colors.textSecondary)
-                        .multilineTextAlignment(.center)
-                }
-                .padding(24)
-            } else {
-                skeleton
-            }
-        }
-    }
-
-    private var skeleton: some View {
-        GeometryReader { geometry in
-            skeletonShapes(stageSize: geometry.size)
-                .foregroundColor(DS.Colors.surface2)
-                // The sweep only shows where a skeleton shape is, not on the bare background.
-                .overlay(shimmerSweep(width: geometry.size.width).mask(skeletonShapes(stageSize: geometry.size)))
-        }
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.linear(duration: 1.6).repeatForever(autoreverses: false)) {
-                shimmerPhase = 1
-            }
-        }
-    }
-
-    /// A big block where the scene will be, and three short lines for the text.
-    private func skeletonShapes(stageSize: CGSize) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            RoundedRectangle(cornerRadius: DS.CornerRadius.large)
-                .frame(height: stageSize.height * 0.55)
-            ForEach([0.7, 0.5, 0.6], id: \.self) { widthFraction in
-                RoundedRectangle(cornerRadius: DS.CornerRadius.small)
-                    .frame(width: stageSize.width * widthFraction * 0.8, height: 12)
-            }
-        }
-        .padding(28)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-
-    /// A soft diagonal highlight that sweeps left to right. Absent under Reduce Motion.
-    @ViewBuilder
-    private func shimmerSweep(width: CGFloat) -> some View {
-        if reduceMotion {
-            EmptyView()
-        } else {
-            LinearGradient(
-                colors: [.clear, DS.Colors.textPrimary.opacity(0.08), .clear],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-            .frame(width: width * 0.5)
-            .offset(x: shimmerPhase * width)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-}
-
-// MARK: - Subtitle strip
-
-private struct LessonSubtitleStripView: View {
-    @ObservedObject var narrator: LessonNarrator
-
-    var body: some View {
-        Text(narrator.subtitleText.isEmpty ? " " : narrator.subtitleText)
-            .font(.system(size: 14))
-            .foregroundColor(narrator.errorMessage == nil ? DS.Colors.textPrimary : DS.Colors.textSecondary)
-            .multilineTextAlignment(.center)
-            .lineLimit(3)
-            .frame(maxWidth: .infinity, minHeight: 56)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 8)
-            .background(DS.Colors.surface1)
-            .animation(.easeOut(duration: DS.Animation.fast), value: narrator.subtitleText)
     }
 }

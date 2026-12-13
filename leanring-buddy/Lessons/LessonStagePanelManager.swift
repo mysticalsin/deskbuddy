@@ -2,26 +2,27 @@
 //  LessonStagePanelManager.swift
 //  leanring-buddy
 //
-//  The floating lesson panel. A borderless panel at window level 25 (under the
-//  notch at 26 and the consent card at 27) that joins every Space and shows
-//  over full-screen apps. It is non-activating, so showing it never steals
-//  focus; clicking it makes it key so the user can orbit the model and use
-//  the sliders, and closing it hands focus back to the app that was in front.
+//  The floating lesson panel, in hologram mode (the only presentation): fully
+//  transparent, no box, no shadow, no text. Only the lesson's object floats over
+//  the user's real screen while the voice explains. A borderless panel at window
+//  level 25 (under the notch at 26 and the consent card at 27) that joins every
+//  Space and shows over full-screen apps. It is non-activating, so showing it
+//  never steals focus; a click on the object makes it key so orbit and
+//  scroll-zoom work, and closing it hands focus back to the app that was in front.
 //
-//  It appears the instant a lesson opens (at 0.92 alpha, with a quiet
-//  placeholder) so the spoken intro can start at once. When the page reports
-//  ready, the page fades in and the panel goes to full alpha.
+//  It appears the instant a lesson opens, so the spoken intro can start at
+//  once; the page fades in when it reports ready. Default size is about 55% of
+//  the pointer's screen width, centred just under the notch. A close "x" and a
+//  drag handle fade in at the top-right corner only while the pointer is over
+//  the lesson.
 //
-//  Default size is 60% of the pointer's screen, centred just under the notch.
-//  It is movable by its header and resizable.
-//
-//  Esc: when the panel is the key window it closes the lesson; when another
-//  app is in front, Esc only pauses the narration (it is a global key, so it
-//  must not tear down a lesson the user is not looking at).
+//  Esc: closes the lesson when the panel is the key window or the pointer is
+//  over it; otherwise (another app in front) it only pauses the narration, so
+//  an Esc meant for another app cannot tear down a lesson. With no text box,
+//  muted narration and failures are shown in the notch (`onNarrationNotice`).
 //
 
 import AppKit
-import Combine
 import SwiftUI
 
 /// Borderless non-activating panel that can still become key, so a click on
@@ -40,21 +41,24 @@ final class LessonStagePanelManager {
     /// One below the notch panel (26) and two below the consent card (27); the same level as the picture card.
     static let lessonStageWindowLevel = NSWindow.Level(rawValue: 25)
     private static let escapeKeyCode: UInt16 = 53
-    private static let panelScreenFraction: CGFloat = 0.6
-    private static let minimumPanelSize = CGSize(width: 560, height: 400)
+    /// The object is about this wide: a share of the pointer's screen width.
+    private static let panelScreenWidthFraction: CGFloat = 0.55
+    /// Height as a share of the width (the lessons are landscape).
+    private static let panelHeightToWidthRatio: CGFloat = 0.62
     private static let gapBelowTopInset: CGFloat = 10
-    private static let pageFadeInDuration: TimeInterval = 0.25
-    /// Shown before the page is ready: the panel is present but visibly "not done yet".
-    private static let loadingPanelAlpha: CGFloat = 0.92
+    private static let pointerPollInterval: TimeInterval = 0.1
 
     /// Called whenever the panel goes away for any reason.
     var onDismissed: (() -> Void)?
+    /// A line of text and how long to keep it up. The integrator shows it in
+    /// the notch: it is the narration when the Mac is muted, or a failure message.
+    var onNarrationNotice: ((String, TimeInterval) -> Void)?
 
     private var lessonPanel: LessonStagePanel?
     private var activeNarrator: LessonNarrator?
     private var activeWebViewController: LessonWebViewController?
-    private var activeLessonFileURL: URL?
-    private var pageReadyCancellable: AnyCancellable?
+    private let pointerHover = LessonPointerHoverModel()
+    private var pointerPollTimer: Timer?
     private var previouslyFrontmostApplication: NSRunningApplication?
     private var localEscapeKeyMonitor: Any?
     private var globalEscapeKeyMonitor: Any?
@@ -77,16 +81,25 @@ final class LessonStagePanelManager {
             lessonTitle: sample.displayTitle,
             introText: LessonNarrationPlan.introSentence(forTopic: sample.spokenTopic),
             webViewController: webViewController,
-            textToSpeechClient: textToSpeechClient
+            textToSpeechClient: textToSpeechClient,
+            imageManifest: Self.imageManifest(for: sample),
+            imageProvider: { query in await LessonStepImageLoader.loadFirstImage(forQuery: query) }
         )
+        narrator.onNarrationNotice = { [weak self] noticeText, noticeDuration in
+            self?.onNarrationNotice?(noticeText, noticeDuration)
+        }
+        narrator.onLessonFailed = { [weak self] in
+            self?.dismiss()
+        }
         webViewController.onPageMessage = { [weak narrator] pageMessage in
             narrator?.handlePageMessage(pageMessage)
         }
 
+        pointerHover.isPointerOverLesson = false
         let lessonStageView = LessonStagePanelView(
             narrator: narrator,
+            pointerHover: pointerHover,
             webView: webViewController.webView,
-            onOpenInBrowser: { [weak self] in self?.openActiveLessonInBrowser() },
             onClose: { [weak self] in self?.dismiss() }
         )
         let hostingView = NSHostingView(rootView: lessonStageView)
@@ -94,7 +107,7 @@ final class LessonStagePanelManager {
         let panelFrame = Self.defaultPanelFrame()
         let lessonPanel = LessonStagePanel(
             contentRect: panelFrame,
-            styleMask: [.borderless, .nonactivatingPanel, .resizable],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
@@ -102,14 +115,14 @@ final class LessonStagePanelManager {
         lessonPanel.isFloatingPanel = true
         lessonPanel.isOpaque = false
         lessonPanel.backgroundColor = .clear
-        lessonPanel.hasShadow = true
+        // No box, so no window shadow either: the page draws its own soft drop shadow under the object.
+        lessonPanel.hasShadow = false
         lessonPanel.hidesOnDeactivate = false
         lessonPanel.isReleasedWhenClosed = false
         lessonPanel.isExcludedFromWindowsMenu = true
         lessonPanel.isMovable = true
         // The header is the drag handle; dragging the page itself must orbit the model.
         lessonPanel.isMovableByWindowBackground = false
-        lessonPanel.minSize = Self.minimumPanelSize
         lessonPanel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
         hostingView.frame = NSRect(origin: .zero, size: panelFrame.size)
         lessonPanel.contentView = hostingView
@@ -118,26 +131,13 @@ final class LessonStagePanelManager {
         previouslyFrontmostApplication = NSWorkspace.shared.frontmostApplication
         activeWebViewController = webViewController
         activeNarrator = narrator
-        activeLessonFileURL = lessonFileURL
         self.lessonPanel = lessonPanel
 
-        // Visible right away, without taking focus.
-        lessonPanel.alphaValue = Self.loadingPanelAlpha
+        // On screen right away without taking focus (it is empty until the page is ready).
         lessonPanel.orderFrontRegardless()
 
-        // When the page is ready the panel goes to full alpha with the page's fade-in.
-        pageReadyCancellable = narrator.$isPageReady
-            .removeDuplicates()
-            .filter { $0 }
-            .sink { [weak lessonPanel] _ in
-                guard let lessonPanel else { return }
-                NSAnimationContext.runAnimationGroup { animationContext in
-                    animationContext.duration = Self.pageFadeInDuration
-                    lessonPanel.animator().alphaValue = 1
-                }
-            }
-
         installEscapeKeyMonitors()
+        startPointerPolling()
 
         // The intro is spoken while the web view loads.
         narrator.start()
@@ -155,12 +155,11 @@ final class LessonStagePanelManager {
 
     func dismiss() {
         removeEscapeKeyMonitors()
-        pageReadyCancellable = nil
+        stopPointerPolling()
         activeNarrator?.close()
         activeNarrator = nil
         activeWebViewController?.tearDown()
         activeWebViewController = nil
-        activeLessonFileURL = nil
 
         guard let lessonPanel else { return }
         self.lessonPanel = nil
@@ -176,14 +175,14 @@ final class LessonStagePanelManager {
         onDismissed?()
     }
 
-    private func openActiveLessonInBrowser() {
-        guard let activeLessonFileURL else { return }
-        // The browser plays it silently with its own controls; Deskbuddy stops talking.
-        activeNarrator?.pause()
-        NSWorkspace.shared.open(activeLessonFileURL)
-    }
-
     // MARK: - Sample files
+
+    /// The optional `<slug>.images.json` next to the sample; no file means no photos.
+    private static func imageManifest(for sample: LessonSample) -> LessonImageManifest {
+        guard let manifestURL = Bundle.main.url(forResource: "\(sample.slug).images", withExtension: "json"),
+              let manifestData = try? Data(contentsOf: manifestURL) else { return .empty }
+        return LessonImageManifest.decode(from: manifestData) ?? .empty
+    }
 
     /// Copies the bundled sample into its own folder under Application Support
     /// and returns the copy. The web view is given read access to that folder
@@ -219,18 +218,39 @@ final class LessonStagePanelManager {
 
     // MARK: - Placement
 
-    /// 60% of the pointer's screen, centred horizontally, just under the notch / menu bar.
+    /// About 55% of the pointer's screen width, centred horizontally, just under the notch / menu bar.
     private static func defaultPanelFrame() -> NSRect {
         let mouseLocation = NSEvent.mouseLocation
         let targetScreen = NSScreen.screens.first { $0.frame.contains(mouseLocation) } ?? NSScreen.main ?? NSScreen.screens.first
-        guard let targetScreen else { return NSRect(origin: .zero, size: minimumPanelSize) }
+        guard let targetScreen else { return NSRect(x: 0, y: 0, width: 900, height: 560) }
 
         let usableFrame = targetScreen.visibleFrame
-        let panelWidth = max(minimumPanelSize.width, (targetScreen.frame.width * panelScreenFraction).rounded())
-        let panelHeight = max(minimumPanelSize.height, (targetScreen.frame.height * panelScreenFraction).rounded())
+        let panelWidth = (targetScreen.frame.width * panelScreenWidthFraction).rounded()
+        // Never taller than the space under the menu bar.
+        let panelHeight = min((panelWidth * panelHeightToWidthRatio).rounded(), usableFrame.height - gapBelowTopInset)
         let panelOriginX = (usableFrame.midX - panelWidth / 2).rounded()
         let panelOriginY = (usableFrame.maxY - gapBelowTopInset - panelHeight).rounded()
         return NSRect(x: panelOriginX, y: panelOriginY, width: panelWidth, height: panelHeight)
+    }
+
+    // MARK: - Pointer hover
+
+    /// Polls the pointer position instead of using SwiftUI hover: this panel
+    /// never activates the app, and SwiftUI hover only fires in an active app.
+    private func startPointerPolling() {
+        stopPointerPolling()
+        pointerPollTimer = Timer.scheduledTimer(withTimeInterval: Self.pointerPollInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let lessonPanel = self.lessonPanel else { return }
+                self.pointerHover.isPointerOverLesson = lessonPanel.frame.contains(NSEvent.mouseLocation)
+            }
+        }
+    }
+
+    private func stopPointerPolling() {
+        pointerPollTimer?.invalidate()
+        pointerPollTimer = nil
+        pointerHover.isPointerOverLesson = false
     }
 
     // MARK: - Escape key
@@ -244,10 +264,14 @@ final class LessonStagePanelManager {
             self.dismiss()
             return nil
         }
-        // Global: another app is in front. Esc there only quiets the voice.
+        // Global: another app is in front. Esc closes the lesson only when the
+        // pointer is over it; otherwise it just quiets the voice.
         globalEscapeKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard event.keyCode == Self.escapeKeyCode else { return }
-            Task { @MainActor in self?.pauseNarration() }
+            Task { @MainActor in
+                guard let self else { return }
+                if self.pointerHover.isPointerOverLesson { self.dismiss() } else { self.pauseNarration() }
+            }
         }
     }
 
