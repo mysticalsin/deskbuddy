@@ -51,3 +51,34 @@ final class LessonStagePanel: NSPanel {
         return lessonPanel
     }
 }
+
+/// Decides when the transparent panel takes mouse events and when it lets them through to the app underneath
+/// (a scroll over empty panel should scroll that app, not be swallowed by the lesson). Pure, so it is tested
+/// in tools/logic-tests/lessons-panel; the panel manager feeds it from its pointer poll.
+nonisolated enum LessonPanelHitTesting {
+    /// The new value for `ignoresMouseEvents`. The pointer is "over" the object when the page says a part is
+    /// under it; the close and move controls count as interactive too. While a mouse button is held the state
+    /// is frozen, so an orbit drag that leaves the object is not cut off, and a drag that starts outside is not
+    /// grabbed half way. Outside the panel nothing reaches it, so the state is left alone.
+    static func shouldIgnoreMouseEvents(
+        isPointerInsidePanel: Bool,
+        isPointerOverObject: Bool,
+        isPointerOverControls: Bool,
+        isMouseButtonHeld: Bool,
+        isCurrentlyIgnoring: Bool
+    ) -> Bool {
+        guard isPointerInsidePanel, !isMouseButtonHeld else { return isCurrentlyIgnoring }
+        return !(isPointerOverObject || isPointerOverControls)
+    }
+
+    /// View point (AppKit, origin bottom-left unless the view is flipped) to page CSS pixels (origin top-left).
+    static func pagePoint(fromViewPoint viewPoint: CGPoint, viewHeight: CGFloat, isViewFlipped: Bool) -> CGPoint {
+        CGPoint(x: viewPoint.x, y: isViewFlipped ? viewPoint.y : viewHeight - viewPoint.y)
+    }
+
+    /// The hover controls (move handle, then the close button) sit in the top-right corner: from the handle's
+    /// left edge to the panel's right edge, over the handle's height.
+    static func controlsRegion(moveHandleFrame: CGRect, panelWidth: CGFloat) -> CGRect {
+        CGRect(x: moveHandleFrame.minX, y: moveHandleFrame.minY, width: max(0, panelWidth - moveHandleFrame.minX), height: moveHandleFrame.height)
+    }
+}

@@ -8,13 +8,17 @@
 //  level 25 (under the notch at 26 and the consent card at 27) that joins every
 //  Space and shows over full-screen apps. It is non-activating, so showing it
 //  never steals focus; a click on the object makes it key so orbit and
-//  scroll-zoom work, and closing it hands focus back to the app that was in front.
+//  orbit work (there is no zoom), and closing it hands focus back to the app that was in front.
 //
 //  It appears the instant a lesson opens, so the spoken intro can start at
 //  once; the page fades in when it reports ready. Default size is about 55% of
 //  the pointer's screen width, centred just under the notch. A close "x" and a
 //  drag handle fade in at the top-right corner only while the pointer is over
 //  the lesson.
+//
+//  Only the object is interactive: over the panel's transparent area the panel
+//  ignores mouse events (see `updateClickThrough`), so a scroll or click there
+//  reaches the app underneath.
 //
 //  Moving it: left-drag orbits the object (the page), right-drag pans it inside
 //  the panel, and Option + left-drag anywhere on the object, or a drag on the
@@ -35,6 +39,7 @@
 
 import AppKit
 import SwiftUI
+import WebKit
 
 @MainActor
 final class LessonStagePanelManager {
@@ -57,6 +62,7 @@ final class LessonStagePanelManager {
     private var activeWebViewController: LessonWebViewController?
     private let pointerHover = LessonPointerHoverModel()
     private var pointerPollTimer: Timer?
+    private var isObjectHitTestInFlight = false
     private var previouslyFrontmostApplication: NSRunningApplication?
     private var localEscapeKeyMonitor: Any?
     private var globalEscapeKeyMonitor: Any?
@@ -309,6 +315,43 @@ final class LessonStagePanelManager {
             MainActor.assumeIsolated {
                 guard let self, let lessonPanel = self.lessonPanel else { return }
                 self.pointerHover.isPointerOverLesson = lessonPanel.frame.contains(NSEvent.mouseLocation)
+                self.updateClickThrough(for: lessonPanel)
+            }
+        }
+    }
+
+    /// Makes the transparent parts of the panel click-through. The page says whether a part of the object is under
+    /// the pointer (`__live.isObjectAt`); over the object, or over the close / move controls, the panel takes mouse
+    /// events, anywhere else it ignores them so the app underneath gets the scroll and the click. A page without
+    /// that function (the sample lessons) counts as "over the object", the old behaviour. Runs from the 0.1 s
+    /// pointer poll, so the first 100 ms after the pointer moves onto or off the object still use the old state.
+    private func updateClickThrough(for lessonPanel: LessonStagePanel) {
+        guard !isObjectHitTestInFlight, let webView = activeWebViewController?.webView else { return }
+        let pointerInWindow = lessonPanel.convertPoint(fromScreen: NSEvent.mouseLocation)
+        guard lessonPanel.frame.contains(NSEvent.mouseLocation) else { return }
+        let pagePoint = LessonPanelHitTesting.pagePoint(
+            fromViewPoint: webView.convert(pointerInWindow, from: nil),
+            viewHeight: webView.bounds.height,
+            isViewFlipped: webView.isFlipped
+        )
+        let moveHandleFrameInWindow = pointerHover.moveHandleView.map { $0.convert($0.bounds, to: nil) }
+        let isOverControls = moveHandleFrameInWindow.map {
+            LessonPanelHitTesting.controlsRegion(moveHandleFrame: $0, panelWidth: lessonPanel.frame.width).contains(pointerInWindow)
+        } ?? false
+        isObjectHitTestInFlight = true
+        let hitTestScript = "window.__live && window.__live.isObjectAt ? window.__live.isObjectAt(\(pagePoint.x), \(pagePoint.y)) : true"
+        webView.evaluateJavaScript(hitTestScript) { [weak self, weak lessonPanel] result, _ in
+            MainActor.assumeIsolated {
+                self?.isObjectHitTestInFlight = false
+                guard let lessonPanel, self?.lessonPanel === lessonPanel else { return }
+                let isOverObject = (result as? Bool) ?? true
+                lessonPanel.ignoresMouseEvents = LessonPanelHitTesting.shouldIgnoreMouseEvents(
+                    isPointerInsidePanel: lessonPanel.frame.contains(NSEvent.mouseLocation),
+                    isPointerOverObject: isOverObject,
+                    isPointerOverControls: isOverControls,
+                    isMouseButtonHeld: NSEvent.pressedMouseButtons != 0,
+                    isCurrentlyIgnoring: lessonPanel.ignoresMouseEvents
+                )
             }
         }
     }

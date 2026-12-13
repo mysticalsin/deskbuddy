@@ -189,9 +189,10 @@ describe("hologram script behaviour that the app relies on", () => {
     expect(hologramScriptText).toContain("stopImmediatePropagation");
   });
 
-  test("keeps orbit, pan and zoom on", () => {
+  test("keeps orbit and pan on, and zoom off (the spec has no zoom; scroll belongs to the app underneath)", () => {
     expect(hologramScriptText).toContain("enablePan = true");
-    expect(hologramScriptText).toContain("enableZoom = true");
+    expect(hologramScriptText).toContain("enableZoom = false");
+    expect(hologramScriptText).not.toContain("enableZoom = true");
     expect(hologramScriptText).toContain("enableRotate = true");
   });
 

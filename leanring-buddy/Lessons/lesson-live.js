@@ -1023,6 +1023,26 @@
     return result;
   }
 
+  // Is any visible part under this point? (NDC, -1..1.) The point and four neighbours a few pixels away are
+  // tried, so thin parts (a wire, a pipe) are not a pixel-perfect target.
+  var objectAtPointRaycaster = null;
+  function objectAtPoint(parts, camera, ndcX, ndcY) {
+    if (!parts.length) { return false; }
+    if (!objectAtPointRaycaster) { objectAtPointRaycaster = new THREE.Raycaster(); }
+    var meshes = [];
+    parts.forEach(function (part) {
+      if (!part.visible) { return; }
+      part.updateMatrixWorld(true);
+      ownMeshes(part).forEach(function (mesh) { if (mesh.visible && mesh.parent) { meshes.push(mesh); } });
+    });
+    var offsets = [[0, 0], [0.025, 0], [-0.025, 0], [0, 0.04], [0, -0.04]];
+    for (var index = 0; index < offsets.length; index++) {
+      objectAtPointRaycaster.setFromCamera(new THREE.Vector2(ndcX + offsets[index][0], ndcY + offsets[index][1]), camera);
+      if (objectAtPointRaycaster.intersectObjects(meshes, false).length) { return true; }
+    }
+    return false;
+  }
+
   // Parts whose bounding box is farther than `ratio` of the scene radius from every other part's box.
   function floatingParts(parts, ratio) {
     var entries = parts.map(function (part) { return { part: part, box: partBounds(part) }; }).filter(function (entry) { return !entry.box.isEmpty(); });
@@ -2142,7 +2162,7 @@
     cutaway: cutaway, applyGhost: applyGhost, clearGhost: clearGhost, applyMotion: applyMotion, createFlow: createFlow, flowMedia: FLOW_MEDIA, createWorld: createWorld,
     ownMeshes: ownMeshes, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR,
     fitCamera: fitCamera, projectedBounds: projectedBounds, floatingParts: floatingParts, attach: attach, partBounds: partBounds, triangleCount: triangleCount,
-    frameStatistics: frameStatistics, edgeSourceGeometry: edgeSourceGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
+    frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, edgeSourceGeometry: edgeSourceGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
   };
 })(typeof window !== "undefined" ? window : globalThis);
 
@@ -2335,9 +2355,7 @@
   controls.enableDamping = true;
   controls.dampingFactor = 0.12;
   controls.enablePan = true;    // right-drag
-  // Scrolling over the floating panel (the user's chat is underneath) must not zoom the object out of its frame.
-  // lesson-hologram.js switches zoom on for every lesson after load, so the live page pins it off.
-  Object.defineProperty(controls, "enableZoom", { get: function () { return false; }, set: function () {} });
+  controls.enableZoom = false;  // the spec has no zoom; lesson-hologram.js leaves it off too
   controls.enableRotate = true; // left-drag
   controls.update();
 
@@ -2692,6 +2710,13 @@
         beats: beats.length, parts: world.parts.length, partsByKind: partsByKind, labels: labels.length,
         cutawaysCsg: cutawaysCsg, cutawaysGhost: cutawaysGhost, autoCutaways: stats.autoCutaways, slowestStatements: stats.slowest.slice()
       };
+    },
+    // The app asks this (CSS pixels, top-left origin) to decide whether the panel takes mouse events here or lets
+    // them through to the app underneath: only the object itself is interactive.
+    isObjectAt: function (clientX, clientY) {
+      var width = canvas.clientWidth, height = canvas.clientHeight;
+      if (!width || !height) { return false; }
+      return Parts.objectAtPoint(world.parts, camera, (clientX / width) * 2 - 1, 1 - (clientY / height) * 2);
     },
     partCount: function () { return world.parts.length; },
     labelCount: function () { return labels.length; },

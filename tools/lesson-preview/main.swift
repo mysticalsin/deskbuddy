@@ -5,9 +5,10 @@
 // Usage (run through run.sh, which compiles this with the app sources it needs):
 //   tools/lesson-preview/run.sh --fixtures [fixture.js ...] [--out DIR] [--settle SECONDS]
 //   (--author-only with --worker only asks the model and saves <slug>.js, no rendering; the programs can then be
-//    checked on the CPU with bun: tools/lesson-preview/check-programs.ts)
+//    checked on the CPU with bun: tools/lesson-preview/headless.ts)
 //   tools/lesson-preview/run.sh --worker http://localhost:8788 --topic "how a heart pumps blood" [--topic ...]
 //                               [--model claude-sonnet-4-6] [--out DIR]
+// The tool refuses to run on a locked screen (exit 3) unless --allow-locked is given.
 // Add --serial to render one topic at a time (frame timings are only honest when one web view
 // owns the GPU), --paced SECONDS to hold each beat like the voice does (the object is checked against the
 // panel while the build-up and the camera move, as in the app) and --size WxH for the panel size (default 1000x640, like the app's panel).
@@ -18,6 +19,7 @@
 // --worker, <slug>.js (the program the model wrote). metrics.js is injected into the page to measure it.
 
 import AppKit
+import CoreGraphics
 import WebKit
 
 struct Options {
@@ -32,6 +34,7 @@ struct Options {
     var pacedSeconds = 0.0
     var simulateWheel = false
     var authorOnly = false
+    var allowLockedScreen = false
     var evaluateAfterFirstBeat = ""
     var panelWidth = 1000.0
     var panelHeight = 640.0
@@ -54,6 +57,7 @@ func parseOptions() -> Options {
         case "--serial": options.runSerially = true
         case "--wheel": options.simulateWheel = true
         case "--author-only": options.authorOnly = true
+        case "--allow-locked": options.allowLockedScreen = true
         case "--eval": options.evaluateAfterFirstBeat = next()
         case "--paced": options.pacedSeconds = Double(next()) ?? 3
         case "--size":
@@ -184,6 +188,9 @@ struct JobResult {
     if ProcessInfo.processInfo.environment["LESSON_PREVIEW_IGNORE_OCCLUSION"] != nil, webView.responds(to: Selector(("_setWindowOcclusionDetectionEnabled:"))) { webView.setValue(false, forKey: "_windowOcclusionDetectionEnabled") }
     webView.frame = NSRect(x: 0, y: 0, width: options.panelWidth, height: options.panelHeight)
     let window = NSWindow(contentRect: NSRect(x: windowOrigin, y: 100, width: options.panelWidth, height: options.panelHeight), styleMask: [.borderless], backing: .buffered, defer: false)
+    // Swift owns this window. The AppKit default (isReleasedWhenClosed = true) makes close() release it a second
+    // time, and the extra release crashes in the autorelease pool pop on the next main-queue job.
+    window.isReleasedWhenClosed = false
     window.isOpaque = false
     window.backgroundColor = .clear
     window.contentView = webView
@@ -277,7 +284,7 @@ struct JobResult {
     let cutawayText = await evaluate(webView, "return JSON.stringify(window.__metrics.cutawayMilliseconds());")
     let cutawayMilliseconds = (try? JSONSerialization.jsonObject(with: Data(cutawayText.utf8))) as? [Double] ?? []
     let triangleCount = Int(await evaluate(webView, "return window.__metrics.triangles();")) ?? -1
-    if (frameStatistics["count"] as? Int ?? 0) < 60 { print("WARNING: \(job.slug): fewer than 60 frames were delivered (display asleep or window hidden); frame metrics are not valid") }
+    if (frameStatistics["count"] as? Int ?? 0) < 60 { print("WARNING: \(job.slug): fewer than 60 frames were delivered (display asleep or window hidden); frame metrics AND objectFitsPanel are not valid (the camera move is frame driven)") }
     let objectFitsPanel = !fitPerBeat.isEmpty && fitPerBeat.allSatisfy { ($0["fits"] as? Bool) == true }
 
     let statsText = await evaluate(webView, "return JSON.stringify(window.__live.stats());")
@@ -311,6 +318,7 @@ struct JobResult {
         "floatingParts": finalFloatingNames.count,
         "floatingPartNames": finalFloatingNames,
         "floatingPerBeat": floatingPerBeat,
+        "frameMetricsValid": (frameStatistics["count"] as? Int ?? 0) >= 60,
         "serial": options.runSerially,
         "pacedSeconds": options.pacedSeconds,
         "fitSamples": fitSamples,
@@ -351,6 +359,18 @@ struct JobResult {
     if let tiff = sheet.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff), let png = bitmap.representation(using: .png, properties: [:]) {
         try? png.write(to: outputDirectory.appendingPathComponent("sheet.png"))
     }
+}
+
+// A locked session hides every web view (WebKit reports the page hidden), so requestAnimationFrame stops, frame
+// metrics read zero and the snapshots come out blank. Refuse instead of writing misleading output.
+// --allow-locked is for runs that do not need frames (crash or logic checks); --author-only never renders.
+func screenIsLocked() -> Bool {
+    let sessionDictionary = CGSessionCopyCurrentDictionary() as? [String: Any]
+    return (sessionDictionary?["CGSSessionScreenIsLocked"] as? Bool) == true
+}
+if !options.authorOnly && !options.allowLockedScreen && screenIsLocked() {
+    FileHandle.standardError.write(Data("screen is locked: frames cannot be measured (unlock the Mac, or pass --allow-locked if you do not need frame metrics or sharp snapshots)\n".utf8))
+    exit(3)
 }
 
 let application = NSApplication.shared

@@ -839,9 +839,12 @@ describe("studio look needs", () => {
     expect(pageScript).not.toMatch(/TextureLoader|RGBELoader|\.hdr|\.exr/);
   });
 
-  test("the live page pins zoom off (scrolling over the panel must not zoom the object out of its frame)", () => {
+  test("nothing forces zoom: the spec has no zoom, so the hologram script turns it off and the live page needs no pin", () => {
     const pageScript = readFileSync(join(lessonsDirectory, "lesson-live.js"), "utf8");
-    expect(pageScript).toMatch(/defineProperty\(controls, "enableZoom"/);
+    const hologramScript = readFileSync(join(lessonsDirectory, "lesson-hologram.js"), "utf8");
+    expect(hologramScript).toMatch(/enableZoom = false/);
+    expect(hologramScript).not.toMatch(/enableZoom = true/);
+    expect(pageScript).not.toMatch(/defineProperty\(controls, "enableZoom"/);
     expect(pageScript).not.toMatch(/enableZoom = true/);
   });
 
@@ -849,5 +852,33 @@ describe("studio look needs", () => {
     const pageScript = readFileSync(join(lessonsDirectory, "lesson-live.js"), "utf8");
     expect(pageScript).toMatch(/lastCanvasWidth/);
     expect(pageScript).not.toMatch(/canvas\.width !== Math\.round/);
+  });
+});
+
+describe("objectAtPoint: is there part of the object under the pointer", () => {
+  function cameraLookingAtOrigin(aspect: number) {
+    const camera = new THREE.PerspectiveCamera(40, aspect, 0.1, 100);
+    camera.position.set(0, 0, 8);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld(true);
+    camera.updateProjectionMatrix();
+    return camera;
+  }
+
+  test("true over a part, false over empty panel, with a small margin so thin parts are easy to hit", () => {
+    const part = LessonParts.primitive("box", [2, 2, 2], null);
+    part.updateMatrixWorld(true);
+    const camera = cameraLookingAtOrigin(1.6);
+    expect(LessonParts.objectAtPoint([part], camera, 0, 0)).toBe(true);
+    expect(LessonParts.objectAtPoint([part], camera, 0.9, 0.9)).toBe(false);
+    expect(LessonParts.objectAtPoint([part], camera, -0.9, 0)).toBe(false);
+    expect(LessonParts.objectAtPoint([], camera, 0, 0)).toBe(false);
+  });
+
+  test("a hidden part does not count", () => {
+    const part = LessonParts.primitive("box", [2, 2, 2], null);
+    part.updateMatrixWorld(true);
+    part.visible = false;
+    expect(LessonParts.objectAtPoint([part], cameraLookingAtOrigin(1), 0, 0)).toBe(false);
   });
 });

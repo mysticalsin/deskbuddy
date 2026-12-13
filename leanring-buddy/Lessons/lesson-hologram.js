@@ -24,7 +24,7 @@
 //   6. No navigation: every key event is swallowed in the capture phase, so the
 //      page's own shortcuts (arrows, space, number keys, r, t, d, m, c) cannot
 //      change steps. The narrator drives the steps. The mouse is the only
-//      interaction (orbit, right-drag pan, scroll zoom).
+//      interaction (orbit and right-drag pan; no zoom).
 //
 // HOLOGRAM_HIDDEN_CHROME_SELECTORS is read by tools/logic-tests/lessons-js to
 // check it covers the director's real markup. Keep it as plain JSON.
@@ -241,7 +241,9 @@
     });
     if (stage.controls) {
       stage.controls.enablePan = true;   // right-drag pans
-      stage.controls.enableZoom = true;  // scroll zooms
+      // No zoom: the spec is rotate (left-drag) and move (handle or Option-drag). Scrolling over the transparent
+      // panel belongs to the app underneath, and a zoom could push the object out of its frame.
+      stage.controls.enableZoom = false;
       stage.controls.enableRotate = true; // drag orbits
     }
     return "engine-a";
