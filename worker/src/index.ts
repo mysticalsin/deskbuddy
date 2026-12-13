@@ -13,14 +13,16 @@
  *   POST /transcribe-token  → short-lived AssemblyAI streaming token
  *   POST /realtime/session  → ephemeral OpenAI Realtime client secret
  *   POST /dictation/cleanup → Anthropic Messages (non-streaming) dictation cleanup
+ *   POST /images/search     → Brave Image Search (or keyless Wikimedia Commons) for picture cards
  */
 
 import { authorizeRequest } from "./auth";
 import { handleAgentProxyRequest, isAgentProxyPath } from "./agentProxy";
+import { handleImagesRequest, isImagesPath, type ImagesEnv } from "./images";
 import { handleIntegrationsRequest, isIntegrationsGetRoute, isIntegrationsPath } from "./integrations";
 import { handleBillingRequest, handlePublicBillingRequest, isBillingGetRoute, isBillingPath, meterWorkerRequest, type BillingEnv } from "./billing";
 
-interface Env extends BillingEnv {
+interface Env extends BillingEnv, ImagesEnv {
   APP_TOKEN: string;
   ANTHROPIC_API_KEY: string;
   ELEVENLABS_API_KEY: string;
@@ -123,6 +125,10 @@ export default {
 
       if (url.pathname === "/dictation/cleanup") {
         return await handleDictationCleanup(request, env);
+      }
+
+      if (isImagesPath(url.pathname)) {
+        return await handleImagesRequest(request, env);
       }
 
       // /agent/anthropic/v1/messages and /agent/openai/v1/responses for the agent harness.
