@@ -1,0 +1,262 @@
+// Lesson preview: renders live lessons through the REAL lesson-live.html / lesson-live.js
+// in the app's own web view (LessonWebViewController: same content rules, hologram script and
+// bridge), one web view per topic, in parallel. No Xcode build.
+//
+// Usage (run through run.sh, which compiles this with the app sources it needs):
+//   tools/lesson-preview/run.sh --fixtures [fixture.js ...] [--out DIR] [--settle SECONDS]
+//   tools/lesson-preview/run.sh --worker http://localhost:8788 --topic "how a heart pumps blood" [--topic ...]
+//                               [--model claude-sonnet-4-6] [--out DIR]
+// Output in DIR (default tools/lesson-preview/out): <slug>-beat<N>.png per beat, sheet.png (contact
+// sheet, one row per topic), <slug>.json (time to first statement, statements run/skipped, corner
+// alpha, cutaways = "inside visible" count) and, with --worker, <slug>.js (the program the model wrote).
+
+import AppKit
+import WebKit
+
+struct Options {
+    var fixturePaths: [String] = []
+    var useFixtures = false
+    var workerURL: URL?
+    var topics: [String] = []
+    var model: String?
+    var outputDirectory = ""
+    var settleSeconds = 0.9
+}
+
+func parseOptions() -> Options {
+    var options = Options()
+    let arguments = Array(CommandLine.arguments.dropFirst())
+    var index = 0
+    while index < arguments.count {
+        let argument = arguments[index]
+        func next() -> String { index += 1; return index < arguments.count ? arguments[index] : "" }
+        switch argument {
+        case "--fixtures": options.useFixtures = true
+        case "--worker": options.workerURL = URL(string: next())
+        case "--topic": options.topics.append(next())
+        case "--model": options.model = next()
+        case "--out": options.outputDirectory = next()
+        case "--settle": options.settleSeconds = Double(next()) ?? 0.9
+        default: options.fixturePaths.append(argument)
+        }
+        index += 1
+    }
+    return options
+}
+
+let options = parseOptions()
+let repositoryRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+let lessonsDirectory = repositoryRoot.appendingPathComponent("leanring-buddy/Lessons")
+let outputDirectory = URL(fileURLWithPath: options.outputDirectory.isEmpty ? repositoryRoot.appendingPathComponent("tools/lesson-preview/out").path : options.outputDirectory)
+try? FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+
+struct PreviewJob {
+    let slug: String
+    let title: String
+    let fixtureText: String?
+    let topic: String?
+}
+
+func slug(from text: String) -> String {
+    let lowered = text.lowercased().map { $0.isLetter || $0.isNumber ? $0 : "-" }
+    return String(lowered).split(separator: "-").joined(separator: "-").prefix(40).description
+}
+
+var jobs: [PreviewJob] = []
+if options.workerURL != nil {
+    for topic in options.topics { jobs.append(PreviewJob(slug: slug(from: topic), title: topic, fixtureText: nil, topic: topic)) }
+} else {
+    var paths = options.fixturePaths
+    if paths.isEmpty {
+        let fixturesDirectory = repositoryRoot.appendingPathComponent("tools/lesson-preview/fixtures")
+        paths = ((try? FileManager.default.contentsOfDirectory(atPath: fixturesDirectory.path)) ?? []).filter { $0.hasSuffix(".js") }.sorted().map { fixturesDirectory.appendingPathComponent($0).path }
+    }
+    for path in paths {
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { print("cannot read \(path)"); continue }
+        let name = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+        jobs.append(PreviewJob(slug: slug(from: name), title: name, fixtureText: text, topic: nil))
+    }
+}
+if jobs.isEmpty { print("nothing to render: pass --fixtures or --worker URL --topic ..."); exit(1) }
+
+final class MessageLog {
+    var beatCount = 0
+    var finished = false
+    var firstBeatAt: Date?
+    var errors: [String] = []
+}
+
+@MainActor func evaluate(_ webView: WKWebView, _ script: String) async -> String {
+    await withCheckedContinuation { continuation in
+        webView.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { result in
+            switch result {
+            case .success(let value): continuation.resume(returning: "\(value)")
+            case .failure(let error): continuation.resume(returning: "JSERROR \(error.localizedDescription)")
+            }
+        }
+    }
+}
+
+/// Returns the snapshot and the alpha of the four corner pixels (a transparent page keeps all four at 0).
+@MainActor func snapshot(_ webView: WKWebView, to url: URL) async -> [Int] {
+    await withCheckedContinuation { continuation in
+        webView.takeSnapshot(with: nil) { image, _ in
+            guard let image, let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff) else { continuation.resume(returning: []); return }
+            if let png = bitmap.representation(using: .png, properties: [:]) { try? png.write(to: url) }
+            let width = bitmap.pixelsWide, height = bitmap.pixelsHigh
+            func alpha(_ x: Int, _ y: Int) -> Int { Int((bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 1) * 255) }
+            continuation.resume(returning: [alpha(0, 0), alpha(width - 1, 0), alpha(0, height - 1), alpha(width - 1, height - 1)])
+        }
+    }
+}
+
+@MainActor func pause(_ seconds: Double) async { try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+
+struct JobResult {
+    let job: PreviewJob
+    let beatPaths: [URL]
+}
+
+@MainActor func render(_ job: PreviewJob, windowOrigin: CGFloat) async -> JobResult {
+    let hologramSource = try? String(contentsOf: lessonsDirectory.appendingPathComponent("lesson-hologram.js"), encoding: .utf8)
+    let controller = LessonWebViewController(hologramScriptSource: hologramSource)
+    let log = MessageLog()
+    controller.onPageMessage = { message in
+        switch message {
+        case .liveBeat:
+            log.beatCount += 1
+            if log.firstBeatAt == nil { log.firstBeatAt = Date() }
+        case .liveFinished: log.finished = true
+        case .error(let description): log.errors.append(description)
+        default: break
+        }
+    }
+    let webView = controller.webView
+    webView.frame = NSRect(x: 0, y: 0, width: 1000, height: 640)
+    let window = NSWindow(contentRect: NSRect(x: windowOrigin, y: 100, width: 1000, height: 640), styleMask: [.borderless], backing: .buffered, defer: false)
+    window.isOpaque = false
+    window.backgroundColor = .clear
+    window.contentView = webView
+    window.orderFrontRegardless()
+    await controller.load(lessonFileURL: lessonsDirectory.appendingPathComponent("lesson-live.html"))
+    for _ in 0..<100 {
+        if await evaluate(webView, "return typeof window.__live;") == "object" { break }
+        await pause(0.05)
+    }
+
+    let startedAt = Date()
+    var programText = ""
+    var requestFailure: String?
+    func feed(_ text: String) {
+        programText += text
+        controller.feedLiveText(text)
+    }
+    if let fixtureText = job.fixtureText {
+        var cursor = fixtureText.startIndex
+        while cursor < fixtureText.endIndex {
+            let end = fixtureText.index(cursor, offsetBy: 200, limitedBy: fixtureText.endIndex) ?? fixtureText.endIndex
+            feed(String(fixtureText[cursor..<end]))
+            cursor = end
+        }
+        controller.finishLiveText()
+    } else if let workerURL = options.workerURL, let topic = job.topic {
+        let author = LiveLessonAuthor(
+            provider: WorkerAnthropicLessonProvider(workerBaseURL: workerURL, configureRequest: { _ in }, onNonSuccessResponse: { status, body in print("HTTP \(status): \(String(decoding: body, as: UTF8.self))") }),
+            model: options.model ?? LiveLessonAuthor.defaultModel)
+        do {
+            for try await event in author.author(topic: topic) {
+                switch event {
+                case .textDelta(let text): feed(text)
+                case .finished: controller.finishLiveText()
+                }
+            }
+        } catch { requestFailure = "\(error)"; controller.finishLiveText() }
+        try? programText.write(to: outputDirectory.appendingPathComponent("\(job.slug).js"), atomically: true, encoding: .utf8)
+    }
+    let streamEndedSeconds = Date().timeIntervalSince(startedAt)
+    for _ in 0..<60 where !log.finished { await pause(0.05) }
+
+    var beatPaths: [URL] = []
+    var corners: [Int] = []
+    for beatIndex in 0..<log.beatCount {
+        controller.seekStep(beatIndex)
+        await pause(options.settleSeconds)
+        let url = outputDirectory.appendingPathComponent("\(job.slug)-beat\(beatIndex + 1).png")
+        corners = await snapshot(webView, to: url)
+        beatPaths.append(url)
+    }
+
+    let statsText = await evaluate(webView, "return JSON.stringify(window.__live.stats());")
+    let stats = (try? JSONSerialization.jsonObject(with: Data(statsText.utf8))) as? [String: Any] ?? [:]
+    let cutawayCount = ["cutawaysCsg", "cutawaysGhost"].reduce(0) { $0 + ((stats[$1] as? Int) ?? 0) }
+    var summary: [String: Any] = [
+        "topic": job.title,
+        "beats": log.beatCount,
+        "finished": log.finished,
+        "timeToFirstStatementSeconds": log.firstBeatAt.map { ($0.timeIntervalSince(startedAt) * 1000).rounded() / 1000 } ?? -1,
+        "streamEndedSeconds": (streamEndedSeconds * 1000).rounded() / 1000,
+        "statementsRun": stats["statementsRun"] ?? -1,
+        "statementsSkipped": stats["statementsSkipped"] ?? -1,
+        "skippedReasons": stats["skippedReasons"] ?? [],
+        "parts": stats["parts"] ?? -1,
+        "cornerAlpha": corners,
+        "cornersTransparent": corners.count == 4 && corners.allSatisfy { $0 == 0 },
+        "insideVisibleCutaways": cutawayCount,
+        "autoCutaways": stats["autoCutaways"] ?? 0,
+    ]
+    if !log.errors.isEmpty { summary["pageErrors"] = log.errors }
+    if let requestFailure { summary["requestFailure"] = requestFailure }
+    if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.prettyPrinted, .sortedKeys]) {
+        try? data.write(to: outputDirectory.appendingPathComponent("\(job.slug).json"))
+    }
+    let skipped = summary["statementsSkipped"] ?? "?"
+    print("\(job.slug): beats \(log.beatCount), first statement \(summary["timeToFirstStatementSeconds"]!) s, stream \(summary["streamEndedSeconds"]!) s, run \(summary["statementsRun"]!) skipped \(skipped), corners \(corners), cutaways \(cutawayCount)")
+    controller.tearDown()
+    window.orderOut(nil)
+    return JobResult(job: job, beatPaths: beatPaths)
+}
+
+/// One row per topic, one thumbnail per beat, on a light grey ground (the lesson floats over the user's screen).
+@MainActor func writeContactSheet(_ results: [JobResult]) {
+    let thumbnailWidth: CGFloat = 320, thumbnailHeight: CGFloat = 205, labelHeight: CGFloat = 22, gap: CGFloat = 6
+    let columns = max(1, results.map { $0.beatPaths.count }.max() ?? 1)
+    let sheetSize = NSSize(width: CGFloat(columns) * (thumbnailWidth + gap) + gap, height: CGFloat(results.count) * (thumbnailHeight + labelHeight + gap) + gap)
+    let sheet = NSImage(size: sheetSize)
+    sheet.lockFocus()
+    NSColor(white: 0.93, alpha: 1).setFill()
+    NSRect(origin: .zero, size: sheetSize).fill()
+    for (rowIndex, result) in results.enumerated() {
+        let rowTop = sheetSize.height - gap - CGFloat(rowIndex) * (thumbnailHeight + labelHeight + gap)
+        (result.job.title as NSString).draw(at: NSPoint(x: gap + 4, y: rowTop - labelHeight + 3), withAttributes: [.font: NSFont.boldSystemFont(ofSize: 13), .foregroundColor: NSColor.black])
+        for (columnIndex, beatPath) in result.beatPaths.enumerated() {
+            guard let image = NSImage(contentsOf: beatPath) else { continue }
+            image.draw(in: NSRect(x: gap + CGFloat(columnIndex) * (thumbnailWidth + gap), y: rowTop - labelHeight - thumbnailHeight, width: thumbnailWidth, height: thumbnailHeight))
+        }
+    }
+    sheet.unlockFocus()
+    if let tiff = sheet.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff), let png = bitmap.representation(using: .png, properties: [:]) {
+        try? png.write(to: outputDirectory.appendingPathComponent("sheet.png"))
+    }
+}
+
+let application = NSApplication.shared
+application.setActivationPolicy(.accessory)
+
+MainActor.assumeIsolated {
+    Task { @MainActor in
+        let overallStart = Date()
+        var results: [JobResult] = []
+        await withTaskGroup(of: JobResult.self) { group in
+            for (jobIndex, job) in jobs.enumerated() {
+                group.addTask { @MainActor in await render(job, windowOrigin: CGFloat(40 + jobIndex * 30)) }
+            }
+            for await result in group { results.append(result) }
+        }
+        results.sort { $0.job.slug < $1.job.slug }
+        writeContactSheet(results)
+        print(String(format: "total %.1f s, output %@", Date().timeIntervalSince(overallStart), outputDirectory.path))
+        exit(0)
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 240) { print("TIMEOUT"); exit(2) }
+}
+application.run()
