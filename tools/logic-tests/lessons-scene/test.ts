@@ -1,0 +1,580 @@
+// Live lessons, scene-code runtime (lesson-live.js). The model streams a JS
+// program: say("...") lines plus scene code. These tests load the page script
+// WITHOUT a DOM and check, in order: the statement scanner, the sandbox the
+// model's code runs in, the parts library (every helper at default and extreme
+// params, within a triangle budget), and the world (auto-cutaway of housings).
+// Rendering and the transparent corners are checked by the WebKit harness.
+
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const lessonsDirectory = join(import.meta.dir, "../../../leanring-buddy/Lessons");
+const scope = globalThis as any;
+scope.window = scope;
+(0, eval)(readFileSync(join(lessonsDirectory, "three.min.js"), "utf8"));
+(0, eval)(readFileSync(join(lessonsDirectory, "lesson-live.js"), "utf8"));
+const THREE = scope.THREE;
+const { LessonScanner, LessonSandbox, LessonParts } = scope;
+
+// ---------------------------------------------------------------------------
+// Statement scanner
+// ---------------------------------------------------------------------------
+
+function scanWhole(text: string): string[] {
+  const scanner = LessonScanner.create();
+  return [...scanner.push(text), ...scanner.finish()];
+}
+
+function scanInChunks(text: string, chunkSize: number): string[] {
+  const scanner = LessonScanner.create();
+  const statements: string[] = [];
+  for (let start = 0; start < text.length; start += chunkSize) statements.push(...scanner.push(text.slice(start, start + chunkSize)));
+  statements.push(...scanner.finish());
+  return statements;
+}
+
+describe("statement scanner", () => {
+  test("splits top-level statements at semicolons", () => {
+    expect(scanWhole('say("Hello."); const a = box(1,1,1); label(a, "Box");')).toEqual(['say("Hello.");', "const a = box(1,1,1);", 'label(a, "Box");']);
+  });
+
+  test("a semicolon or brace inside a string does not end a statement", () => {
+    expect(scanWhole('say("a; b } c ) d");\nx();')).toEqual(['say("a; b } c ) d");', "x();"]);
+    expect(scanWhole("say('it\\'s; fine');")).toEqual(["say('it\\'s; fine');"]);
+  });
+
+  test("template literals, including nested ${} with braces and strings, stay in one statement", () => {
+    const source = "say(`speed is ${ rpm > 3 ? \"fast;\" : `slow ${1 + 1};` } rpm`);";
+    expect(scanWhole(source + " next();")).toEqual([source, "next();"]);
+  });
+
+  test("comments are ignored when looking for the end, and quotes inside them do not open strings", () => {
+    expect(scanWhole("// it's a comment; with a semicolon\nfoo(1);")).toEqual(["// it's a comment; with a semicolon\nfoo(1);"]);
+    expect(scanWhole("foo(/* ; ' */ 1); bar();")).toEqual(["foo(/* ; ' */ 1);", "bar();"]);
+  });
+
+  test("nested brackets: a semicolon inside an arrow function body or object does not end the statement", () => {
+    const source = "const g = group(items.map((item) => { const a = item * 2; return a; }), { at: [0, 1, 0] });";
+    expect(scanWhole(source + "done();")).toEqual([source, "done();"]);
+  });
+
+  test("block statements end at their closing brace, and else/catch/finally continue them", () => {
+    const loop = "for (let i = 0; i < 3; i++) { box(1, 1, 1, { at: [i, 0, 0] }); }";
+    expect(scanWhole(loop + "\nnext();")).toEqual([loop, "next();"]);
+    const branch = "if (a) { x(); } else { y(); }";
+    expect(scanWhole(branch + " z();")).toEqual([branch, "z();"]);
+    const guarded = "try { risky(); } catch (error) { ok(); }";
+    expect(scanWhole(guarded + " after();")).toEqual([guarded, "after();"]);
+    const declaration = "function ring(n) { return n * 2; }";
+    expect(scanWhole(declaration + " ring(2);")).toEqual([declaration, "ring(2);"]);
+  });
+
+  test("a statement is not emitted until it is complete, and the final unterminated one comes out at finish()", () => {
+    const scanner = LessonScanner.create();
+    expect(scanner.push('say("Part one')).toEqual([]);
+    expect(scanner.push(' and two.");\nbox(1,')).toEqual(['say("Part one and two.");']);
+    expect(scanner.push("2,3)")).toEqual([]);
+    expect(scanner.finish()).toEqual(["box(1,2,3)"]);
+  });
+
+  test("a block statement waits for the next token before it is emitted, so an else is not cut off", () => {
+    const scanner = LessonScanner.create();
+    expect(scanner.push("if (a) { x(); }")).toEqual([]);
+    expect(scanner.push("   else { y(); }")).toEqual([]);
+    expect(scanner.push(" z();")).toEqual(["if (a) { x(); }   else { y(); }", "z();"]);
+  });
+
+  test("markdown fences and blank lines are dropped, prose before the code does not hide the code", () => {
+    expect(scanWhole("```js\nsay(\"A.\");\nbox(1,1,1);\n```\n")).toEqual(['say("A.");', "box(1,1,1);"]);
+    expect(scanWhole("```javascript\n```\n")).toEqual([]);
+  });
+
+  test("feeding the program in any chunk size gives the same statements as feeding it whole", () => {
+    const program = [
+      "```js",
+      'say("A refrigerator moves heat; it does not make cold.");',
+      "// the cabinet",
+      "const cabinet = chamber({ width: 2, height: 3, depth: 1.6, at: [0, 1.5, 0] });",
+      "for (let shelfIndex = 0; shelfIndex < 3; shelfIndex++) { box(1.6, 0.05, 1, { at: [0, shelfIndex, 0] }); }",
+      "if (true) { label(cabinet, `Cabinet ${ 1 + 1 }`); } else { label(cabinet, \"x\"); }",
+      'say("Next: the `compressor` ({[ in text ]})!");',
+      "const items = [1, 2, 3].map((n) => ({ n, s: \"}\" }));",
+      "```",
+    ].join("\n");
+    const whole = scanWhole(program);
+    expect(whole.length).toBe(6);
+    for (const chunkSize of [1, 2, 3, 5, 7, 13, 64]) expect(scanInChunks(program, chunkSize)).toEqual(whole);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Sandbox
+// ---------------------------------------------------------------------------
+
+function newSandbox(extraApi: Record<string, unknown> = {}) {
+  const calls: unknown[][] = [];
+  const sandbox = LessonSandbox.create({
+    api: { record: (...values: unknown[]) => { calls.push(values); return values[0]; }, PI: Math.PI, ...extraApi },
+  });
+  return { sandbox, calls };
+}
+
+describe("sandbox", () => {
+  test("runs a statement against the helper API", () => {
+    const { sandbox, calls } = newSandbox();
+    expect(sandbox.run("record(1 + 2);").ok).toBe(true);
+    expect(calls).toEqual([[3]]);
+  });
+
+  test("variables declared by one statement are visible to later ones (const, let, var, destructuring, functions)", () => {
+    const { sandbox, calls } = newSandbox();
+    for (const statement of [
+      "const a = 5;", "let b = a + 1;", "var c = b * 2, d = c + 1;",
+      "const [e, f] = [d, d + 1];", "const { g, h: renamed } = { g: f, h: 99 };",
+      "function twice(n) { return n * 2; }", "b = b + 100;", "record(a, b, c, d, e, f, g, renamed, twice(4));",
+    ]) {
+      const outcome = sandbox.run(statement);
+      expect(outcome.ok, `${statement} -> ${outcome.error}`).toBe(true);
+    }
+    expect(calls).toEqual([[5, 106, 12, 13, 13, 14, 14, 99, 8]]);
+  });
+
+  test("redeclaring a name in a later statement is fine", () => {
+    const { sandbox, calls } = newSandbox();
+    sandbox.run("const x = 1;");
+    expect(sandbox.run("const x = 2;").ok).toBe(true);
+    sandbox.run("record(x);");
+    expect(calls).toEqual([[2]]);
+  });
+
+  test("one failing statement is reported and does not stop the ones after it", () => {
+    const { sandbox, calls } = newSandbox();
+    const results = [
+      sandbox.run("record(1);"),
+      sandbox.run("thisHelperDoesNotExist(1);"),
+      sandbox.run("record(;"),
+      sandbox.run("null.boom;"),
+      sandbox.run("record(2);"),
+    ];
+    expect(results.map((result: any) => result.ok)).toEqual([true, false, false, false, true]);
+    for (const failed of results.filter((result: any) => !result.ok)) expect(typeof failed.error).toBe("string");
+    expect(calls).toEqual([[1], [2]]);
+  });
+
+  test("network, DOM, storage, timers and the global object are unreachable", () => {
+    const { sandbox, calls } = newSandbox();
+    scope.document = { title: "page" }; // present in a browser; the model must not see it
+    for (const name of [
+      "fetch", "XMLHttpRequest", "WebSocket", "EventSource", "Worker", "document", "window", "self", "globalThis", "top", "parent",
+      "localStorage", "indexedDB", "navigator", "location", "webkit", "setTimeout", "setInterval", "requestAnimationFrame", "Function", "eval", "THREE", "importScripts",
+    ]) {
+      const outcome = sandbox.run(`record(typeof ${name});`);
+      expect(outcome.ok, `${name}: ${outcome.error}`).toBe(true);
+    }
+    expect(calls.map((call) => call[0])).toEqual(new Array(calls.length).fill("undefined"));
+    expect(calls.length).toBe(23);
+    delete scope.document;
+  });
+
+  test("the usual escapes do not reach the real global object or a code constructor", () => {
+    const { sandbox, calls } = newSandbox();
+    scope.secretGlobalForTest = "leaked";
+    const escapes = [
+      "record(this === undefined);",
+      "record((function () { return this; })() === undefined);",
+      "record(typeof (() => {}).constructor('return window'));",
+      "record(typeof [].constructor.constructor);",
+      "record(typeof (async () => {}).constructor);",
+      "record(typeof Object.getPrototypeOf(function* () {}).constructor);",
+      "record(typeof Reflect);",
+    ];
+    for (const escape of escapes) sandbox.run(escape);
+    // Each either ran and printed a safe answer, or threw: what must never happen is "leaked".
+    expect(JSON.stringify(calls)).not.toContain("leaked");
+    for (const call of calls) expect(["boolean", "undefined", "function", "object", "string"]).toContain(typeof call[0]);
+    const viaConstructor = sandbox.run("record(Function.prototype.constructor('return secretGlobalForTest')());");
+    expect(viaConstructor.ok).toBe(false);
+    const viaArrow = sandbox.run("record((() => {}).constructor('return secretGlobalForTest')());");
+    expect(viaArrow.ok).toBe(false);
+    const viaEval = sandbox.run("record(eval('secretGlobalForTest'));");
+    expect(viaEval.ok).toBe(false);
+    delete scope.secretGlobalForTest;
+  });
+
+  test("endless loops are rejected before they run", () => {
+    const { sandbox } = newSandbox();
+    for (const hang of ["while (true) { }", "while(1){}", "for (;;) {}", "do { } while (true);"]) {
+      expect(sandbox.run(hang).ok, hang).toBe(false);
+    }
+  });
+
+  test("Math, JSON and the other plain builtins work", () => {
+    const { sandbox, calls } = newSandbox();
+    expect(sandbox.run("record(Math.max(1, 2), JSON.stringify([1]), Array.from({ length: 2 }, (_, i) => i), Number('3'), PI);").ok).toBe(true);
+    expect(calls[0][0]).toBe(2);
+    expect(calls[0][1]).toBe("[1]");
+    expect(calls[0][4]).toBeCloseTo(Math.PI);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Parts library
+// ---------------------------------------------------------------------------
+
+/** A lesson holds many parts, so one helper must stay light. */
+const MAXIMUM_TRIANGLES_AT_DEFAULT_PARAMS = 25_000;
+const MAXIMUM_TRIANGLES_AT_EXTREME_PARAMS = 60_000;
+
+function triangleCount(root: any): number {
+  let triangles = 0;
+  root.traverse((node: any) => {
+    if (!node.isMesh) return;
+    triangles += (node.geometry.index ? node.geometry.index.count : node.geometry.attributes.position.count) / 3;
+  });
+  return triangles;
+}
+
+function assertFiniteGeometry(root: any, label: string) {
+  root.traverse((node: any) => {
+    if (!node.isMesh && !node.isLineSegments) return;
+    for (const value of node.geometry.attributes.position.array) if (!Number.isFinite(value)) throw new Error(`${label}: non-finite vertex`);
+  });
+}
+
+function extremeParams(spec: any, side: "min" | "max"): Record<string, unknown> {
+  const params: Record<string, unknown> = {};
+  for (const [name, parameter] of Object.entries<any>(spec.params)) {
+    if (parameter.type === "number" || parameter.type === "int") params[name] = parameter[side];
+    else if (parameter.type === "bool") params[name] = side === "max";
+    else if (parameter.type === "enum") params[name] = parameter.values[side === "max" ? parameter.values.length - 1 : 0];
+    else if (parameter.type === "points") {
+      params[name] = side === "max"
+        ? Array.from({ length: parameter.max }, (_, index) => [Math.cos(index) * 6, Math.sin(index * 1.7) * 6, Math.sin(index) * 6])
+        : [[0, 0, 0], [0.01, 0, 0]];
+    }
+  }
+  return params;
+}
+
+const requiredHelpers = [
+  "gear", "bladeRing", "turbineDisc", "shaft", "bearing", "spring", "pistonCylinder", "crank", "valve", "pipe", "coil",
+  "compressor", "motor", "pump", "chainDrive", "beltDrive", "wheel",
+  "battery", "capacitor", "wire", "chip", "led", "magnet",
+  "tank", "chamber", "nozzle", "duct", "cabinet", "cell", "planet", "wave", "heart",
+];
+
+describe("parts library", () => {
+  const kindNames: string[] = Object.keys(LessonParts.kinds);
+
+  test("offers every family the lesson author is told about", () => {
+    for (const helper of requiredHelpers) expect(kindNames).toContain(helper);
+  });
+
+  test("the palette is the small locked set of roles", () => {
+    expect([...LessonParts.roles].sort()).toEqual(["accent", "body", "cold", "cut", "dark", "fluid", "glass", "hot", "metal", "organic", "shell"]);
+  });
+
+  for (const kindName of requiredHelpers) {
+    describe(kindName, () => {
+      const spec = LessonParts.kinds[kindName];
+
+      test("builds at default params, finite and sensibly sized, within the triangle budget", () => {
+        const part = LessonParts.build(kindName, {}, null);
+        expect(part.isObject3D).toBe(true);
+        const size = new THREE.Box3().setFromObject(part).getSize(new THREE.Vector3());
+        for (const axis of [size.x, size.y, size.z]) { expect(Number.isFinite(axis)).toBe(true); expect(axis).toBeGreaterThan(0.01); expect(axis).toBeLessThan(40); }
+        expect(triangleCount(part)).toBeGreaterThan(8);
+        expect(triangleCount(part)).toBeLessThanOrEqual(MAXIMUM_TRIANGLES_AT_DEFAULT_PARAMS);
+        assertFiniteGeometry(part, `${kindName} default`);
+      });
+
+      test("builds at the smallest and the largest params without throwing, within the extreme budget", () => {
+        for (const side of ["min", "max"] as const) {
+          const part = LessonParts.build(kindName, extremeParams(spec, side), null);
+          expect(triangleCount(part)).toBeLessThanOrEqual(MAXIMUM_TRIANGLES_AT_EXTREME_PARAMS);
+          assertFiniteGeometry(part, `${kindName} ${side}`);
+        }
+      });
+
+      test("clamps out-of-range and wrongly typed params instead of throwing, and ignores an unknown role", () => {
+        const wild: Record<string, unknown> = { unknownParam: 5 };
+        Object.keys(spec.params).forEach((name, index) => { wild[name] = index % 2 ? 1e9 : "not a number"; });
+        const part = LessonParts.build(kindName, wild, "no_such_role");
+        expect(triangleCount(part)).toBeLessThanOrEqual(MAXIMUM_TRIANGLES_AT_EXTREME_PARAMS);
+        assertFiniteGeometry(part, `${kindName} wild`);
+      });
+
+      test("exposes every declared anchor as a node inside the part", () => {
+        const part = LessonParts.build(kindName, {}, null);
+        expect(spec.anchors.length).toBeGreaterThan(0);
+        for (const anchorName of spec.anchors) {
+          const anchor = part.userData.anchors[anchorName];
+          expect(anchor, `${kindName} anchor ${anchorName}`).toBeDefined();
+          let ancestor = anchor, isInside = false;
+          while (ancestor) { if (ancestor === part) isInside = true; ancestor = ancestor.parent; }
+          expect(isInside).toBe(true);
+        }
+      });
+
+      test("uses only palette materials (no free colours)", () => {
+        const part = LessonParts.build(kindName, {}, null);
+        part.traverse((node: any) => {
+          if (node.isMesh) expect(LessonParts.isPaletteMaterial(node.material)).toBe(true);
+        });
+      });
+
+      test("every motion keeps the part finite for any phase", () => {
+        const part = LessonParts.build(kindName, {}, null);
+        for (const motion of ["spin", "oscillate", "pulse"]) {
+          for (const phase of [0, 1, 2.5, 100, -7]) {
+            LessonParts.applyMotion(part, motion, phase);
+            part.updateMatrixWorld(true);
+            const size = new THREE.Box3().setFromObject(part).getSize(new THREE.Vector3());
+            if (![size.x, size.y, size.z].every(Number.isFinite)) throw new Error(`${kindName} ${motion} ${phase}`);
+          }
+        }
+      });
+    });
+  }
+
+  test("clampParams clamps numbers, rounds ints, falls back on bad enums and bad paths, drops unknown names", () => {
+    const clamped = LessonParts.clampParams("gear", { teeth: 1000, radius: -5, thickness: "x", bore: 0.4, nope: 1 });
+    expect(clamped.teeth).toBe(LessonParts.kinds.gear.params.teeth.max);
+    expect(clamped.radius).toBe(LessonParts.kinds.gear.params.radius.min);
+    expect(clamped.thickness).toBe(LessonParts.kinds.gear.params.thickness.default);
+    expect(clamped.bore).toBe(0.4);
+    expect("nope" in clamped).toBe(false);
+    expect(LessonParts.clampParams("gear", { teeth: 7.6 }).teeth).toBe(8);
+    const path = LessonParts.clampParams("pipe", { path: [[0, 0, 0], [1e9, 0, 0], "bad", [1, 2]] }).path;
+    expect(path.length).toBeGreaterThanOrEqual(2);
+    for (const point of path) for (const value of point) expect(Math.abs(value)).toBeLessThanOrEqual(20);
+  });
+
+  test("an unknown kind builds nothing", () => {
+    expect(LessonParts.build("not_a_kind", {}, null)).toBeNull();
+  });
+
+  test("a role colours the main material and nothing else changes", () => {
+    const hotGear = LessonParts.build("gear", {}, "hot");
+    const colours = new Set<number>();
+    hotGear.traverse((node: any) => { if (node.isMesh) colours.add(node.material.color.getHex()); });
+    expect(colours.has(0xe05a1e)).toBe(true);
+  });
+
+  test("ghosting makes a part's materials see-through and clearing restores them", () => {
+    const part = LessonParts.build("tank", {}, null);
+    const materials: any[] = [];
+    part.traverse((node: any) => { if (node.isMesh) materials.push(node.material); });
+    const before = materials.map((material) => [material.opacity, material.transparent, material.depthWrite]);
+    LessonParts.applyGhost(part, 0.2);
+    for (const material of materials) { expect(material.transparent).toBe(true); expect(material.opacity).toBeLessThanOrEqual(0.2 + 1e-9); expect(material.depthWrite).toBe(false); }
+    LessonParts.clearGhost(part);
+    expect(materials.map((material) => [material.opacity, material.transparent, material.depthWrite])).toEqual(before);
+  });
+
+  test("ghosting leaves a nested part (its own partId) alone", () => {
+    const housing = LessonParts.build("cabinet", {}, null);
+    housing.userData.partId = "housing";
+    const inner = LessonParts.build("gear", {}, null);
+    inner.userData.partId = "inner";
+    housing.add(inner);
+    LessonParts.applyGhost(housing, 0.1);
+    inner.traverse((node: any) => { if (node.isMesh) expect(node.material.opacity).toBe(1); });
+  });
+
+  test("flow particles exist for every medium, stay bounded and update without throwing", () => {
+    expect(LessonParts.flowMedia).toEqual(["air", "liquid", "gas", "heat", "electric"]);
+    for (const medium of LessonParts.flowMedia) {
+      const flow = LessonParts.createFlow([[-2, 0, 0], [0, 0, 0], [0, 2, 0], [2, 2, 1]], medium);
+      expect(flow.group.isObject3D).toBe(true);
+      expect(flow.particleCount).toBeGreaterThanOrEqual(6);
+      expect(flow.particleCount).toBeLessThanOrEqual(60);
+      for (const time of [0, 16, 5000, 1e7]) flow.update(time);
+      flow.group.traverse((node: any) => { if (node.isMesh) for (const value of node.position.toArray()) expect(Number.isFinite(value)).toBe(true); });
+      flow.dispose();
+    }
+    const degenerate = LessonParts.createFlow([[0, 0, 0], [0, 0, 0]], "air");
+    degenerate.update(100);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Cutaways (three-bvh-csg) and the world's housing rule
+// ---------------------------------------------------------------------------
+
+function ownMeshCount(part: any): number {
+  let count = 0;
+  part.traverse((node: any) => { if (node.isMesh) count += 1; });
+  return count;
+}
+
+function triangleTotal(part: any): number { return triangleCount(part); }
+
+describe("cutaway", () => {
+  test("a wedge cut removes triangles from the housing and adds cap faces in the cut role", () => {
+    const part = LessonParts.build("tank", { radius: 1, height: 2 }, null);
+    part.updateMatrixWorld(true);
+    const before = triangleTotal(part);
+    const outcome = LessonParts.cutaway(part, { wedge: true });
+    expect(outcome.method).toBe("csg");
+    let sawCutRole = false;
+    part.traverse((node: any) => {
+      if (!node.isMesh) return;
+      for (const material of Array.isArray(node.material) ? node.material : [node.material]) if (material.userData.role === "cut") sawCutRole = true;
+    });
+    expect(sawCutRole).toBe(true);
+    expect(triangleTotal(part)).not.toBe(before);
+    assertFiniteGeometry(part, "tank cutaway");
+    expect(part.userData.isCutAway).toBe(true);
+  });
+
+  test("a wedge removes the part's volume in the quarter facing the viewer: no vertex of the housing is left there", () => {
+    const part = LessonParts.build("tank", { radius: 1, height: 2, axis: "y" }, null);
+    part.updateMatrixWorld(true);
+    LessonParts.cutaway(part, { wedge: true, viewDirection: [0, 0, 1] });
+    // Facing +z: the removed quarter is x>0,z>0 or a rotation of it that contains +z; the +z axis point of the wall must be gone.
+    let nearViewer = 0;
+    part.traverse((node: any) => {
+      if (!node.isMesh) return;
+      const positions = node.geometry.attributes.position;
+      for (let index = 0; index < positions.count; index += 1) {
+        const x = positions.getX(index), z = positions.getZ(index);
+        if (Math.hypot(x, z) > 0.9 && Math.abs(x) < 0.12 && z > 0.9) nearViewer += 1;
+      }
+    });
+    expect(nearViewer).toBe(0);
+  });
+
+  test("a plane cut removes the named side", () => {
+    const part = LessonParts.build("chamber", {}, null);
+    part.updateMatrixWorld(true);
+    const outcome = LessonParts.cutaway(part, { plane: "+x" });
+    expect(outcome.method).toBe("csg");
+    const box = new THREE.Box3().setFromObject(part);
+    expect(box.max.x).toBeLessThan(0.15);
+  });
+
+  test("when CSG cannot cut it, the housing falls back to ghost glass and says so", () => {
+    const part = LessonParts.build("tank", {}, null);
+    part.updateMatrixWorld(true);
+    const original = THREE.Evaluator.prototype.evaluate;
+    THREE.Evaluator.prototype.evaluate = () => { throw new Error("boom"); };
+    try {
+      const outcome = LessonParts.cutaway(part, { wedge: true });
+      expect(outcome.method).toBe("ghost");
+      part.traverse((node: any) => { if (node.isMesh) expect(node.material.opacity).toBeLessThanOrEqual(0.3); });
+    } finally { THREE.Evaluator.prototype.evaluate = original; }
+  });
+
+  test("subtract(a, b) cuts b out of a and returns a mesh part", () => {
+    const outer = LessonParts.primitive("box", [2, 2, 2], null);
+    const hole = LessonParts.primitive("cylinder", [0.5, 3], null);
+    const result = LessonParts.subtract(outer, hole);
+    expect(result.userData.mesh.isMesh).toBe(true);
+    expect(result.userData.mesh.geometry.attributes.position.count).toBeGreaterThan(24);
+    assertFiniteGeometry(result, "subtract");
+  });
+});
+
+describe("world", () => {
+  function newWorld() { return LessonParts.createWorld(new THREE.Scene()); }
+
+  test("a housing that fully encloses another part is cut away by default; the enclosed part is not", () => {
+    const world = newWorld();
+    const housing = LessonParts.primitive("box", [4, 3, 3], null);
+    world.register(housing);
+    expect(world.checkHousings()).toEqual([]); // nothing inside yet
+    const gearInside = LessonParts.build("gear", { radius: 0.6 }, null);
+    gearInside.position.set(0, 0, 0);
+    world.register(gearInside);
+    const cut = world.checkHousings();
+    expect(cut).toEqual([housing]);
+    expect(housing.userData.isCutAway).toBe(true);
+    expect(gearInside.userData.isCutAway).toBeFalsy();
+    expect(world.checkHousings()).toEqual([]); // once
+  });
+
+  test("a part that only sits on another (a chip on a board) does not count as enclosed", () => {
+    const world = newWorld();
+    const board = LessonParts.build("chip", {}, null);
+    world.register(board);
+    const small = LessonParts.primitive("box", [0.3, 0.3, 0.3], null);
+    small.position.set(0, new THREE.Box3().setFromObject(board).max.y + 0.15, 0);
+    world.register(small);
+    expect(world.checkHousings()).toEqual([]);
+  });
+
+  test("an explicit housing() mark cuts it right away even with nothing inside", () => {
+    const world = newWorld();
+    const shell = LessonParts.primitive("cylinder", [1, 2], null);
+    world.register(shell, { housing: true });
+    expect(shell.userData.isCutAway).toBe(true);
+  });
+
+  test("solid: true keeps an enclosing part whole", () => {
+    const world = newWorld();
+    const block = LessonParts.primitive("box", [4, 4, 4], null);
+    world.register(block, { solid: true });
+    const small = LessonParts.primitive("sphere", [0.5], null);
+    world.register(small);
+    expect(world.checkHousings()).toEqual([]);
+    expect(block.userData.isCutAway).toBeFalsy();
+  });
+
+  test("library parts with their own housing (a compressor, a motor) are cut open when registered", () => {
+    const world = newWorld();
+    for (const kind of ["compressor", "motor", "pistonCylinder", "pump"]) {
+      const part = LessonParts.build(kind, {}, null);
+      world.register(part);
+      expect(part.userData.isCutAway, kind).toBe(true);
+    }
+  });
+
+  test("moving parts the model gave no motion get a gentle default; an explicit animate wins", () => {
+    const world = newWorld();
+    const spinning = LessonParts.build("gear", {}, null);
+    world.register(spinning);
+    expect(world.motionOf(spinning).motion).toBe("spin");
+    const stillByDefault = LessonParts.build("chamber", {}, null);
+    world.register(stillByDefault);
+    expect(world.motionOf(stillByDefault)).toBeNull();
+    world.animate(spinning, "pulse", { speed: 2 });
+    expect(world.motionOf(spinning).motion).toBe("pulse");
+    expect(world.motionOf(spinning).speed).toBe(2);
+    world.update(1234);
+    world.update(99999);
+  });
+
+  test("registering past the part limit throws, so a runaway loop cannot flood the scene", () => {
+    const world = newWorld();
+    expect(() => { for (let index = 0; index < 400; index += 1) world.register(LessonParts.primitive("sphere", [0.1], null)); }).toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The author prompt (Swift) must list exactly what the page offers
+// ---------------------------------------------------------------------------
+
+describe("author prompt matches the library", () => {
+  const authorSource = readFileSync(join(lessonsDirectory, "LiveLessonAuthor.swift"), "utf8");
+  const promptStart = authorSource.indexOf('static let systemPrompt = """');
+  const promptText = authorSource.slice(promptStart);
+  const described = LessonParts.describe();
+
+  test("every library part is listed with its anchors", () => {
+    for (const [kindName, kind] of Object.entries(described.kinds) as [string, any][]) {
+      const promptLine = promptText.split("\n").find((line) => line.trimStart().startsWith(kindName + "({"));
+      expect(promptLine, `prompt line for ${kindName}`).toBeDefined();
+      for (const anchorName of kind.anchors) expect(promptLine, `${kindName} anchor ${anchorName}`).toContain(anchorName);
+    }
+  });
+
+  test("every palette role the model may pick is named", () => {
+    for (const roleName of ["shell", "body", "metal", "dark", "hot", "cold", "fluid", "accent", "organic", "glass"]) expect(promptText).toContain(roleName);
+  });
+
+  test("the prompt stays under about 4k tokens", () => {
+    expect(promptText.length / 3.6).toBeLessThan(4000);
+  });
+});

@@ -254,11 +254,18 @@ describe("live lesson page", () => {
     expect(liveHtmlText).not.toMatch(/<link[^>]+href=/);
   });
 
-  test("the runtime has no network or dynamic code path", () => {
+  test("the runtime has no network path, and runs model code through exactly one sandbox compile", () => {
     // The SVG namespace string is an XML namespace, not a request.
     const scriptWithoutXmlNamespaces = liveScriptText.replace(/http:\/\/www\.w3\.org\/\d+\/\w+/g, "");
-    for (const forbidden of [/\bfetch\s*\(/, /XMLHttpRequest/, /WebSocket/, /EventSource/, /sendBeacon/, /\bimport\s*\(/, /\beval\s*\(/, /new Function/, /https?:\/\//]) {
+    // Names inside the sandbox block-list (strings such as "XMLHttpRequest") are not uses; calls and constructions are.
+    for (const forbidden of [/\bfetch\s*\(/, /new\s+XMLHttpRequest/, /new\s+WebSocket/, /new\s+EventSource/, /sendBeacon\s*\(/, /\bimport\s*\(/, /\beval\s*\(/, /\bnew Function\b/, /https?:\/\//]) {
       expect(scriptWithoutXmlNamespaces).not.toMatch(forbidden);
+    }
+    // The one place model code is compiled: the sandbox, through the captured native Function.
+    expect(liveScriptText.match(/new NativeFunction\(/g)?.length).toBe(1);
+    // The sandbox blocks the network and dynamic-code globals by shadowing them.
+    for (const blockedName of ["fetch", "XMLHttpRequest", "WebSocket", "eval", "Function", "importScripts"]) {
+      expect(liveScriptText).toContain(`"${blockedName}"`);
     }
   });
 
@@ -273,13 +280,16 @@ describe("live lesson page", () => {
     expect(liveHtmlText).toMatch(/id="sd-callout-svg"/);
   });
 
-  test("handles exactly the locked op set, and nothing runs before the voice reaches a beat", () => {
-    for (const operationName of ["part", "label", "flow", "highlight", "camera"]) {
-      expect(liveScriptText).toContain(`"${operationName}"`);
+  test("runs model statements one at a time, holds those after a say() until the voice reaches the beat", () => {
+    expect(liveScriptText).toMatch(/window\.LessonScanner/);
+    expect(liveScriptText).toMatch(/window\.LessonSandbox/);
+    expect(liveScriptText).toMatch(/window\.__live = \{/);
+    for (const messageType of ["liveBeat", "livePhoto", "liveFinished"]) {
+      expect(liveScriptText).toContain(`"${messageType}"`);
     }
-    // addBeat only stores; the ops run in seekStep.
-    const addBeatBody = liveScriptText.slice(liveScriptText.indexOf("function addBeat"), liveScriptText.indexOf("// ---- Applying a beat"));
-    expect(addBeatBody).not.toMatch(/addPart|scene\.add/);
+    // A statement is held (queued on its beat) until seekStep reaches that beat.
+    expect(liveScriptText).toMatch(/function seekStep/);
+    expect(liveScriptText).toMatch(/statements\.push/);
   });
 
   test("the scene stays transparent and a part cannot be placed by a model-controlled string", () => {
@@ -304,6 +314,12 @@ describe("live lesson page", () => {
     expect(notices).toMatch(/three\.js/);
     expect(notices).toMatch(/0\.187\.0/);
     expect(notices).toMatch(/Copyright © 2010-2026 three\.js authors/);
+    expect(notices).toMatch(/three-bvh-csg/);
+    expect(notices).toMatch(/0\.0\.19/);
+    expect(notices).toMatch(/three-mesh-bvh/);
+    expect(notices).toMatch(/0\.10\.1/);
+    expect(notices).toMatch(/Copyright \(c\) 2022 Garrett Johnson/);
+    expect(threeBundleText.slice(0, 600)).toMatch(/three-bvh-csg 0\.0\.19/);
   });
 });
 

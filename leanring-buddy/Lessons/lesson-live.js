@@ -1,40 +1,2117 @@
 // lesson-live.js
 //
-// The generic runtime for live lessons (L2). The model streams "beats"; the
-// app validates them and calls window.__live.addBeat(beat) for each. Nothing
-// happens on screen until the narrator reaches that beat: the app calls
-// window.__studio.seekStep(k) about 120 ms before the voice starts, and the
-// beat's ops run then (so the picture is synced to the words).
+// Live lessons (L2): the runtime for a lesson the model writes as it goes.
+// The model streams a small JavaScript program: say("...") lines (what the
+// voice says) interleaved with scene code (helpers such as gear(), tube(),
+// label()). The app forwards the text deltas to window.__live.feed(); this file
+//   1. scans the stream into complete top-level statements (LessonScanner),
+//   2. runs each one, in order, inside a sandbox (LessonSandbox), one
+//      try/catch per statement: a failing statement is skipped and logged,
+//   3. turns say() into a beat for the narrator (the app is told through the
+//      bridge), and runs the statements that follow a say() when the narrator
+//      reaches that beat (window.__studio.seekStep) or at once if it already did,
+//   4. builds the scene from a parts library (LessonParts) that every topic
+//      shares, so everything has the same locked look (palette roles, edge
+//      lines, studio light), with housings cut open by default (three-bvh-csg).
 //
 // It exposes the same small surface as Visualize's director, so the app's
 // bridge script, narrator and hologram script treat it like any other lesson:
 //   window.__studio = { steps, currentStep, variant, pause(), seekStep(k) }
 //   canvas#studio-canvas.__studioStage = { scene, camera, renderer, controls }
-// and renders part labels with the same DOM the director uses (.sd-callouts,
-// .sd-callout-chip, #sd-callout-svg with line/halo/dot per label), so
-// lesson-hologram.js styles and reveals them. The page never touches the network.
+// and renders part labels with the director's DOM (.sd-callouts,
+// .sd-callout-chip, #sd-callout-svg), so lesson-hologram.js styles and reveals
+// them. The page never touches the network.
 //
-// Ops (validated by the app before they get here, see LessonBeatValidator):
-//   part{id, shape, size, position, rotation, color, parent?}
-//   label{partId, text}   flow{from, to}   highlight{partId}
-//   camera{position, target}   photo{query}  (photo is handled by the app)
+// The first three sections (scanner, sandbox, parts library) have no DOM and
+// load in bun for the logic tests (tools/logic-tests/lessons-scene).
 
+// ===========================================================================
+// 1. Statement scanner
+//
+// Feed text in any chunking; get back each complete top-level statement as it
+// closes. Understands strings, template literals (with nested ${}), comments,
+// nested brackets, block statements (for/if/try/function ... closing brace,
+// held back one token so an `else` is not cut off) and markdown fences.
+// Regex literals are not understood; the author prompt says not to use them.
+// ===========================================================================
+(function (global) {
+  "use strict";
+
+  var CONTINUATIONS = { "if": ["else"], "try": ["catch", "finally"], "do": ["while"] };
+  var BLOCK_START = /^(?:async\s+)?(?:function|class|for|while|if|switch|try|do)\b|^\{/;
+
+  function create() {
+    var statement = "";
+    var stack = [];            // "(", "[", "{", "`" (template text), "${" (code inside a template)
+    var mode = "code";         // code | single | double | line | block | fence
+    var escaped = false;
+    var dollarPending = false; // in template text, the last char was "$"
+    var slashPending = false;  // in code, the last char was "/" (maybe a comment)
+    var starPending = false;   // in a block comment, the last char was "*"
+    var awaiting = false;      // a block statement just closed: waiting for the next token
+    var lookahead = "";
+    var fenceProbe = "";
+    var output = [];
+
+    function topOfStack() { return stack.length ? stack[stack.length - 1] : ""; }
+
+    function emit() {
+      var text = statement.trim();
+      statement = ""; stack = []; mode = "code"; escaped = false; dollarPending = false; slashPending = false; starPending = false; awaiting = false;
+      if (text && text !== ";") { output.push(text); }
+    }
+
+    function startsBlock() { return BLOCK_START.test(statement.replace(/^(\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)+/, "")); }
+
+    function firstKeyword() {
+      var match = /^(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*([A-Za-z]+)/.exec(statement);
+      return match ? match[1] : "";
+    }
+
+    // Decide what a closed block statement does with the next token.
+    function resolveLookahead(isFinal) {
+      var allowed = CONTINUATIONS[firstKeyword()] || [];
+      var couldStillMatch = false;
+      for (var index = 0; index < allowed.length; index += 1) {
+        var word = allowed[index];
+        if (lookahead.length > word.length && lookahead.indexOf(word) === 0 && !/[\w$]/.test(lookahead.charAt(word.length))) {
+          return "continue";
+        }
+        if (word.indexOf(lookahead) === 0 || (lookahead.indexOf(word) === 0 && lookahead.length === word.length)) { couldStillMatch = true; }
+      }
+      if (couldStillMatch && !isFinal) { return "wait"; }
+      return "end";
+    }
+
+    function replay(text) { for (var index = 0; index < text.length; index += 1) { consume(text.charAt(index)); } }
+
+    function consume(character) {
+      if (awaiting) {
+        if (lookahead === "" && /\s/.test(character)) { statement += character; return; }
+        lookahead += character;
+        var decision = resolveLookahead(false);
+        if (decision === "wait") { return; }
+        var pending = lookahead;
+        lookahead = ""; awaiting = false;
+        if (decision === "end") { emit(); }
+        replay(pending);
+        return;
+      }
+
+      if (mode === "fence") { if (character === "\n") { mode = "code"; } return; }
+      if (mode === "line") { statement += character; if (character === "\n") { mode = "code"; } return; }
+      if (mode === "block") {
+        statement += character;
+        if (starPending && character === "/") { mode = "code"; starPending = false; } else { starPending = character === "*"; }
+        return;
+      }
+      if (mode === "single" || mode === "double") {
+        statement += character;
+        if (escaped) { escaped = false; }
+        else if (character === "\\") { escaped = true; }
+        else if ((mode === "single" && character === "'") || (mode === "double" && character === '"')) { mode = "code"; }
+        return;
+      }
+
+      if (topOfStack() === "`") {
+        statement += character;
+        if (escaped) { escaped = false; dollarPending = false; return; }
+        if (character === "\\") { escaped = true; return; }
+        if (character === "`") { stack.pop(); dollarPending = false; return; }
+        if (dollarPending && character === "{") { stack.push("${"); dollarPending = false; return; }
+        dollarPending = character === "$";
+        return;
+      }
+
+      // Code. A line that is only ``` (a markdown fence) is dropped.
+      if (character === "`" && stack.length === 0 && statement.trim() === "") {
+        fenceProbe += character;
+        if (fenceProbe === "```") { fenceProbe = ""; statement = ""; mode = "fence"; }
+        return;
+      }
+      if (fenceProbe) { var probed = fenceProbe; fenceProbe = ""; replayCode(probed); }
+
+      consumeCode(character);
+    }
+
+    // The backticks of a probe that turned out not to be a fence: a template literal start.
+    function replayCode(text) { for (var index = 0; index < text.length; index += 1) { consumeCode(text.charAt(index)); } }
+
+    function consumeCode(character) {
+      if (slashPending) {
+        slashPending = false;
+        if (character === "/") { statement += character; mode = "line"; return; }
+        if (character === "*") { statement += character; mode = "block"; starPending = false; return; }
+      }
+      if (statement === "" && /\s/.test(character)) { return; }
+      statement += character;
+      if (character === "'") { mode = "single"; }
+      else if (character === '"') { mode = "double"; }
+      else if (character === "`") { stack.push("`"); }
+      else if (character === "/") { slashPending = true; }
+      else if (character === "(" || character === "[" || character === "{") { stack.push(character); }
+      else if (character === ")" || character === "]") { if (stack.length && topOfStack() !== "${") { stack.pop(); } }
+      else if (character === "}") {
+        if (stack.length) { stack.pop(); }
+        if (stack.length === 0 && startsBlock()) { awaiting = true; lookahead = ""; }
+      }
+      else if (character === ";" && stack.length === 0) { emit(); }
+    }
+
+    function push(chunk) {
+      output = [];
+      for (var index = 0; index < chunk.length; index += 1) { consume(chunk.charAt(index)); }
+      return output;
+    }
+
+    function finish() {
+      output = [];
+      if (awaiting) { var pending = lookahead; lookahead = ""; awaiting = false; emit(); replay(pending); }
+      if (fenceProbe) { var probe = fenceProbe; fenceProbe = ""; replayCode(probe); }
+      if (mode !== "fence") { emit(); }
+      return output;
+    }
+
+    return { push: push, finish: finish };
+  }
+
+  global.LessonScanner = { create: create };
+})(typeof window !== "undefined" ? window : globalThis);
+
+// ===========================================================================
+// 2. Sandbox
+//
+// Model code runs strict, as the body of a function whose parameters are the
+// helper API, the variables earlier statements declared, and an undefined for
+// every dangerous global (network, DOM, storage, timers, the global object,
+// Function, eval). Declarations are rewritten to assignments so variables
+// persist between statements. The code-constructors that could rebuild
+// Function (Function.prototype.constructor and the async/generator
+// equivalents) are disarmed, and the global eval is removed. The network is
+// also blocked by the web view's content rules, so this is defence in depth.
+// ===========================================================================
+(function (global) {
+  "use strict";
+
+  var NativeFunction = Function;
+
+  var BLOCKED_GLOBALS = [
+    "fetch", "XMLHttpRequest", "WebSocket", "EventSource", "Worker", "SharedWorker", "ServiceWorker", "BroadcastChannel", "MessageChannel",
+    "document", "window", "self", "globalThis", "top", "parent", "frames", "opener", "location", "history", "navigator", "open", "close", "alert",
+    "localStorage", "sessionStorage", "indexedDB", "caches", "webkit", "postMessage", "importScripts",
+    "setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "requestAnimationFrame", "cancelAnimationFrame", "queueMicrotask",
+    "Function", "Reflect", "Proxy", "WebAssembly", "Blob", "URL", "FileReader", "Image", "Audio", "Notification", "XMLSerializer", "DOMParser",
+    "performance", "crypto", "require", "process", "Bun",
+    "THREE", "LessonScanner", "LessonSandbox", "LessonParts", "__live", "__studio"
+  ];
+  var ENDLESS_LOOP = /\bwhile\s*\(\s*(?:true|1)\s*\)|\bfor\s*\(\s*;\s*;\s*\)/;
+  var IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
+  var disarmed = false;
+
+  function disarmCodeConstructors() {
+    if (disarmed) { return; }
+    disarmed = true;
+    var prototypes = [
+      NativeFunction.prototype,
+      Object.getPrototypeOf(async function () {}),
+      Object.getPrototypeOf(function* () {}),
+      Object.getPrototypeOf(async function* () {})
+    ];
+    prototypes.forEach(function (prototype) {
+      try { Object.defineProperty(prototype, "constructor", { value: undefined, configurable: true, writable: true }); } catch (ignored) { /* keep going */ }
+    });
+    try { Object.defineProperty(global, "eval", { value: undefined, configurable: true, writable: true }); } catch (ignored) { /* keep going */ }
+  }
+
+  // Splits text at top-level occurrences of `separator`, ignoring brackets, strings and templates.
+  function splitTopLevel(text, separator) {
+    var pieces = [], depth = 0, current = "", quote = "", index = 0, templateDepth = [];
+    for (; index < text.length; index += 1) {
+      var character = text.charAt(index);
+      if (quote) {
+        current += character;
+        if (character === "\\") { index += 1; current += text.charAt(index); }
+        else if (character === quote) { quote = ""; }
+        continue;
+      }
+      if (character === "'" || character === '"' || character === "`") { quote = character; current += character; continue; }
+      if (character === "(" || character === "[" || character === "{") { depth += 1; }
+      else if (character === ")" || character === "]" || character === "}") { depth -= 1; }
+      if (character === separator && depth === 0) { pieces.push(current); current = ""; continue; }
+      current += character;
+    }
+    pieces.push(current);
+    return pieces;
+  }
+
+  function topLevelIndexOf(text, target) {
+    var pieces = splitTopLevel(text, target);
+    return pieces.length > 1 ? pieces[0].length : -1;
+  }
+
+  // Names bound by a declaration head: x, [a, b], { c, d: e, f = 1, ...g }.
+  function namesInHead(head) {
+    var trimmed = head.trim();
+    if (IDENTIFIER.test(trimmed)) { return [trimmed]; }
+    var open = trimmed.charAt(0);
+    if (open !== "[" && open !== "{") { return []; }
+    var names = [];
+    splitTopLevel(trimmed.slice(1, -1), ",").forEach(function (element) {
+      var part = element.trim().replace(/^\.\.\./, "");
+      if (!part) { return; }
+      if (open === "{" && topLevelIndexOf(part, ":") >= 0) { part = part.slice(topLevelIndexOf(part, ":") + 1).trim(); }
+      var assignment = topLevelIndexOf(part, "=");
+      if (assignment >= 0) { part = part.slice(0, assignment).trim(); }
+      namesInHead(part).forEach(function (name) { names.push(name); });
+    });
+    return names;
+  }
+
+  function stripLeadingComments(code) { return code.replace(/^(\s|\/\/[^\n]*\n?|\/\*[\s\S]*?\*\/)+/, ""); }
+
+  // Rewrites `const a = 1, [b] = x;` into `a = 1, [b] = x` (the names are parameters of the
+  // statement's function) and reports every name the statement declares.
+  function rewriteDeclaration(statement) {
+    var code = stripLeadingComments(statement);
+    var declaredNames = [];
+    var functionMatch = /^(?:async\s+)?(?:function\*?|class)\s+([A-Za-z_$][\w$]*)/.exec(code);
+    if (functionMatch) { return { code: code, declaredNames: [functionMatch[1]] }; }
+    var keywordMatch = /^(?:const|let|var)\s+/.exec(code);
+    if (!keywordMatch) { return { code: code, declaredNames: declaredNames }; }
+    var body = code.slice(keywordMatch[0].length).replace(/;\s*$/, "");
+    var rewritten = splitTopLevel(body, ",").map(function (declarator) {
+      var assignment = topLevelIndexOf(declarator, "=");
+      var head = assignment >= 0 ? declarator.slice(0, assignment) : declarator;
+      namesInHead(head).forEach(function (name) { declaredNames.push(name); });
+      if (assignment < 0) { return head.trim() + " = undefined"; }
+      return head.trim().charAt(0) === "{" ? "(" + declarator.trim() + ")" : declarator.trim();
+    });
+    return { code: rewritten.join(", ") + ";", declaredNames: declaredNames };
+  }
+
+  function create(options) {
+    disarmCodeConstructors();
+    var api = options && options.api ? options.api : {};
+    var variables = {};
+    var variableNames = [];
+
+    function run(statement) {
+      try {
+        if (ENDLESS_LOOP.test(statement)) { throw new Error("endless loops are not allowed"); }
+        var rewritten = rewriteDeclaration(statement);
+        rewritten.declaredNames.forEach(function (name) { if (!Object.prototype.hasOwnProperty.call(variables, name)) { variables[name] = Object.prototype.hasOwnProperty.call(api, name) ? api[name] : undefined; variableNames.push(name); } });
+        var parameterNames = [], parameterValues = [], seen = {};
+        function addParameter(name, value) {
+          if (seen[name] || name === "eval" || name === "arguments" || !IDENTIFIER.test(name)) { return; }
+          seen[name] = true; parameterNames.push(name); parameterValues.push(value);
+        }
+        variableNames.forEach(function (name) { addParameter(name, variables[name]); });
+        Object.keys(api).forEach(function (name) { addParameter(name, api[name]); });
+        BLOCKED_GLOBALS.forEach(function (name) { addParameter(name, undefined); });
+        var writeBack = variableNames.filter(function (name) { return seen[name]; });
+        var body = '"use strict";\n' + rewritten.code + "\n;return [" + writeBack.join(", ") + "];";
+        var compiled = new NativeFunction(parameterNames.join(","), body);
+        var finalValues = compiled.apply(undefined, parameterValues);
+        writeBack.forEach(function (name, index) { variables[name] = finalValues[index]; });
+        return { ok: true };
+      } catch (error) {
+        return { ok: false, error: String(error && error.message ? error.message : error) };
+      }
+    }
+
+    return { run: run, variable: function (name) { return variables[name]; } };
+  }
+
+  global.LessonSandbox = { create: create, blockedGlobals: BLOCKED_GLOBALS };
+})(typeof window !== "undefined" ? window : globalThis);
+
+// ===========================================================================
+// 3. Parts library
+//
+// Parametric, procedurally built parts (gear, bladeRing, piston ...), plus
+// primitives (box, lathe, extrude, tube, sweep, surface). Each part is a
+// THREE.Group with sensible defaults, clamped params, NAMED ANCHORS (nodes
+// inside the group that labels attach to: part.anchor("hub")), and materials
+// from one locked palette of ROLES ported from Visualize Engine A: matte clay
+// tones, satin metal, and a few accents, with thin edge lines. The model picks
+// roles, never colours.
+//
+// Everything is modelled around the local Y axis, centred on the origin, in
+// scene units where a default part is 1 to 3 units across. Axial kinds take an
+// `axis` param (x|y|z) that turns that axis. No DOM here: it loads in bun.
+// ===========================================================================
+(function (global) {
+  "use strict";
+  var THREE = global.THREE;
+  if (!THREE) { return; }
+
+  var TAU = Math.PI * 2;
+  var HALF_PI = Math.PI / 2;
+  var COORDINATE_LIMIT = 20;
+  var MAXIMUM_PARTS = 140;
+  var MAXIMUM_TOTAL_TRIANGLES = 600000;
+
+  // ---- Locked palette (Visualize Engine A: clay tones + accents) -----------------
+
+  var ROLES = {
+    shell: { color: 0xf1f0ea, roughness: 0.78, metalness: 0.06 },
+    body: { color: 0xd6d4cc, roughness: 0.78, metalness: 0.06 },
+    metal: { color: 0x9b9991, roughness: 0.46, metalness: 0.34 },
+    dark: { color: 0x4b4e54, roughness: 0.56, metalness: 0.22 },
+    hot: { color: 0xe05a1e, roughness: 0.58, metalness: 0.08, emissive: 0xe05a1e, emissiveIntensity: 0.22 },
+    cold: { color: 0x2563eb, roughness: 0.55, metalness: 0.08, emissive: 0x2563eb, emissiveIntensity: 0.12 },
+    fluid: { color: 0x0d9488, roughness: 0.4, metalness: 0.05, emissive: 0x0d9488, emissiveIntensity: 0.12 },
+    accent: { color: 0xd69624, roughness: 0.5, metalness: 0.3 },
+    organic: { color: 0xd8665c, roughness: 0.62, metalness: 0.02 },
+    glass: { color: 0xdce8ff, roughness: 0.08, metalness: 0.0, opacity: 0.22, transparent: true, depthWrite: false },
+    cut: { color: 0xe9c46a, roughness: 0.7, metalness: 0.04, emissive: 0xb07a20, emissiveIntensity: 0.15 }
+  };
+  var ROLE_NAMES = Object.keys(ROLES);
+  var EDGE_COLOR = 0x2d3036;
+  var EDGE_OPACITY = 0.22;
+
+  function makeMaterial(role) {
+    var spec = ROLES[role] || ROLES.metal;
+    var options = {};
+    Object.keys(spec).forEach(function (key) { options[key] = spec[key]; });
+    options.polygonOffset = true; options.polygonOffsetFactor = 1; options.polygonOffsetUnits = 1;
+    var material = new THREE.MeshStandardMaterial(options);
+    material.userData.role = ROLES[role] ? role : "metal";
+    return material;
+  }
+
+  function isPaletteMaterial(material) {
+    var list = Array.isArray(material) ? material : [material];
+    return list.every(function (entry) { return entry && entry.userData && ROLES[entry.userData.role] !== undefined; });
+  }
+
+  // ---- Param specs -----------------------------------------------------------------
+
+  function number(defaultValue, min, max) { return { type: "number", default: defaultValue, min: min, max: max }; }
+  function integer(defaultValue, min, max) { return { type: "int", default: defaultValue, min: min, max: max }; }
+  function flag(defaultValue) { return { type: "bool", default: defaultValue }; }
+  function choice(defaultValue, values) { return { type: "enum", default: defaultValue, values: values }; }
+  function points(defaultPoints, min, max) { return { type: "points", default: defaultPoints, min: min, max: max }; }
+
+  function clampNumber(value, min, max) { return Math.min(max, Math.max(min, value)); }
+
+  function cleanPoint(candidate) {
+    if (!Array.isArray(candidate) || candidate.length < 3) { return null; }
+    var cleaned = [];
+    for (var index = 0; index < 3; index += 1) {
+      if (typeof candidate[index] !== "number" || !isFinite(candidate[index])) { return null; }
+      cleaned.push(clampNumber(candidate[index], -COORDINATE_LIMIT, COORDINATE_LIMIT));
+    }
+    return cleaned;
+  }
+
+  var kinds = {};
+
+  function clampParams(kind, raw) {
+    var spec = kinds[kind];
+    var source = raw && typeof raw === "object" ? raw : {};
+    var clamped = {};
+    Object.keys(spec.params).forEach(function (name) {
+      var parameter = spec.params[name];
+      var value = source[name];
+      if (parameter.type === "number") {
+        clamped[name] = typeof value === "number" && isFinite(value) ? clampNumber(value, parameter.min, parameter.max) : parameter.default;
+      } else if (parameter.type === "int") {
+        clamped[name] = typeof value === "number" && isFinite(value) ? Math.round(clampNumber(value, parameter.min, parameter.max)) : parameter.default;
+      } else if (parameter.type === "bool") {
+        clamped[name] = typeof value === "boolean" ? value : parameter.default;
+      } else if (parameter.type === "enum") {
+        clamped[name] = parameter.values.indexOf(value) >= 0 ? value : parameter.default;
+      } else if (parameter.type === "points") {
+        var cleaned = [];
+        if (Array.isArray(value)) { value.forEach(function (candidate) { var point = cleanPoint(candidate); if (point) { cleaned.push(point); } }); }
+        cleaned = cleaned.slice(0, parameter.max);
+        clamped[name] = cleaned.length >= parameter.min ? cleaned : parameter.default.map(function (point) { return point.slice(); });
+      }
+    });
+    return clamped;
+  }
+
+  // ---- Geometry helpers --------------------------------------------------------------
+
+  function place(object, x, y, z) { object.position.set(x, y, z); return object; }
+
+  function cylinderMesh(radiusTop, radiusBottom, height, material, segments) {
+    return new THREE.Mesh(new THREE.CylinderGeometry(radiusTop, radiusBottom, height, segments || 32), material);
+  }
+  function boxMesh(width, height, depth, material) { return new THREE.Mesh(new THREE.BoxGeometry(width, height, depth), material); }
+  function sphereMesh(radius, material, widthSegments, heightSegments) {
+    return new THREE.Mesh(new THREE.SphereGeometry(radius, widthSegments || 24, heightSegments || 16), material);
+  }
+  function latheMesh(profile, material, segments) {
+    material.side = THREE.DoubleSide;
+    return new THREE.Mesh(new THREE.LatheGeometry(profile.map(function (pair) { return new THREE.Vector2(pair[0], pair[1]); }), segments || 40), material);
+  }
+  // A ring with a hole, as a closed lathe profile.
+  function ringProfile(innerRadius, outerRadius, halfHeight) {
+    return [[innerRadius, -halfHeight], [outerRadius, -halfHeight], [outerRadius, halfHeight], [innerRadius, halfHeight], [innerRadius, -halfHeight]];
+  }
+  // Quarter-ellipse points from (radius, baseY) to the pole (0, baseY + direction * domeHeight).
+  function domeProfile(radius, baseY, domeHeight, direction, steps) {
+    var result = [];
+    for (var step = 0; step <= steps; step += 1) {
+      var angle = (step / steps) * HALF_PI;
+      result.push([radius * Math.cos(angle), baseY + direction * domeHeight * Math.sin(angle)]);
+    }
+    return result;
+  }
+  // Closed wall profile (a shell with thickness) for a vessel of the given outer profile.
+  function shellProfile(outer, inner) { return outer.concat(inner.slice().reverse()).concat([outer[0]]); }
+
+  // ---- Paths: cleaned polylines, rounded corners, sampling ---------------------------
+
+  function vectorsFrom(rawPoints) {
+    var vectors = [];
+    rawPoints.forEach(function (point) {
+      var vector = new THREE.Vector3(point[0], point[1], point[2]);
+      if (!vectors.length || vector.distanceTo(vectors[vectors.length - 1]) > 1e-3) { vectors.push(vector); }
+    });
+    if (vectors.length < 2) {
+      var start = vectors[0] || new THREE.Vector3();
+      vectors = [start, start.clone().add(new THREE.Vector3(1, 0, 0))];
+    }
+    return vectors;
+  }
+
+  function roundedPath(vectors, cornerRadius) {
+    var path = new THREE.CurvePath();
+    var previousEnd = vectors[0].clone();
+    for (var index = 1; index < vectors.length - 1; index += 1) {
+      var incoming = new THREE.Vector3().subVectors(vectors[index], vectors[index - 1]);
+      var outgoing = new THREE.Vector3().subVectors(vectors[index + 1], vectors[index]);
+      var radius = Math.min(cornerRadius, incoming.length() / 2, outgoing.length() / 2);
+      var entry = vectors[index].clone().addScaledVector(incoming.normalize(), -radius);
+      var exit = vectors[index].clone().addScaledVector(outgoing.normalize(), radius);
+      if (entry.distanceTo(previousEnd) > 1e-4) { path.add(new THREE.LineCurve3(previousEnd, entry)); }
+      if (entry.distanceTo(exit) > 1e-4) { path.add(new THREE.QuadraticBezierCurve3(entry, vectors[index].clone(), exit)); }
+      previousEnd = exit;
+    }
+    var last = vectors[vectors.length - 1];
+    if (previousEnd.distanceTo(last) > 1e-4) { path.add(new THREE.LineCurve3(previousEnd, last.clone())); }
+    return path;
+  }
+
+  function tubeGeometry(path, radius, radialSegments) {
+    var length = Math.max(path.getLength(), 0.05);
+    var tubularSegments = Math.min(400, Math.max(8, Math.ceil(length * 14)));
+    return new THREE.TubeGeometry(path, tubularSegments, radius, radialSegments || 12, false);
+  }
+
+  // A sampler over a polyline by arc length: returns a function (fraction) -> Vector3.
+  function polylineSampler(vectors) {
+    var cumulative = [0];
+    for (var index = 1; index < vectors.length; index += 1) { cumulative.push(cumulative[index - 1] + vectors[index].distanceTo(vectors[index - 1])); }
+    var total = cumulative[cumulative.length - 1] || 1;
+    var scratch = new THREE.Vector3();
+    var sampler = function (fraction, target) {
+      var distance = ((fraction % 1) + 1) % 1 * total;
+      var segment = 1;
+      while (segment < cumulative.length - 1 && cumulative[segment] < distance) { segment += 1; }
+      var segmentLength = cumulative[segment] - cumulative[segment - 1] || 1;
+      var local = (distance - cumulative[segment - 1]) / segmentLength;
+      return (target || scratch).lerpVectors(vectors[segment - 1], vectors[segment], local);
+    };
+    sampler.totalLength = total;
+    return sampler;
+  }
+
+  // ---- Build context -----------------------------------------------------------------
+
+  function createContext(kind, params, roleOverride) {
+    var root = new THREE.Group();
+    var body = new THREE.Group();
+    var materialCache = {};
+    var context = {
+      kind: kind, params: params, root: root, body: body,
+      anchors: {}, spinners: [], housing: [], updaters: [],
+      mover: null, moverAmplitude: 0.2, oscillateAxis: "y", oscillateScale: false,
+      m: function (role) { if (!materialCache[role]) { materialCache[role] = makeMaterial(role); } return materialCache[role]; },
+      // The part's main material: the caller's role, else the kind's default.
+      main: function (defaultRole) { return context.m(roleOverride && ROLES[roleOverride] && roleOverride !== "cut" ? roleOverride : defaultRole); },
+      spinner: function (ratio) { var group = new THREE.Group(); body.add(group); context.spinners.push({ object: group, ratio: ratio === undefined ? 1 : ratio }); return group; },
+      anchor: function (name, x, y, z, parent) { var node = new THREE.Object3D(); node.name = name; node.position.set(x, y, z); (parent || body).add(node); context.anchors[name] = node; return node; },
+      housed: function (mesh) { context.housing.push(mesh); return mesh; }
+    };
+    return context;
+  }
+
+  function define(name, definition) {
+    var params = definition.params;
+    if (definition.axis) { params.axis = choice(definition.axis, ["x", "y", "z"]); }
+    kinds[name] = {
+      params: params, anchors: definition.anchors, axis: definition.axis || null, build: definition.build,
+      defaultMotion: definition.defaultMotion || null, container: !!definition.container, seeThrough: !!definition.seeThrough
+    };
+  }
+
+  function attachAnchorMethod(root) {
+    root.anchor = function (name) { var node = root.userData.anchors[name]; return node || root; };
+    return root;
+  }
+
+  // Thin contour lines on every opaque mesh, as Visualize does.
+  function addEdges(mesh) {
+    if (mesh.userData.edges) { mesh.remove(mesh.userData.edges); mesh.userData.edges.geometry.dispose(); mesh.userData.edges = null; }
+    var materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    if (materials.some(function (material) { return material.userData.role === "glass"; })) { return; }
+    var geometry = mesh.geometry;
+    var triangles = (geometry.index ? geometry.index.count : geometry.attributes.position.count) / 3;
+    if (triangles > 30000) { return; }
+    var lineMaterial = new THREE.LineBasicMaterial({ color: EDGE_COLOR, transparent: true, opacity: EDGE_OPACITY, depthWrite: false });
+    lineMaterial.userData.baseOpacity = EDGE_OPACITY;
+    var lines = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 18), lineMaterial);
+    lines.renderOrder = 2;
+    lines.userData.isEdges = true;
+    mesh.add(lines);
+    mesh.userData.edges = lines;
+  }
+
+  function decorate(root) {
+    var meshes = [];
+    root.traverse(function (node) { if (node.isMesh) { meshes.push(node); } });
+    meshes.forEach(addEdges);
+  }
+
+  function build(kind, rawParams, roleOverride) {
+    var spec = kinds[kind];
+    if (!spec) { return null; }
+    var params = clampParams(kind, rawParams);
+    var context = createContext(kind, params, roleOverride);
+    spec.build(context, params);
+    var axisGroup = new THREE.Group();
+    if (params.axis === "x") { axisGroup.rotation.z = -HALF_PI; } else if (params.axis === "z") { axisGroup.rotation.x = HALF_PI; }
+    axisGroup.add(context.body);
+    context.root.add(axisGroup);
+    var restPositions = {};
+    if (context.mover) { restPositions.mover = context.mover.position.clone(); }
+    context.root.userData = {
+      kind: kind, anchors: context.anchors, body: context.body, spinners: context.spinners, mover: context.mover,
+      moverAmplitude: context.moverAmplitude, oscillateAxis: context.oscillateAxis, oscillateScale: context.oscillateScale,
+      updaters: context.updaters, housingMeshes: context.housing.length ? context.housing : null, restPositions: restPositions,
+      container: spec.container, seeThrough: spec.seeThrough, defaultMotion: spec.defaultMotion
+    };
+    decorate(context.root);
+    return attachAnchorMethod(context.root);
+  }
+
+  // ---- Primitives (the model's own shapes) ----------------------------------------------
+
+  function wrapMesh(mesh, shapeName, role, container) {
+    var root = new THREE.Group();
+    root.add(mesh);
+    root.userData = {
+      kind: "primitive:" + shapeName, anchors: {}, body: root, spinners: [], mover: null, moverAmplitude: 0.2, oscillateAxis: "y", oscillateScale: false,
+      updaters: [], housingMeshes: null, restPositions: {}, container: container !== false, seeThrough: role === "glass", defaultMotion: null, mesh: mesh
+    };
+    addEdges(mesh);
+    return attachAnchorMethod(root);
+  }
+
+  function positive(value, fallback, limit) { return typeof value === "number" && isFinite(value) && value > 0 ? Math.min(value, limit || COORDINATE_LIMIT) : fallback; }
+
+  function ensureUV(geometry) {
+    if (!geometry.attributes.uv) { geometry.setAttribute("uv", new THREE.Float32BufferAttribute(new Float32Array(geometry.attributes.position.count * 2), 2)); }
+    if (!geometry.attributes.normal) { geometry.computeVertexNormals(); }
+    return geometry;
+  }
+
+  function primitive(shape, size, role) {
+    var material = makeMaterial(ROLES[role] ? role : (shape === "tube" ? "metal" : "body"));
+    var dims = Array.isArray(size) ? size : [];
+    var geometry;
+    if (shape === "box") { geometry = new THREE.BoxGeometry(positive(dims[0], 1), positive(dims[1], 1), positive(dims[2], 1)); }
+    else if (shape === "cylinder") { geometry = new THREE.CylinderGeometry(positive(dims[0], 0.5), positive(dims[0], 0.5), positive(dims[1], 1), 40); }
+    else if (shape === "cone") { geometry = new THREE.ConeGeometry(positive(dims[0], 0.5), positive(dims[1], 1), 40); }
+    else if (shape === "sphere") { geometry = new THREE.SphereGeometry(positive(dims[0], 0.5), 40, 24); }
+    else if (shape === "torus") { geometry = new THREE.TorusGeometry(positive(dims[0], 1), positive(dims[1], 0.2), 20, 56); }
+    else { return null; }
+    return wrapMesh(new THREE.Mesh(geometry, material), shape, role);
+  }
+
+  function latheShape(profile, role, segments) {
+    var cleaned = (Array.isArray(profile) ? profile : []).filter(function (pair) { return Array.isArray(pair) && isFinite(pair[0]) && isFinite(pair[1]); }).slice(0, 80)
+      .map(function (pair) { return [clampNumber(Math.abs(pair[0]), 0, COORDINATE_LIMIT), clampNumber(pair[1], -COORDINATE_LIMIT, COORDINATE_LIMIT)]; });
+    if (cleaned.length < 2) { cleaned = [[0.5, -0.5], [0.5, 0.5]]; }
+    var mesh = latheMesh(cleaned, makeMaterial(ROLES[role] ? role : "body"), Math.round(clampNumber(segments || 48, 8, 96)));
+    return wrapMesh(mesh, "lathe", role);
+  }
+
+  // A polygon [[x,y]...] extruded `depth` along z, optional bevel and holes: [[[x,y]...], ...].
+  function extrudeShape(outline, depth, options, role) {
+    var settings = options || {};
+    function toVectors(list) { return (Array.isArray(list) ? list : []).filter(function (pair) { return Array.isArray(pair) && isFinite(pair[0]) && isFinite(pair[1]); }).slice(0, 200).map(function (pair) { return new THREE.Vector2(clampNumber(pair[0], -COORDINATE_LIMIT, COORDINATE_LIMIT), clampNumber(pair[1], -COORDINATE_LIMIT, COORDINATE_LIMIT)); }); }
+    var vectors = toVectors(outline);
+    if (vectors.length < 3) { vectors = [new THREE.Vector2(-0.5, -0.5), new THREE.Vector2(0.5, -0.5), new THREE.Vector2(0, 0.5)]; }
+    var shape = new THREE.Shape(vectors);
+    (Array.isArray(settings.holes) ? settings.holes : []).slice(0, 12).forEach(function (hole) {
+      var holeVectors = toVectors(hole);
+      if (holeVectors.length >= 3) { shape.holes.push(new THREE.Path(holeVectors)); }
+    });
+    var bevel = clampNumber(typeof settings.bevel === "number" && isFinite(settings.bevel) ? settings.bevel : 0, 0, 0.5);
+    var extrudeDepth = positive(depth, 0.3);
+    var geometry = new THREE.ExtrudeGeometry(shape, { depth: extrudeDepth, bevelEnabled: bevel > 0, bevelThickness: bevel, bevelSize: bevel, bevelSegments: 2, curveSegments: 12 });
+    geometry.translate(0, 0, -extrudeDepth / 2);
+    return wrapMesh(new THREE.Mesh(geometry, makeMaterial(ROLES[role] ? role : "body")), "extrude", role);
+  }
+
+  function tubeShape(rawPath, radius, role) {
+    var cleanedPoints = (Array.isArray(rawPath) ? rawPath : []).map(cleanPoint).filter(Boolean).slice(0, 16);
+    var vectors = vectorsFrom(cleanedPoints);
+    var tubeRadius = clampNumber(positive(radius, 0.08), 0.01, 1);
+    var geometry = tubeGeometry(roundedPath(vectors, Math.max(0.2, tubeRadius * 3)), tubeRadius, 12);
+    return wrapMesh(new THREE.Mesh(geometry, makeMaterial(ROLES[role] ? role : "metal")), "tube", role, false);
+  }
+
+  // A tube whose radius changes along the path: radii is [r0, r1, ...] spread evenly along it.
+  function sweepShape(rawPath, rawRadii, role) {
+    var vectors = vectorsFrom((Array.isArray(rawPath) ? rawPath : []).map(cleanPoint).filter(Boolean).slice(0, 16));
+    var radii = (Array.isArray(rawRadii) ? rawRadii : [0.1]).filter(function (value) { return typeof value === "number" && isFinite(value); }).slice(0, 16).map(function (value) { return clampNumber(Math.abs(value), 0.005, 4); });
+    if (!radii.length) { radii = [0.1]; }
+    var curve = new THREE.CatmullRomCurve3(vectors, false, "catmullrom", 0.5);
+    var rings = Math.min(120, Math.max(10, Math.ceil(curve.getLength() * 14)));
+    var around = 20;
+    var positions = [], indices = [];
+    var tangent = new THREE.Vector3(), normal = new THREE.Vector3(), binormal = new THREE.Vector3(), reference = new THREE.Vector3(0, 1, 0);
+    curve.getTangentAt(0, tangent).normalize();
+    if (Math.abs(tangent.dot(reference)) > 0.95) { reference.set(1, 0, 0); }
+    normal.crossVectors(reference, tangent).normalize();
+    for (var ring = 0; ring <= rings; ring += 1) {
+      var fraction = ring / rings;
+      var center = curve.getPointAt(fraction);
+      curve.getTangentAt(fraction, tangent).normalize();
+      binormal.crossVectors(tangent, normal).normalize();
+      normal.crossVectors(binormal, tangent).normalize(); // parallel transport keeps the ring from twisting
+      var position = fraction * (radii.length - 1);
+      var lowIndex = Math.floor(position), highIndex = Math.min(radii.length - 1, lowIndex + 1);
+      var radius = radii[lowIndex] + (radii[highIndex] - radii[lowIndex]) * (position - lowIndex);
+      for (var step = 0; step <= around; step += 1) {
+        var angle = (step / around) * TAU;
+        positions.push(
+          center.x + radius * (Math.cos(angle) * normal.x + Math.sin(angle) * binormal.x),
+          center.y + radius * (Math.cos(angle) * normal.y + Math.sin(angle) * binormal.y),
+          center.z + radius * (Math.cos(angle) * normal.z + Math.sin(angle) * binormal.z));
+      }
+    }
+    for (var ringIndex = 0; ringIndex < rings; ringIndex += 1) {
+      for (var stepIndex = 0; stepIndex < around; stepIndex += 1) {
+        var a = ringIndex * (around + 1) + stepIndex, b = a + 1, c = a + around + 1, d = c + 1;
+        indices.push(a, c, b, b, c, d);
+      }
+    }
+    var geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals();
+    ensureUV(geometry);
+    var material = makeMaterial(ROLES[role] ? role : "organic"); material.side = THREE.DoubleSide;
+    return wrapMesh(new THREE.Mesh(geometry, material), "sweep", role, false);
+  }
+
+  // A parametric surface: fn(u, v) -> [x, y, z] for u, v in 0..1, on an nu x nv grid.
+  function surfaceShape(callback, columns, rows, role) {
+    var nu = Math.round(clampNumber(columns || 24, 2, 80)), nv = Math.round(clampNumber(rows || 24, 2, 80));
+    var positions = [], indices = [];
+    for (var row = 0; row <= nv; row += 1) {
+      for (var column = 0; column <= nu; column += 1) {
+        var point = typeof callback === "function" ? callback(column / nu, row / nv) : [0, 0, 0];
+        var cleaned = cleanPoint(Array.isArray(point) ? point : [0, 0, 0]) || [0, 0, 0];
+        positions.push(cleaned[0], cleaned[1], cleaned[2]);
+      }
+    }
+    for (var rowIndex = 0; rowIndex < nv; rowIndex += 1) {
+      for (var columnIndex = 0; columnIndex < nu; columnIndex += 1) {
+        var a = rowIndex * (nu + 1) + columnIndex, b = a + 1, c = a + nu + 1, d = c + 1;
+        indices.push(a, c, b, b, c, d);
+      }
+    }
+    var geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals();
+    ensureUV(geometry);
+    var material = makeMaterial(ROLES[role] ? role : "organic"); material.side = THREE.DoubleSide;
+    return wrapMesh(new THREE.Mesh(geometry, material), "surface", role, false);
+  }
+
+  // ---- Ghosting (see-through housings) -----------------------------------------------
+
+  // The meshes that belong to this part itself: stops at child parts (a node with its own partId).
+  function ownMeshes(part) {
+    var found = [];
+    (function visit(node, isRoot) {
+      if (!isRoot && node.userData && node.userData.partId !== undefined) { return; }
+      if (node.isMesh) { found.push(node); }
+      node.children.forEach(function (child) { visit(child, false); });
+    })(part, true);
+    return found;
+  }
+
+  function targetMeshes(part) {
+    var housing = part.userData && part.userData.housingMeshes;
+    if (housing && housing.length) {
+      var own = ownMeshes(part);
+      var living = housing.filter(function (mesh) { return own.indexOf(mesh) >= 0; });
+      if (living.length) { return living; }
+    }
+    return ownMeshes(part);
+  }
+
+  function materialList(mesh) { return Array.isArray(mesh.material) ? mesh.material : [mesh.material]; }
+
+  function applyGhost(part, opacity) {
+    var level = clampNumber(typeof opacity === "number" && isFinite(opacity) ? opacity : 0.2, 0.02, 1);
+    targetMeshes(part).forEach(function (mesh) {
+      materialList(mesh).forEach(function (material) {
+        if (!material.userData.ghostBackup) { material.userData.ghostBackup = { opacity: material.opacity, transparent: material.transparent, depthWrite: material.depthWrite }; }
+        material.transparent = true;
+        material.opacity = Math.min(material.userData.ghostBackup.opacity, level);
+        material.depthWrite = false;
+        material.needsUpdate = true;
+      });
+      if (mesh.userData.edges) { mesh.userData.edges.material.opacity = Math.min(EDGE_OPACITY, level * 0.5); }
+    });
+    part.userData.isGhost = true;
+  }
+
+  function clearGhost(part) {
+    targetMeshes(part).forEach(function (mesh) {
+      materialList(mesh).forEach(function (material) {
+        var backup = material.userData.ghostBackup;
+        if (!backup) { return; }
+        material.opacity = backup.opacity; material.transparent = backup.transparent; material.depthWrite = backup.depthWrite;
+        material.userData.ghostBackup = null;
+        material.needsUpdate = true;
+      });
+      if (mesh.userData.edges) { mesh.userData.edges.material.opacity = EDGE_OPACITY; }
+    });
+    part.userData.isGhost = false;
+  }
+
+  // ---- Cutaway (three-bvh-csg): a wedge or half-space is removed, with cap faces in the cut role ----
+
+  var sharedEvaluator = null;
+  var cutMaterials = {};
+  var PLANE_DIRECTIONS = { "+x": [1, 0, 0], "-x": [-1, 0, 0], "+y": [0, 1, 0], "-y": [0, -1, 0], "+z": [0, 0, 1], "-z": [0, 0, -1] };
+
+  function boundsInFrame(meshes, frameObject) {
+    var inverseFrame = new THREE.Matrix4().copy(frameObject.matrixWorld).invert();
+    var box = new THREE.Box3();
+    var corner = new THREE.Vector3();
+    meshes.forEach(function (mesh) {
+      mesh.geometry.computeBoundingBox();
+      var source = mesh.geometry.boundingBox;
+      var toFrame = new THREE.Matrix4().multiplyMatrices(inverseFrame, mesh.matrixWorld);
+      for (var index = 0; index < 8; index += 1) {
+        corner.set(index & 1 ? source.max.x : source.min.x, index & 2 ? source.max.y : source.min.y, index & 4 ? source.max.z : source.min.z).applyMatrix4(toFrame);
+        box.expandByPoint(corner);
+      }
+    });
+    return box;
+  }
+
+  function cutterMatrixInFrame(options, frameBounds, frameObject) {
+    var center = frameBounds.getCenter(new THREE.Vector3());
+    var size = frameBounds.getSize(new THREE.Vector3());
+    var reach = Math.max(size.x, size.y, size.z) * 1.2 + 0.5;
+    var matrix = new THREE.Matrix4();
+    if (options.plane && PLANE_DIRECTIONS[options.plane]) {
+      var direction = PLANE_DIRECTIONS[options.plane];
+      var halfSpace = new THREE.Vector3(direction[0] ? reach : reach * 2, direction[1] ? reach : reach * 2, direction[2] ? reach : reach * 2);
+      var centerPoint = new THREE.Vector3(center.x * (direction[0] ? 0 : 1) + direction[0] * reach / 2, center.y * (direction[1] ? 0 : 1) + direction[1] * reach / 2, center.z * (direction[2] ? 0 : 1) + direction[2] * reach / 2);
+      // A plane through the part's origin: the cutter's near face sits at 0 along the chosen axis.
+      matrix.compose(centerPoint, new THREE.Quaternion(), halfSpace);
+      return { matrix: matrix };
+    }
+    // Wedge about the frame's Y axis, its bisector pointing at the viewer.
+    var worldQuaternion = new THREE.Quaternion();
+    frameObject.getWorldQuaternion(worldQuaternion);
+    var view = new THREE.Vector3().fromArray(options.viewDirection || [0.35, 0.45, 1]).normalize().applyQuaternion(worldQuaternion.invert());
+    var bisectorAngle = Math.hypot(view.x, view.z) > 0.2 ? Math.atan2(view.z, view.x) : Math.PI / 4;
+    // A 90 degree wedge: a square quadrant box, turned so its diagonal points at the viewer.
+    var extent = reach * 1.5;
+    var tall = Math.max(size.y, 0.1) * 2 + 1;
+    var quaternion = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 4 - bisectorAngle);
+    var offset = new THREE.Vector3(extent / 2, 0, extent / 2).applyQuaternion(quaternion);
+    matrix.compose(new THREE.Vector3(center.x + offset.x, center.y, center.z + offset.z), quaternion, new THREE.Vector3(extent, tall, extent));
+    return { matrix: matrix };
+  }
+
+  // Cap faces get the cut colour, or the mesh's own capRole (blood inside a heart wall keeps its colour).
+  function getCutMaterial(role) { var key = ROLES[role] ? role : "cut"; if (!cutMaterials[key]) { cutMaterials[key] = makeMaterial(key); cutMaterials[key].side = THREE.DoubleSide; } return cutMaterials[key]; }
+
+  function cutMeshWithBrush(mesh, cutterGeometry, cutterMatrixInMeshSpace) {
+    var evaluator = sharedEvaluator || (sharedEvaluator = new THREE.Evaluator());
+    evaluator.useGroups = true;
+    ensureUV(mesh.geometry);
+    var brushA = new THREE.Brush(mesh.geometry, mesh.material);
+    brushA.updateMatrixWorld(true);
+    var brushB = new THREE.Brush(cutterGeometry, getCutMaterial(mesh.userData.capRole));
+    cutterMatrixInMeshSpace.decompose(brushB.position, brushB.quaternion, brushB.scale);
+    brushB.updateMatrixWorld(true);
+    return evaluator.evaluate(brushA, brushB, THREE.SUBTRACTION);
+  }
+
+  function cutaway(part, options) {
+    var settings = options || {};
+    var meshes = targetMeshes(part);
+    // A non-uniformly scaled mesh would turn the cutter into a sheared box: bake its own transform into its vertices first.
+    meshes.forEach(function (mesh) {
+      if (Math.abs(mesh.scale.x - mesh.scale.y) > 1e-6 || Math.abs(mesh.scale.y - mesh.scale.z) > 1e-6) {
+        mesh.updateMatrix();
+        var baked = mesh.geometry.clone();
+        baked.applyMatrix4(mesh.matrix);
+        mesh.geometry.dispose();
+        mesh.geometry = baked;
+        mesh.position.set(0, 0, 0); mesh.quaternion.identity(); mesh.scale.set(1, 1, 1);
+      }
+    });
+    part.updateMatrixWorld(true);
+    var frameObject = settings.plane ? part : (part.userData.body || part);
+    var frameBounds = boundsInFrame(meshes, frameObject);
+    var outcome = { method: "csg", removedMeshes: 0 };
+    var replacements = [];
+    try {
+      var cutter = cutterMatrixInFrame(settings, frameBounds, frameObject);
+      var cutterGeometry = new THREE.BoxGeometry(1, 1, 1);
+      var frameToWorld = frameObject.matrixWorld;
+      meshes.forEach(function (mesh) {
+        var inverseMesh = new THREE.Matrix4().copy(mesh.matrixWorld).invert();
+        var cutterInMesh = new THREE.Matrix4().multiplyMatrices(inverseMesh, new THREE.Matrix4().multiplyMatrices(frameToWorld, cutter.matrix));
+        var result = cutMeshWithBrush(mesh, cutterGeometry, cutterInMesh);
+        replacements.push({ mesh: mesh, geometry: result.geometry, material: result.material });
+      });
+    } catch (error) {
+      replacements.forEach(function (replacement) { replacement.geometry.dispose(); });
+      applyGhost(part, 0.28);
+      part.userData.cutMethod = "ghost";
+      return { method: "ghost", reason: String(error && error.message ? error.message : error) };
+    }
+    replacements.forEach(function (replacement) {
+      var mesh = replacement.mesh;
+      var triangles = replacement.geometry.index ? replacement.geometry.index.count / 3 : replacement.geometry.attributes.position.count / 3;
+      if (triangles < 1) { if (mesh.parent) { mesh.parent.remove(mesh); } outcome.removedMeshes += 1; return; }
+      mesh.geometry.dispose();
+      mesh.geometry = replacement.geometry;
+      mesh.material = replacement.material;
+      materialList(mesh).forEach(function (material) { material.side = THREE.DoubleSide; });
+      addEdges(mesh);
+    });
+    part.userData.isCutAway = true;
+    part.userData.cutMethod = "csg";
+    return outcome;
+  }
+
+  // subtract(a, b): cut b out of a (both primitives); returns a new primitive part.
+  function subtract(partA, partB) {
+    var meshA = partA.userData.mesh, meshB = partB.userData.mesh;
+    if (!meshA || !meshB) { throw new Error("subtract needs two shapes made with box, cylinder, sphere, lathe or extrude"); }
+    partA.updateMatrixWorld(true); partB.updateMatrixWorld(true);
+    var evaluator = sharedEvaluator || (sharedEvaluator = new THREE.Evaluator());
+    evaluator.useGroups = false;
+    ensureUV(meshA.geometry); ensureUV(meshB.geometry);
+    var brushA = new THREE.Brush(meshA.geometry, meshA.material);
+    var brushB = new THREE.Brush(meshB.geometry, meshA.material);
+    var relative = new THREE.Matrix4().multiplyMatrices(new THREE.Matrix4().copy(meshA.matrixWorld).invert(), meshB.matrixWorld);
+    relative.decompose(brushB.position, brushB.quaternion, brushB.scale);
+    brushA.updateMatrixWorld(true); brushB.updateMatrixWorld(true);
+    var result = evaluator.evaluate(brushA, brushB, THREE.SUBTRACTION);
+    var mesh = new THREE.Mesh(result.geometry, meshA.material);
+    mesh.material.side = THREE.DoubleSide;
+    var role = meshA.material.userData.role;
+    var part = wrapMesh(mesh, "subtract", role);
+    partA.matrixWorld.decompose(part.position, part.quaternion, part.scale);
+    return part;
+  }
+
+  // ---- Motion ------------------------------------------------------------------------
+
+  function applyMotion(part, motion, phase) {
+    var data = part.userData;
+    if (!data || !data.body) { return; }
+    if (motion === "spin") {
+      var spinners = data.spinners && data.spinners.length ? data.spinners : [{ object: data.body, ratio: 1 }];
+      spinners.forEach(function (spinner) { spinner.object.rotation.y = phase * 2 * spinner.ratio; });
+      (data.updaters || []).forEach(function (update) { update(phase); });
+    } else if (motion === "oscillate") {
+      if (data.oscillateScale) { data.body.scale.y = 1 + 0.2 * Math.sin(phase * 3); return; }
+      var target = data.mover || data.body;
+      var rest = data.mover ? data.restPositions.mover : null;
+      var axis = data.oscillateAxis || "y";
+      var offset = Math.sin(phase * 3) * data.moverAmplitude;
+      if (rest) { target.position[axis] = rest[axis] + offset; } else { target.position[axis] = offset; }
+    } else if (motion === "pulse") {
+      data.body.scale.setScalar(1 + 0.07 * Math.sin(phase * 4));
+    }
+  }
+
+  // ---- Flow: particles travelling along a path -----------------------------------------
+
+  var FLOW_MEDIA = ["air", "liquid", "gas", "heat", "electric"];
+  var FLOW_LOOK = {
+    air: { color: 0xf1f0ea, radius: 0.045, speed: 1.1, opacity: 0.85, wobble: 0 },
+    liquid: { color: 0x0d9488, radius: 0.06, speed: 0.9, opacity: 1, wobble: 0 },
+    gas: { color: 0xd6d4cc, radius: 0.1, speed: 0.75, opacity: 0.45, wobble: 0.06 },
+    heat: { color: 0xe05a1e, radius: 0.07, speed: 0.7, opacity: 0.9, wobble: 0.08 },
+    electric: { color: 0xd69624, radius: 0.04, speed: 2.2, opacity: 1, wobble: 0.02 }
+  };
+
+  function createFlow(rawPath, medium) {
+    var look = FLOW_LOOK[medium] || FLOW_LOOK.air;
+    var vectors = vectorsFrom((Array.isArray(rawPath) ? rawPath : []).map(cleanPoint).filter(Boolean).slice(0, 12));
+    var sampler = polylineSampler(vectors);
+    var length = sampler.totalLength;
+    var particleCount = Math.round(clampNumber(length * 2.5, 6, 60));
+    // Short flows (on a small part) get proportionally smaller dots, guide and arrowhead.
+    var flowScale = clampNumber(length / 5, 0.35, 1);
+    var group = new THREE.Group();
+    var material = new THREE.MeshBasicMaterial({ color: look.color, transparent: look.opacity < 1, opacity: look.opacity });
+    var sharedGeometry = new THREE.SphereGeometry(look.radius * flowScale, 10, 8);
+    var particles = [];
+    for (var index = 0; index < particleCount; index += 1) {
+      var particle = new THREE.Mesh(sharedGeometry, material);
+      group.add(particle);
+      particles.push(particle);
+    }
+    // A faint guide line and an arrowhead show the direction even when particles are sparse.
+    var guideMaterial = new THREE.MeshBasicMaterial({ color: look.color, transparent: true, opacity: 0.28 });
+    var guidePath = new THREE.CurvePath();
+    for (var segment = 1; segment < vectors.length; segment += 1) { guidePath.add(new THREE.LineCurve3(vectors[segment - 1].clone(), vectors[segment].clone())); }
+    var guide = new THREE.Mesh(new THREE.TubeGeometry(guidePath, Math.min(200, vectors.length * 10), 0.012 * flowScale, 6, false), guideMaterial);
+    group.add(guide);
+    var headMaterial = new THREE.MeshBasicMaterial({ color: look.color });
+    var head = new THREE.Mesh(new THREE.ConeGeometry(0.1 * flowScale, 0.28 * flowScale, 16), headMaterial);
+    var last = vectors[vectors.length - 1], beforeLast = vectors[vectors.length - 2];
+    var direction = new THREE.Vector3().subVectors(last, beforeLast).normalize();
+    head.position.copy(last).addScaledVector(direction, -0.12);
+    head.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction);
+    group.add(head);
+    var scratch = new THREE.Vector3();
+    var ahead = new THREE.Vector3();
+    var side = new THREE.Vector3();
+
+    function update(timeMilliseconds) {
+      var travelled = (timeMilliseconds / 1000) * look.speed / Math.max(length, 0.5);
+      for (var particleIndex = 0; particleIndex < particles.length; particleIndex += 1) {
+        var fraction = travelled + particleIndex / particles.length;
+        sampler(fraction, scratch);
+        if (look.wobble) {
+          sampler(fraction + 0.01, ahead);
+          side.subVectors(ahead, scratch).cross(new THREE.Vector3(0, 1, 0));
+          if (side.lengthSq() < 1e-8) { side.set(0, 0, 1); }
+          side.normalize().multiplyScalar(Math.sin(timeMilliseconds / 260 + particleIndex * 1.7) * look.wobble);
+          scratch.add(side);
+        }
+        particles[particleIndex].position.copy(scratch);
+      }
+    }
+    update(0);
+
+    function dispose() {
+      group.traverse(function (node) { if (node.geometry) { node.geometry.dispose(); } });
+      material.dispose(); guideMaterial.dispose(); headMaterial.dispose();
+    }
+    return { group: group, particleCount: particleCount, update: update, dispose: dispose };
+  }
+
+  // ---- Shared shapes for the kinds below -------------------------------------------------
+
+  // A closed vessel wall (outer + inner surface) with domed ends, as a lathe profile.
+  function vesselShell(radius, height, wall, domeHeight) {
+    var steps = 8;
+    function outline(r, h, dome) {
+      var bottom = domeProfile(r, -h / 2 + dome, dome, -1, steps).reverse();
+      var top = domeProfile(r, h / 2 - dome, dome, 1, steps);
+      return bottom.concat(top);
+    }
+    return shellProfile(outline(radius, height, domeHeight), outline(radius - wall, height - wall * 2, Math.max(domeHeight - wall, 0.02)));
+  }
+
+  // The outline around two pulleys/sprockets (centres at x = -distance/2 and +distance/2), counter-clockwise.
+  function stadiumPoints(radiusA, radiusB, distance, arcSteps) {
+    var slope = clampNumber((radiusA - radiusB) / distance, -0.98, 0.98);
+    var alpha = Math.acos(slope);
+    var result = [];
+    for (var step = 0; step <= arcSteps; step += 1) { var angleB = -alpha + (2 * alpha) * (step / arcSteps); result.push([distance / 2 + radiusB * Math.cos(angleB), radiusB * Math.sin(angleB)]); }
+    for (var stepA = 0; stepA <= arcSteps; stepA += 1) { var angleA = alpha + (TAU - 2 * alpha) * (stepA / arcSteps); result.push([-distance / 2 + radiusA * Math.cos(angleA), radiusA * Math.sin(angleA)]); }
+    return result;
+  }
+
+  function gearGeometry(teeth, radius, thickness, boreRadius) {
+    var rootRadius = radius * 0.84, pitch = TAU / teeth;
+    var shape = new THREE.Shape();
+    var profile = [[rootRadius, 0], [radius, 0.17], [radius, 0.43], [rootRadius, 0.6], [rootRadius, 0.82]];
+    for (var tooth = 0; tooth < teeth; tooth += 1) {
+      profile.forEach(function (pair, index) {
+        var angle = (tooth + pair[1]) * pitch;
+        var x = Math.cos(angle) * pair[0], y = Math.sin(angle) * pair[0];
+        if (tooth === 0 && index === 0) { shape.moveTo(x, y); } else { shape.lineTo(x, y); }
+      });
+    }
+    if (boreRadius > 0.02) { var hole = new THREE.Path(); hole.absarc(0, 0, boreRadius, 0, TAU, true); shape.holes.push(hole); }
+    var geometry = new THREE.ExtrudeGeometry(shape, { depth: thickness, bevelEnabled: false, curveSegments: 24 });
+    geometry.translate(0, 0, -thickness / 2);
+    geometry.rotateX(-HALF_PI);
+    return geometry;
+  }
+
+  function spiralRibbon(radius, turns, thickness, height) {
+    var count = Math.round(turns * 26), start = radius * 0.08, growth = (radius - start) / (turns * TAU);
+    var outer = [], inner = [];
+    for (var index = 0; index <= count; index += 1) {
+      var angle = (index / count) * turns * TAU, middle = start + growth * angle;
+      outer.push(new THREE.Vector2(Math.cos(angle) * (middle + thickness / 2), Math.sin(angle) * (middle + thickness / 2)));
+      inner.push(new THREE.Vector2(Math.cos(angle) * Math.max(middle - thickness / 2, 0.001), Math.sin(angle) * Math.max(middle - thickness / 2, 0.001)));
+    }
+    var geometry = new THREE.ExtrudeGeometry(new THREE.Shape(outer.concat(inner.reverse())), { depth: height, bevelEnabled: false, curveSegments: 4 });
+    geometry.translate(0, 0, -height / 2);
+    geometry.rotateX(-HALF_PI);
+    return geometry;
+  }
+
+  var yAxis = new THREE.Vector3(0, 1, 0);
+
+  // A hollow sphere wall as a closed lathe profile (outer surface pole to pole, then the inner surface back).
+  function sphereShellProfile(radius, innerRadius) {
+    var outer = [], inner = [], steps = 14;
+    for (var step = 0; step <= steps; step += 1) {
+      var angle = Math.PI * step / steps;
+      outer.push([radius * Math.sin(angle), -radius * Math.cos(angle)]);
+      inner.push([innerRadius * Math.sin(angle), -innerRadius * Math.cos(angle)]);
+    }
+    return shellProfile(outer, inner);
+  }
+
+  // ===========================================================================
+  // Mechanical
+  // ===========================================================================
+
+  define("gear", {
+    axis: "z", defaultMotion: "spin", anchors: ["hub", "tooth", "rim"],
+    params: { teeth: integer(16, 6, 48), radius: number(1, 0.3, 3), thickness: number(0.3, 0.1, 1.5), bore: number(0.2, 0, 0.55) },
+    build: function (c, p) {
+      var rootRadius = p.radius * 0.84;
+      var hubOuter = Math.min(Math.max(p.radius * p.bore * 1.7, p.radius * 0.3), rootRadius * 0.8);
+      var boreRadius = Math.min(p.radius * p.bore, hubOuter * 0.7);
+      var rotor = c.spinner(1);
+      rotor.add(new THREE.Mesh(gearGeometry(p.teeth, p.radius, p.thickness, boreRadius), c.main("metal")));
+      rotor.add(latheMesh(ringProfile(Math.max(boreRadius, 0.001), hubOuter, p.thickness * 0.65), c.m("dark"), 32));
+      c.anchor("hub", 0, 0, 0, rotor); c.anchor("tooth", p.radius, 0, 0, rotor); c.anchor("rim", 0, 0, rootRadius, rotor);
+    }
+  });
+
+  define("bladeRing", {
+    axis: "z", defaultMotion: "spin", anchors: ["hub", "blade", "tip"],
+    params: { blades: integer(5, 2, 16), radius: number(1.2, 0.4, 3), twist: number(0.6, 0, 1.2), hub: number(0.22, 0.1, 0.5), shroud: flag(false) },
+    build: function (c, p) {
+      var rotor = c.spinner(1);
+      var hubRadius = p.radius * p.hub;
+      rotor.add(cylinderMesh(hubRadius, hubRadius, p.radius * 0.3, c.m("dark"), 28));
+      rotor.add(place(new THREE.Mesh(new THREE.ConeGeometry(hubRadius, p.radius * 0.28, 28), c.m("dark")), 0, p.radius * 0.29, 0));
+      var bladeLength = p.radius - hubRadius * 0.8;
+      var chord = Math.min(p.radius * 0.34, (TAU * hubRadius * 1.6) / p.blades);
+      for (var index = 0; index < p.blades; index += 1) {
+        var geometry = new THREE.BoxGeometry(bladeLength, p.radius * 0.03, Math.max(chord, p.radius * 0.12), 6, 1, 4);
+        var positions = geometry.attributes.position;
+        for (var vertex = 0; vertex < positions.count; vertex += 1) {
+          var along = (positions.getX(vertex) + bladeLength / 2) / bladeLength;
+          var angle = p.twist * (along - 0.2) + 0.35;
+          var y = positions.getY(vertex), z = positions.getZ(vertex);
+          positions.setY(vertex, y * Math.cos(angle) - z * Math.sin(angle));
+          positions.setZ(vertex, y * Math.sin(angle) + z * Math.cos(angle));
+        }
+        geometry.translate(hubRadius * 0.8 + bladeLength / 2, 0, 0);
+        geometry.computeVertexNormals();
+        var blade = new THREE.Mesh(geometry, c.main("metal"));
+        blade.rotation.y = (index / p.blades) * TAU;
+        rotor.add(blade);
+      }
+      if (p.shroud) { c.housed(place(latheMesh(ringProfile(p.radius * 1.05, p.radius * 1.12, p.radius * 0.14), c.m("body"), 48), 0, 0, 0)); c.body.add(c.housing[0]); }
+      c.anchor("hub", 0, 0, 0, rotor); c.anchor("blade", hubRadius + bladeLength * 0.5, 0, 0, rotor); c.anchor("tip", p.radius, 0, 0, rotor);
+    }
+  });
+
+  define("turbineDisc", {
+    axis: "z", defaultMotion: "spin", anchors: ["hub", "blades", "rim"],
+    params: { radius: number(1.3, 0.5, 3), blades: integer(40, 12, 80), thickness: number(0.22, 0.1, 0.6), bladeLength: number(0.3, 0.08, 0.6) },
+    build: function (c, p) {
+      var R = p.radius, h = p.thickness / 2;
+      var rotor = c.spinner(1);
+      rotor.add(latheMesh([[0, -h * 1.4], [0.2 * R, -h * 1.4], [0.3 * R, -h * 0.5], [0.9 * R, -h * 0.4], [R, -h * 0.5], [R, h * 0.5], [0.9 * R, h * 0.4], [0.3 * R, h * 0.5], [0.2 * R, h * 1.4], [0, h * 1.4]], c.main("metal"), 56));
+      var chord = Math.min((TAU * R) / p.blades * 0.9, 0.3);
+      var bladeGeometry = new THREE.BoxGeometry(p.bladeLength, p.thickness * 0.9, chord);
+      var bladeMaterial = c.m("accent");
+      for (var index = 0; index < p.blades; index += 1) {
+        var pivot = new THREE.Group();
+        pivot.rotation.y = (index / p.blades) * TAU;
+        var blade = new THREE.Mesh(bladeGeometry, bladeMaterial);
+        blade.position.x = R + p.bladeLength / 2 - 0.02; blade.rotation.x = 0.5;
+        pivot.add(blade); rotor.add(pivot);
+      }
+      c.anchor("hub", 0, 0, 0, rotor); c.anchor("blades", R + p.bladeLength * 0.5, 0, 0, rotor); c.anchor("rim", R, 0, 0, rotor);
+    }
+  });
+
+  define("shaft", {
+    axis: "x", defaultMotion: "spin", anchors: ["end_a", "end_b", "middle"],
+    params: { length: number(3, 0.5, 10), radius: number(0.12, 0.04, 0.5), collars: integer(2, 0, 4), keyway: flag(true) },
+    build: function (c, p) {
+      var L = p.length, r = p.radius;
+      var rotor = c.spinner(1);
+      rotor.add(latheMesh([[0, -L / 2], [r * 0.85, -L / 2], [r, -L / 2 + r * 0.15], [r, L / 2 - r * 0.15], [r * 0.85, L / 2], [0, L / 2]], c.main("metal"), 28));
+      for (var index = 0; index < p.collars; index += 1) {
+        rotor.add(place(latheMesh(ringProfile(r * 0.9, r * 1.5, 0.06), c.m("dark"), 28), 0, -L / 2 + L * (index + 1) / (p.collars + 1), 0));
+      }
+      if (p.keyway) { rotor.add(place(boxMesh(r * 0.35, L * 0.25, r * 0.35, c.m("body")), r, -L / 2 + L * 0.2, 0)); }
+      c.anchor("end_a", 0, -L / 2, 0, rotor); c.anchor("end_b", 0, L / 2, 0, rotor); c.anchor("middle", 0, 0, 0, rotor);
+    }
+  });
+
+  define("bearing", {
+    axis: "z", defaultMotion: "spin", anchors: ["inner_ring", "outer_ring", "ball"],
+    params: { radius: number(0.6, 0.2, 1.5), width: number(0.3, 0.1, 0.8), balls: integer(8, 5, 16) },
+    build: function (c, p) {
+      var R = p.radius, halfWidth = p.width / 2;
+      c.body.add(latheMesh(ringProfile(0.8 * R, R, halfWidth), c.main("metal"), 40));
+      var inner = c.spinner(1);
+      inner.add(latheMesh(ringProfile(0.42 * R, 0.62 * R, halfWidth), c.m("metal"), 40));
+      var orbit = c.spinner(0.4);
+      var ballGeometry = new THREE.SphereGeometry(0.085 * R, 14, 10);
+      for (var index = 0; index < p.balls; index += 1) {
+        var angle = (index / p.balls) * TAU;
+        orbit.add(place(new THREE.Mesh(ballGeometry, c.m("shell")), Math.cos(angle) * 0.71 * R, 0, Math.sin(angle) * 0.71 * R));
+      }
+      var cage = new THREE.Mesh(new THREE.TorusGeometry(0.71 * R, 0.015 * R, 8, 36), c.m("accent"));
+      cage.rotation.x = HALF_PI; orbit.add(cage);
+      c.anchor("inner_ring", 0.52 * R, 0, 0, inner); c.anchor("outer_ring", 0.9 * R, 0, 0); c.anchor("ball", 0.71 * R, 0, 0, orbit);
+    }
+  });
+
+  define("spring", {
+    axis: "y", defaultMotion: "oscillate", anchors: ["top", "bottom", "coil"],
+    params: { coils: integer(8, 3, 20), radius: number(0.3, 0.1, 1), length: number(2, 0.5, 5), wire: number(0.04, 0.01, 0.08) },
+    build: function (c, p) {
+      var helix = new THREE.Curve();
+      helix.getPoint = function (t, target) {
+        var angle = t * p.coils * TAU;
+        return (target || new THREE.Vector3()).set(Math.cos(angle) * p.radius, -p.length / 2 + t * p.length, Math.sin(angle) * p.radius);
+      };
+      c.body.add(new THREE.Mesh(new THREE.TubeGeometry(helix, p.coils * 14, p.wire, 8, false), c.main("metal")));
+      c.oscillateScale = true;
+      c.anchor("top", 0, p.length / 2, 0); c.anchor("bottom", 0, -p.length / 2, 0); c.anchor("coil", p.radius, 0, 0);
+    }
+  });
+
+  define("pistonCylinder", {
+    axis: "y", defaultMotion: "oscillate", container: true, anchors: ["cylinder", "head", "piston", "rod"],
+    params: { bore: number(0.5, 0.2, 1.5), stroke: number(1.6, 0.5, 3) },
+    build: function (c, p) {
+      var wall = p.bore * 0.18, pistonLength = p.bore * 1.1, outer = p.bore + wall;
+      var cylinderLength = p.stroke + pistonLength + wall + p.bore * 0.2;
+      c.body.add(c.housed(latheMesh([[outer, -cylinderLength / 2], [outer, cylinderLength / 2], [0, cylinderLength / 2], [0, cylinderLength / 2 - wall], [p.bore, cylinderLength / 2 - wall], [p.bore, -cylinderLength / 2], [outer, -cylinderLength / 2]], c.main("body"), 40)));
+      var mover = new THREE.Group();
+      mover.position.y = cylinderLength / 2 - wall - pistonLength / 2 - p.stroke / 2;
+      c.body.add(mover);
+      mover.add(cylinderMesh(p.bore * 0.97, p.bore * 0.97, pistonLength, c.m("metal"), 36));
+      [0.3, -0.3].forEach(function (offset) {
+        var ring = new THREE.Mesh(new THREE.TorusGeometry(p.bore * 0.97, 0.02, 8, 36), c.m("dark"));
+        ring.rotation.x = HALF_PI; ring.position.y = pistonLength * offset; mover.add(ring);
+      });
+      var rodLength = p.stroke * 0.55 + p.bore * 0.8;
+      mover.add(place(cylinderMesh(p.bore * 0.14, p.bore * 0.14, rodLength, c.m("dark"), 16), 0, -pistonLength / 2 - rodLength / 2, 0));
+      c.mover = mover; c.moverAmplitude = p.stroke * 0.45;
+      c.anchor("cylinder", outer, 0, 0); c.anchor("head", 0, cylinderLength / 2, 0); c.anchor("piston", 0, 0, 0, mover); c.anchor("rod", 0, -pistonLength / 2 - rodLength / 2, 0, mover);
+    }
+  });
+
+  define("crank", {
+    axis: "z", defaultMotion: "spin", anchors: ["shaft", "pin", "rod", "web", "counterweight"],
+    params: { throw: number(0.6, 0.2, 1.5), journal: number(0.15, 0.08, 0.4), rodLength: number(2, 0.8, 4) },
+    build: function (c, p) {
+      var T = p.throw, rj = p.journal, rodLength = p.rodLength;
+      var rotor = c.spinner(1);
+      rotor.add(cylinderMesh(rj, rj, 1.4, c.main("metal"), 24));
+      [-1, 1].forEach(function (side) {
+        rotor.add(place(boxMesh(T + rj * 2.2, 0.12, rj * 2.2, c.m("metal")), T / 2, side * 0.28, 0));
+        rotor.add(place(boxMesh(rj * 3, 0.12, rj * 3.2, c.m("dark")), -T * 0.7, side * 0.28, 0));
+      });
+      rotor.add(place(cylinderMesh(rj * 0.8, rj * 0.8, 0.56, c.m("accent"), 20), T, 0, 0));
+      var rod = cylinderMesh(rj * 0.45, rj * 0.45, 1, c.m("dark"), 12);
+      var bigEnd = cylinderMesh(rj * 1.5, rj * 1.5, 0.22, c.m("dark"), 20);
+      var wrist = cylinderMesh(rj * 0.9, rj * 0.9, 0.3, c.m("accent"), 16);
+      c.body.add(rod); c.body.add(bigEnd); c.body.add(wrist);
+      var direction = new THREE.Vector3();
+      c.updaters.push(function (phase) {
+        var angle = phase * 2, pinX = T * Math.cos(angle), pinZ = -T * Math.sin(angle);
+        var wristZ = pinZ - Math.sqrt(Math.max(0, rodLength * rodLength - pinX * pinX));
+        direction.set(-pinX, 0, wristZ - pinZ);
+        var length = Math.max(direction.length(), 0.01);
+        rod.position.set(pinX / 2, 0, (pinZ + wristZ) / 2);
+        rod.scale.y = length;
+        rod.quaternion.setFromUnitVectors(yAxis, direction.normalize());
+        bigEnd.position.set(pinX, 0, pinZ);
+        wrist.position.set(0, 0, wristZ);
+      });
+      c.updaters[0](0);
+      c.anchor("shaft", 0, 0, 0, rotor); c.anchor("pin", T, 0, 0, rotor); c.anchor("rod", 0, 0, 0, rod); c.anchor("web", T / 2, 0.28, 0, rotor); c.anchor("counterweight", -T * 0.7, 0.28, 0, rotor);
+    }
+  });
+
+  define("valve", {
+    defaultMotion: "oscillate", anchors: ["body", "stem", "handle"],
+    params: { style: choice("gate", ["gate", "ball", "poppet"]), diameter: number(0.5, 0.2, 1.5) },
+    build: function (c, p) {
+      var d = p.diameter;
+      var mover = new THREE.Group();
+      c.body.add(mover);
+      c.mover = mover; c.moverAmplitude = d * 0.12;
+      var handlePosition;
+      if (p.style === "poppet") {
+        mover.add(place(cylinderMesh(d * 0.12, d * 0.6, d * 0.22, c.main("metal"), 32), 0, 0, 0));
+        mover.add(place(cylinderMesh(d * 0.07, d * 0.07, d * 1.6, c.m("dark"), 16), 0, d * 0.9, 0));
+        mover.add(place(cylinderMesh(d * 0.2, d * 0.2, d * 0.1, c.m("accent"), 20), 0, d * 1.4, 0));
+        c.body.add(place(latheMesh(ringProfile(d * 0.5, d * 0.78, d * 0.05), c.m("dark"), 32), 0, -d * 0.2, 0));
+        handlePosition = [0, 0, 0];
+        c.anchor("body", d * 0.78, -d * 0.2, 0);
+      } else {
+        var pipeBody = cylinderMesh(d * 0.5, d * 0.5, d * 2, c.main("metal"), 32);
+        pipeBody.rotation.z = HALF_PI; c.body.add(pipeBody);
+        [-1, 1].forEach(function (side) { var flange = cylinderMesh(d * 0.78, d * 0.78, d * 0.12, c.m("dark"), 32); flange.rotation.z = HALF_PI; flange.position.x = side * d * 0.95; c.body.add(flange); });
+        if (p.style === "gate") {
+          c.body.add(place(cylinderMesh(d * 0.4, d * 0.5, d * 0.7, c.m("metal"), 28), 0, d * 0.7, 0));
+          mover.add(place(cylinderMesh(d * 0.07, d * 0.07, d * 1.1, c.m("dark"), 14), 0, d * 1.3, 0));
+          var wheel = new THREE.Mesh(new THREE.TorusGeometry(d * 0.45, d * 0.05, 10, 32), c.m("accent"));
+          wheel.rotation.x = HALF_PI; wheel.position.y = d * 1.9; mover.add(wheel);
+          mover.add(place(boxMesh(d * 0.9, d * 0.05, d * 0.05, c.m("accent")), 0, d * 1.9, 0));
+          mover.add(place(boxMesh(d * 0.05, d * 0.05, d * 0.9, c.m("accent")), 0, d * 1.9, 0));
+          handlePosition = [0, d * 1.9, 0];
+        } else {
+          c.body.add(place(sphereMesh(d * 0.75, c.m("metal"), 28, 18), 0, 0, 0));
+          mover.add(place(cylinderMesh(d * 0.08, d * 0.08, d * 0.6, c.m("dark"), 14), 0, d * 0.95, 0));
+          mover.add(place(boxMesh(d * 1.4, d * 0.1, d * 0.14, c.m("accent")), d * 0.5, d * 1.3, 0));
+          handlePosition = [d * 1.2, d * 1.3, 0];
+        }
+        c.anchor("body", 0, 0, d * 0.5);
+      }
+      c.anchor("stem", 0, d * 1.0, 0, mover); c.anchor("handle", handlePosition[0], handlePosition[1], handlePosition[2], mover);
+    }
+  });
+
+  define("pipe", {
+    anchors: ["start", "end", "middle"],
+    params: { path: points([[-1.5, 0, 0], [0, 0, 0], [0, 1.5, 0]], 2, 12), radius: number(0.12, 0.03, 0.4), flanges: flag(true) },
+    build: function (c, p) {
+      var vectors = vectorsFrom(p.path);
+      c.body.add(new THREE.Mesh(tubeGeometry(roundedPath(vectors, Math.max(0.25, p.radius * 3)), p.radius, 14), c.main("metal")));
+      var sampler = polylineSampler(vectors);
+      if (p.flanges) {
+        [[0, 1], [vectors.length - 1, vectors.length - 2]].forEach(function (pair) {
+          var flange = cylinderMesh(p.radius * 1.6, p.radius * 1.6, p.radius * 0.4, c.m("dark"), 24);
+          flange.position.copy(vectors[pair[0]]);
+          flange.quaternion.setFromUnitVectors(yAxis, new THREE.Vector3().subVectors(vectors[pair[0]], vectors[pair[1]]).normalize());
+          c.body.add(flange);
+        });
+      }
+      var middle = sampler(0.5, new THREE.Vector3());
+      c.anchor("start", vectors[0].x, vectors[0].y, vectors[0].z); c.anchor("end", vectors[vectors.length - 1].x, vectors[vectors.length - 1].y, vectors[vectors.length - 1].z); c.anchor("middle", middle.x, middle.y, middle.z);
+    }
+  });
+
+  define("coil", {
+    anchors: ["inlet", "outlet", "bend", "fins"],
+    params: { passes: integer(5, 2, 12), width: number(2.2, 0.5, 5), radius: number(0.05, 0.02, 0.15), fins: flag(true) },
+    build: function (c, p) {
+      var spacing = 0.3, top = (p.passes - 1) * spacing / 2, route = [];
+      for (var pass = 0; pass < p.passes; pass += 1) {
+        var y = top - pass * spacing, left = -p.width / 2, right = p.width / 2;
+        route.push(pass % 2 === 0 ? [left, y, 0] : [right, y, 0]);
+        route.push(pass % 2 === 0 ? [right, y, 0] : [left, y, 0]);
+      }
+      var vectors = vectorsFrom(route);
+      c.body.add(new THREE.Mesh(tubeGeometry(roundedPath(vectors, spacing / 2), p.radius, 10), c.main("accent")));
+      if (p.fins) {
+        var finGeometry = new THREE.BoxGeometry(0.015, (p.passes - 1) * spacing + 0.3, 0.66);
+        var finMaterial = c.m("metal");
+        for (var fin = 0; fin < 12; fin += 1) { c.body.add(place(new THREE.Mesh(finGeometry, finMaterial), -p.width / 2 + 0.15 + (p.width - 0.3) * fin / 11, 0, 0)); }
+      }
+      c.anchor("inlet", route[0][0], route[0][1], 0); c.anchor("outlet", route[route.length - 1][0], route[route.length - 1][1], 0);
+      c.anchor("bend", route[1][0], (route[1][1] + route[2][1]) / 2, 0); c.anchor("fins", -p.width / 2 + 0.15, 0, 0);
+    }
+  });
+
+  define("compressor", {
+    defaultMotion: "spin", container: true, anchors: ["housing", "inlet", "outlet", "mechanism", "motor"],
+    params: { radius: number(0.8, 0.4, 2), height: number(1.4, 0.5, 3), style: choice("scroll", ["scroll", "piston"]) },
+    build: function (c, p) {
+      var R = p.radius, H = p.height, wall = R * 0.1, dome = Math.min(R * 0.5, H * 0.3);
+      c.body.add(c.housed(latheMesh(vesselShell(R, H, wall, dome), c.main("body"), 48)));
+      var rotor = c.spinner(1);
+      var motorY = -H * 0.2;
+      c.body.add(place(latheMesh(ringProfile(R * 0.4, R * 0.7, H * 0.12), c.m("accent"), 32), 0, motorY, 0));
+      rotor.add(place(cylinderMesh(R * 0.36, R * 0.36, H * 0.26, c.m("metal"), 28), 0, motorY, 0));
+      rotor.add(place(cylinderMesh(R * 0.07, R * 0.07, H * 0.5, c.m("dark"), 14), 0, motorY + H * 0.2, 0));
+      var mechanismY = H * 0.2;
+      if (p.style === "scroll") {
+        var fixedScroll = new THREE.Mesh(spiralRibbon(R * 0.62, 2.2, R * 0.07, H * 0.18), c.m("dark"));
+        fixedScroll.position.y = mechanismY; c.body.add(fixedScroll);
+        var orbitScroll = c.spinner(0.5);
+        var movingScroll = new THREE.Mesh(spiralRibbon(R * 0.62, 2.2, R * 0.07, H * 0.18), c.m("hot"));
+        movingScroll.position.y = mechanismY; movingScroll.rotation.y = Math.PI; orbitScroll.add(movingScroll);
+      } else {
+        c.body.add(place(cylinderMesh(R * 0.22, R * 0.22, H * 0.3, c.m("metal"), 24), 0, mechanismY, 0));
+        var mover = new THREE.Group(); mover.position.y = mechanismY; mover.add(cylinderMesh(R * 0.19, R * 0.19, H * 0.12, c.m("hot"), 24)); c.body.add(mover);
+        c.mover = mover; c.moverAmplitude = H * 0.07;
+      }
+      var inlet = cylinderMesh(R * 0.07, R * 0.07, R * 0.6, c.m("metal"), 14); inlet.rotation.z = HALF_PI; inlet.position.set(R + R * 0.2, H * 0.12, 0); c.body.add(inlet);
+      c.body.add(place(cylinderMesh(R * 0.07, R * 0.07, R * 0.5, c.m("metal"), 14), 0, H / 2 + R * 0.15, 0));
+      c.anchor("housing", R, 0, 0); c.anchor("inlet", R + R * 0.5, H * 0.12, 0); c.anchor("outlet", 0, H / 2 + R * 0.4, 0);
+      c.anchor("mechanism", 0, mechanismY, 0); c.anchor("motor", 0, motorY, 0);
+    }
+  });
+
+  define("motor", {
+    axis: "x", defaultMotion: "spin", container: true, anchors: ["housing", "rotor", "shaft", "windings", "terminal"],
+    params: { radius: number(0.6, 0.3, 1.5), length: number(1.2, 0.5, 3), fins: integer(8, 0, 20) },
+    build: function (c, p) {
+      var R = p.radius, L = p.length, wall = R * 0.12;
+      var outer = [[0, -L / 2], [R * 0.92, -L / 2], [R, -L / 2 + R * 0.08]];
+      for (var fin = 0; fin < p.fins; fin += 1) {
+        var y = -L / 2 + L * 0.12 + (L * 0.76) * (fin + 0.5) / p.fins;
+        outer.push([R, y - 0.035], [R * 1.12, y - 0.02], [R * 1.12, y + 0.02], [R, y + 0.035]);
+      }
+      outer.push([R, L / 2 - R * 0.08], [R * 0.92, L / 2], [0, L / 2]);
+      var inner = [[0, -L / 2 + wall], [R - wall, -L / 2 + wall], [R - wall, L / 2 - wall], [0, L / 2 - wall]];
+      c.body.add(c.housed(latheMesh(shellProfile(outer, inner), c.main("body"), 48)));
+      var windings = latheMesh(ringProfile(R * 0.55, R - wall * 1.05, L * 0.3), c.m("accent"), 40);
+      c.body.add(windings);
+      var rotor = c.spinner(1);
+      rotor.add(cylinderMesh(R * 0.5, R * 0.5, L * 0.6, c.m("metal"), 32));
+      rotor.add(cylinderMesh(R * 0.12, R * 0.12, L * 1.5, c.m("dark"), 20));
+      c.body.add(place(boxMesh(R * 0.5, R * 0.3, R * 0.5, c.m("dark")), R * 1.0, L * 0.1, 0));
+      c.anchor("housing", R, -L * 0.25, 0); c.anchor("rotor", 0, 0, 0, rotor); c.anchor("shaft", 0, L * 0.75, 0, rotor); c.anchor("windings", R * 0.8, 0, 0); c.anchor("terminal", R * 1.1, L * 0.1, 0);
+    }
+  });
+
+  define("pump", {
+    axis: "z", defaultMotion: "spin", container: true, anchors: ["casing", "impeller", "inlet", "outlet"],
+    params: { radius: number(0.7, 0.3, 1.5), width: number(0.6, 0.3, 1.5) },
+    build: function (c, p) {
+      var R = p.radius, W = p.width, wall = R * 0.12;
+      var outer = [[0, -W / 2], [R * 0.9, -W / 2], [R, -W / 2 + R * 0.1], [R, W / 2 - R * 0.1], [R * 0.9, W / 2], [0, W / 2]];
+      var inner = [[0, -W / 2 + wall], [R - wall, -W / 2 + wall], [R - wall, W / 2 - wall], [0, W / 2 - wall]];
+      c.body.add(c.housed(latheMesh(shellProfile(outer, inner), c.main("body"), 48)));
+      c.body.add(place(cylinderMesh(R * 0.35, R * 0.35, R * 0.9, c.m("metal"), 24), 0, W / 2 + R * 0.4, 0));
+      var outlet = cylinderMesh(R * 0.3, R * 0.3, R * 1.2, c.m("metal"), 24); outlet.rotation.x = HALF_PI; outlet.position.set(R * 0.95, 0, R * 0.55); c.body.add(outlet);
+      var impeller = c.spinner(1);
+      impeller.add(cylinderMesh(R * 0.7, R * 0.7, W * 0.12, c.m("accent"), 36));
+      impeller.add(cylinderMesh(R * 0.16, R * 0.16, W * 0.6, c.m("dark"), 18));
+      for (var vane = 0; vane < 7; vane += 1) {
+        var pivot = new THREE.Group(); pivot.rotation.y = (vane / 7) * TAU;
+        var blade = boxMesh(R * 0.55, W * 0.34, 0.03, c.m("metal")); blade.position.set(R * 0.42, 0, 0); blade.rotation.y = 0.5; pivot.add(blade); impeller.add(pivot);
+      }
+      c.anchor("casing", R, 0, 0); c.anchor("impeller", R * 0.4, 0, 0, impeller); c.anchor("inlet", 0, W / 2 + R * 0.85, 0); c.anchor("outlet", R * 0.95, 0, R * 1.15);
+    }
+  });
+
+  define("chainDrive", {
+    axis: "z", defaultMotion: "spin", anchors: ["sprocket_a", "sprocket_b", "chain"],
+    params: { radiusA: number(0.6, 0.3, 1.5), radiusB: number(0.3, 0.15, 1.5), distance: number(2.5, 1, 6) },
+    build: function (c, p) {
+      var rA = p.radiusA, rB = p.radiusB, d = Math.max(p.distance, rA + rB + 0.2);
+      var teethA = Math.round(clampNumber(rA * 28, 8, 42)), teethB = Math.round(clampNumber(rB * 28, 8, 42));
+      [[-d / 2, rA, teethA, 1], [d / 2, rB, teethB, rA / rB]].forEach(function (spec) {
+        var sprocket = c.spinner(spec[3]); sprocket.position.x = spec[0];
+        sprocket.add(new THREE.Mesh(gearGeometry(spec[2], spec[1], 0.12, spec[1] * 0.2), c.main("metal")));
+        sprocket.add(latheMesh(ringProfile(spec[1] * 0.2, spec[1] * 0.4, 0.1), c.m("dark"), 24));
+      });
+      var outline = stadiumPoints(rA * 0.92, rB * 0.92, d, 24).map(function (pair) { return new THREE.Vector3(pair[0], 0, -pair[1]); });
+      outline.push(outline[0].clone());
+      var sampler = polylineSampler(outline);
+      var linkCount = Math.round(clampNumber(sampler.totalLength / 0.11, 16, 140));
+      var linkGeometry = new THREE.BoxGeometry(0.09, 0.05, 0.05);
+      var ahead = new THREE.Vector3(), here = new THREE.Vector3();
+      for (var link = 0; link < linkCount; link += 1) {
+        sampler(link / linkCount, here); sampler(link / linkCount + 0.004, ahead);
+        var mesh = new THREE.Mesh(linkGeometry, c.m(link % 2 ? "dark" : "metal"));
+        mesh.position.copy(here); mesh.rotation.y = Math.atan2(-(ahead.z - here.z), ahead.x - here.x);
+        c.body.add(mesh);
+      }
+      c.anchor("sprocket_a", -d / 2, 0, 0); c.anchor("sprocket_b", d / 2, 0, 0); c.anchor("chain", 0, 0, -(rA + rB) / 2);
+    }
+  });
+
+  define("beltDrive", {
+    axis: "z", defaultMotion: "spin", anchors: ["pulley_a", "pulley_b", "belt"],
+    params: { radiusA: number(0.6, 0.2, 1.5), radiusB: number(0.35, 0.2, 1.5), distance: number(2.5, 1, 6) },
+    build: function (c, p) {
+      var rA = p.radiusA, rB = p.radiusB, d = Math.max(p.distance, rA + rB + 0.2), beltWidth = 0.16, thickness = 0.05;
+      [[-d / 2, rA, 1], [d / 2, rB, rA / rB]].forEach(function (spec) {
+        var pulley = c.spinner(spec[2]); pulley.position.x = spec[0];
+        var r = spec[1];
+        pulley.add(latheMesh([[0, -0.1], [r, -0.1], [r * 0.92, -0.05], [r * 0.92, 0.05], [r, 0.1], [0, 0.1]], c.main("metal"), 40));
+        pulley.add(cylinderMesh(r * 0.18, r * 0.18, 0.26, c.m("dark"), 18));
+      });
+      var toVectors = function (list) { return list.map(function (pair) { return new THREE.Vector2(pair[0], pair[1]); }); };
+      var shape = new THREE.Shape(toVectors(stadiumPoints(rA + thickness, rB + thickness, d, 28)));
+      shape.holes.push(new THREE.Path(toVectors(stadiumPoints(rA, rB, d, 28))));
+      var geometry = new THREE.ExtrudeGeometry(shape, { depth: beltWidth, bevelEnabled: false, curveSegments: 4 });
+      geometry.translate(0, 0, -beltWidth / 2); geometry.rotateX(-HALF_PI);
+      c.body.add(new THREE.Mesh(geometry, c.m("dark")));
+      c.anchor("pulley_a", -d / 2, 0, 0); c.anchor("pulley_b", d / 2, 0, 0); c.anchor("belt", 0, 0, -(rA + rB) / 2);
+    }
+  });
+
+  define("wheel", {
+    axis: "z", defaultMotion: "spin", anchors: ["hub", "rim", "tire", "spoke"],
+    params: { radius: number(1, 0.3, 3), tire: number(0.18, 0.05, 0.4), spokes: integer(12, 0, 36), width: number(0.25, 0.1, 0.8) },
+    build: function (c, p) {
+      var R = p.radius, tireRadius = R * p.tire * 0.5, rimOuter = R - tireRadius * 2, rimInner = Math.max(rimOuter - 0.05, R * 0.2), hubRadius = R * 0.12;
+      var rotor = c.spinner(1);
+      var tire = new THREE.Mesh(new THREE.TorusGeometry(R - tireRadius, tireRadius, 16, 56), c.m("dark"));
+      tire.rotation.x = HALF_PI; rotor.add(tire);
+      rotor.add(latheMesh(ringProfile(rimInner, rimOuter, p.width / 2), c.main("metal"), 56));
+      rotor.add(cylinderMesh(hubRadius, hubRadius, p.width * 1.4, c.m("dark"), 24));
+      if (p.spokes === 0) { rotor.add(cylinderMesh(rimInner, rimInner, p.width * 0.4, c.m("body"), 56)); }
+      for (var spoke = 0; spoke < p.spokes; spoke += 1) {
+        var pivot = new THREE.Group(); pivot.rotation.y = (spoke / p.spokes) * TAU;
+        var length = rimInner - hubRadius;
+        var bar = cylinderMesh(Math.min(0.02, R * 0.025), Math.min(0.02, R * 0.025), length, c.m("metal"), 8);
+        bar.rotation.z = HALF_PI; bar.position.x = hubRadius + length / 2; pivot.add(bar); rotor.add(pivot);
+      }
+      c.anchor("hub", 0, 0, 0, rotor); c.anchor("rim", rimOuter, 0, 0, rotor); c.anchor("tire", R, 0, 0, rotor); c.anchor("spoke", (hubRadius + rimInner) / 2, 0, 0, rotor);
+    }
+  });
+
+  // ===========================================================================
+  // Electrical
+  // ===========================================================================
+
+  define("battery", {
+    axis: "y", anchors: ["positive", "negative", "body"],
+    params: { radius: number(0.22, 0.1, 0.6), length: number(1.4, 0.4, 3) },
+    build: function (c, p) {
+      var R = p.radius, L = p.length;
+      c.body.add(latheMesh([[R * 0.97, -L / 2 + 0.02], [R, -L / 2 + 0.05], [R, L / 2 - 0.08], [R * 0.97, L / 2 - 0.04]], c.main("accent"), 36));
+      c.body.add(place(cylinderMesh(R * 0.95, R * 0.95, 0.04, c.m("metal"), 32), 0, -L / 2 + 0.02, 0));
+      c.body.add(place(cylinderMesh(R * 0.95, R * 0.95, 0.08, c.m("metal"), 32), 0, L / 2 - 0.04, 0));
+      c.body.add(place(cylinderMesh(R * 0.36, R * 0.36, 0.07, c.m("metal"), 20), 0, L / 2 + 0.015, 0));
+      c.body.add(place(boxMesh(R * 0.7, 0.03, 0.02, c.m("dark")), 0, L * 0.3, R + 0.002));
+      c.body.add(place(boxMesh(0.03, R * 0.7, 0.02, c.m("dark")), 0, L * 0.3, R + 0.002));
+      c.anchor("positive", 0, L / 2 + 0.05, 0); c.anchor("negative", 0, -L / 2, 0); c.anchor("body", R, 0, 0);
+    }
+  });
+
+  define("capacitor", {
+    axis: "y", anchors: ["body", "positive_lead", "negative_lead", "vent"],
+    params: { radius: number(0.25, 0.1, 0.6), height: number(0.6, 0.2, 1.5) },
+    build: function (c, p) {
+      var R = p.radius, H = p.height;
+      c.body.add(latheMesh([[0, -H / 2], [R * 0.97, -H / 2], [R * 0.97, H / 2 - R * 0.1], [R * 0.85, H / 2], [0, H / 2]], c.main("metal"), 32));
+      c.body.add(place(cylinderMesh(R * 1.02, R * 1.02, H * 0.82, c.m("cold"), 32), 0, -H * 0.04, 0));
+      c.body.add(place(boxMesh(R * 0.28, H * 0.7, 0.02, c.m("shell")), 0, -H * 0.04, R * 1.03));
+      [-1, 1].forEach(function (side) { c.body.add(place(cylinderMesh(0.015, 0.015, 0.5, c.m("metal"), 8), side * R * 0.4, -H / 2 - 0.25, 0)); });
+      c.anchor("body", R, 0, 0); c.anchor("positive_lead", R * 0.4, -H / 2 - 0.4, 0); c.anchor("negative_lead", -R * 0.4, -H / 2 - 0.4, 0); c.anchor("vent", 0, H / 2, 0);
+    }
+  });
+
+  define("wire", {
+    anchors: ["start", "end", "middle"],
+    params: { path: points([[-1.5, 0, 0], [-0.5, 0, 0], [-0.5, 1, 0], [1.5, 1, 0]], 2, 12), radius: number(0.03, 0.01, 0.1) },
+    build: function (c, p) {
+      var vectors = vectorsFrom(p.path);
+      c.body.add(new THREE.Mesh(tubeGeometry(roundedPath(vectors, 0.25), p.radius, 10), c.main("hot")));
+      [[0, 1], [vectors.length - 1, vectors.length - 2]].forEach(function (pair) {
+        var tip = cylinderMesh(p.radius * 0.7, p.radius * 0.7, 0.14, c.m("accent"), 10);
+        var direction = new THREE.Vector3().subVectors(vectors[pair[0]], vectors[pair[1]]).normalize();
+        tip.position.copy(vectors[pair[0]]).addScaledVector(direction, 0.04);
+        tip.quaternion.setFromUnitVectors(yAxis, direction);
+        c.body.add(tip);
+      });
+      var middle = polylineSampler(vectors)(0.5, new THREE.Vector3());
+      c.anchor("start", vectors[0].x, vectors[0].y, vectors[0].z); c.anchor("end", vectors[vectors.length - 1].x, vectors[vectors.length - 1].y, vectors[vectors.length - 1].z); c.anchor("middle", middle.x, middle.y, middle.z);
+    }
+  });
+
+  define("chip", {
+    anchors: ["board", "chip", "pins", "connector"],
+    params: { width: number(2.4, 0.8, 5), depth: number(1.6, 0.6, 4), chips: integer(3, 1, 6) },
+    build: function (c, p) {
+      var W = p.width, D = p.depth, boardTop = 0.03;
+      c.body.add(boxMesh(W, 0.06, D, c.main("fluid")));
+      var columns = Math.min(p.chips, 3), rows = Math.ceil(p.chips / columns);
+      var chipSize = Math.min(0.5, (W / columns) * 0.5, (D / rows) * 0.5);
+      var pinGeometry = new THREE.BoxGeometry(0.02, 0.02, chipSize * 0.28);
+      var firstChip = null;
+      for (var index = 0; index < p.chips; index += 1) {
+        var x = -W / 2 + W * ((index % columns) + 0.5) / columns, z = -D / 2 + D * (Math.floor(index / columns) + 0.5) / rows;
+        var chip = place(boxMesh(chipSize, 0.08, chipSize, c.m("dark")), x, boardTop + 0.04, z);
+        c.body.add(chip); if (!firstChip) { firstChip = chip; }
+        for (var pin = 0; pin < 5; pin += 1) {
+          var along = -chipSize / 2 + chipSize * (pin + 0.5) / 5;
+          [-1, 1].forEach(function (side) { c.body.add(place(new THREE.Mesh(pinGeometry, c.m("metal")), x + along, boardTop + 0.01, z + side * (chipSize / 2 + chipSize * 0.1))); });
+        }
+      }
+      for (var small = 0; small < 4; small += 1) { c.body.add(place(cylinderMesh(0.04, 0.04, 0.08, c.m("accent"), 12), -W / 2 + 0.2 + small * 0.12, boardTop + 0.04, D / 2 - 0.15)); }
+      c.body.add(place(boxMesh(0.12, 0.1, D * 0.5, c.m("metal")), W / 2 - 0.1, boardTop + 0.05, 0));
+      c.anchor("board", -W / 2 + 0.1, 0, -D / 2 + 0.1); c.anchor("chip", firstChip.position.x, boardTop + 0.1, firstChip.position.z); c.anchor("pins", firstChip.position.x, boardTop + 0.02, firstChip.position.z + chipSize * 0.6); c.anchor("connector", W / 2 - 0.1, boardTop + 0.1, 0);
+    }
+  });
+
+  define("led", {
+    axis: "y", anchors: ["dome", "anode", "cathode"],
+    params: { radius: number(0.15, 0.08, 0.4), lit: flag(true), color: choice("red", ["red", "green", "blue", "yellow", "white"]) },
+    build: function (c, p) {
+      var R = p.radius, role = { red: "hot", green: "fluid", blue: "cold", yellow: "accent", white: "shell" }[p.color];
+      var material = c.m(role);
+      material.emissiveIntensity = p.lit ? 0.9 : 0.05;
+      if (p.lit) { material.emissive = material.color.clone(); }
+      var profile = [[R * 1.3, 0], [R * 1.3, R * 0.15], [R, R * 0.15], [R, R * 1.5]].concat(domeProfile(R, R * 1.5, R, 1, 10).slice(1));
+      c.body.add(latheMesh(profile, material, 32));
+      [[-R * 0.45, 5.5], [R * 0.45, 4.5]].forEach(function (leg) { c.body.add(place(cylinderMesh(0.012, 0.012, R * leg[1], c.m("metal"), 6), leg[0], -R * leg[1] / 2, 0)); });
+      c.anchor("dome", 0, R * 2.5, 0); c.anchor("anode", -R * 0.45, -R * 5.5, 0); c.anchor("cathode", R * 0.45, -R * 4.5, 0);
+    }
+  });
+
+  define("magnet", {
+    axis: "y", anchors: ["north", "south", "body"],
+    params: { style: choice("bar", ["bar", "horseshoe"]), width: number(0.6, 0.3, 1.5), length: number(2, 0.6, 4) },
+    build: function (c, p) {
+      var w = p.width, L = p.length;
+      if (p.style === "bar") {
+        c.body.add(place(boxMesh(w, L / 2, w * 0.6, c.m("hot")), 0, L / 4, 0));
+        c.body.add(place(boxMesh(w, L / 2, w * 0.6, c.m("cold")), 0, -L / 4, 0));
+        c.anchor("north", 0, L / 2, 0); c.anchor("south", 0, -L / 2, 0); c.anchor("body", w / 2, 0, w * 0.3);
+      } else {
+        var tube = w * 0.3, legLength = L * 0.35;
+        var arc = new THREE.Mesh(new THREE.TorusGeometry(w, tube, 14, 36, Math.PI), c.main("metal")); arc.position.y = legLength / 2; c.body.add(arc);
+        [[-1, "hot"], [1, "cold"]].forEach(function (leg) {
+          c.body.add(place(cylinderMesh(tube, tube, legLength, c.m("metal"), 20), leg[0] * w, 0, 0));
+          c.body.add(place(cylinderMesh(tube * 1.02, tube * 1.02, legLength * 0.35, c.m(leg[1]), 20), leg[0] * w, -legLength * 0.33, 0));
+        });
+        c.anchor("north", -w, -legLength / 2, 0); c.anchor("south", w, -legLength / 2, 0); c.anchor("body", 0, legLength / 2 + w, 0);
+      }
+    }
+  });
+
+  // ===========================================================================
+  // Containers and flow
+  // ===========================================================================
+
+  define("tank", {
+    axis: "y", container: true, anchors: ["top", "bottom", "inlet", "outlet", "liquid"],
+    params: { radius: number(1, 0.3, 2.5), height: number(1.8, 0.4, 4), level: number(0, 0, 1) },
+    build: function (c, p) {
+      var R = p.radius, H = p.height, wall = R * 0.06, dome = Math.min(R * 0.3, H * 0.3);
+      var shell = latheMesh(vesselShell(R, H, wall, dome), c.main("metal"), 48);
+      c.body.add(shell);
+      var liquidHeight = Math.max(0.001, (H - 2 * dome) * p.level), liquidY = -H / 2 + dome + liquidHeight / 2;
+      if (p.level > 0.01) {
+        var liquid = cylinderMesh(R - wall * 1.3, R - wall * 1.3, liquidHeight, c.m("fluid"), 40);
+        liquid.material.transparent = true; liquid.material.opacity = 0.6; liquid.material.depthWrite = false;
+        liquid.position.y = liquidY; c.body.add(liquid);
+        liquid.userData.capRole = "fluid";
+        c.housed(shell); c.housed(liquid);
+      }
+      c.body.add(place(cylinderMesh(R * 0.1, R * 0.1, R * 0.4, c.m("metal"), 16), R * 0.3, H / 2 + R * 0.1, 0));
+      var outlet = cylinderMesh(R * 0.1, R * 0.1, R * 0.5, c.m("metal"), 16); outlet.rotation.z = HALF_PI; outlet.position.set(R + R * 0.15, -H / 2 + dome + 0.1, 0); c.body.add(outlet);
+      c.anchor("top", 0, H / 2, 0); c.anchor("bottom", 0, -H / 2, 0); c.anchor("inlet", R * 0.3, H / 2 + R * 0.3, 0); c.anchor("outlet", R + R * 0.4, -H / 2 + dome + 0.1, 0); c.anchor("liquid", 0, liquidY, R * 0.5);
+    }
+  });
+
+  define("chamber", {
+    container: true, seeThrough: true, anchors: ["wall", "center", "floor", "top"],
+    params: { width: number(1.8, 0.6, 4), height: number(1.6, 0.6, 4), depth: number(1.4, 0.6, 4) },
+    build: function (c, p) {
+      var W = p.width, H = p.height, D = p.depth;
+      c.body.add(boxMesh(W, H, D, c.m("glass")));
+      var bar = 0.035, frame = c.main("metal");
+      [-1, 1].forEach(function (a) { [-1, 1].forEach(function (b) {
+        c.body.add(place(boxMesh(bar, H, bar, frame), a * W / 2, 0, b * D / 2));
+        c.body.add(place(boxMesh(W, bar, bar, frame), 0, a * H / 2, b * D / 2));
+        c.body.add(place(boxMesh(bar, bar, D, frame), a * W / 2, b * H / 2, 0));
+      }); });
+      c.anchor("wall", W / 2, 0, 0); c.anchor("center", 0, 0, 0); c.anchor("floor", 0, -H / 2, 0); c.anchor("top", 0, H / 2, 0);
+    }
+  });
+
+  define("nozzle", {
+    axis: "x", container: true, anchors: ["inlet", "throat", "outlet"],
+    params: { inletRadius: number(0.5, 0.15, 1.2), outletRadius: number(0.35, 0.05, 1.2), length: number(1.2, 0.4, 3) },
+    build: function (c, p) {
+      var L = p.length, throat = 0.55 * Math.min(p.inletRadius, p.outletRadius), wall = Math.max(0.04, p.inletRadius * 0.12);
+      var inner = [[p.inletRadius, -L / 2], [(p.inletRadius + throat) / 2 + 0.01, -L / 2 + 0.2 * L], [throat, -L / 2 + 0.4 * L], [(throat + p.outletRadius) / 2, -L / 2 + 0.7 * L], [p.outletRadius, L / 2]];
+      var outer = inner.map(function (pair) { return [pair[0] + wall, pair[1]]; });
+      c.body.add(c.housed(latheMesh(shellProfile(outer, inner), c.main("metal"), 44)));
+      c.body.add(latheMesh(ringProfile(p.inletRadius + wall * 0.5, p.inletRadius + wall * 2.6, 0.04), c.m("dark"), 40));
+      c.body.add(place(latheMesh(ringProfile(p.outletRadius + wall * 0.5, p.outletRadius + wall * 2.2, 0.03), c.m("dark"), 40), 0, L / 2, 0));
+      c.anchor("inlet", 0, -L / 2, 0); c.anchor("throat", 0, -L / 2 + 0.4 * L, 0); c.anchor("outlet", 0, L / 2, 0);
+    }
+  });
+
+  define("duct", {
+    anchors: ["inlet", "outlet", "middle"],
+    params: { path: points([[-1.5, 0, 0], [0, 0, 0], [0, 1.2, 0], [1.5, 1.2, 0]], 2, 12), radius: number(0.3, 0.08, 0.8), ribs: flag(true) },
+    build: function (c, p) {
+      var vectors = vectorsFrom(p.path);
+      var curve = roundedPath(vectors, Math.max(0.4, p.radius * 2));
+      var material = c.main("body"); material.side = THREE.DoubleSide;
+      c.body.add(new THREE.Mesh(tubeGeometry(curve, p.radius, 16), material));
+      if (p.ribs) {
+        var ribCount = Math.min(40, Math.floor(curve.getLength() / 0.3));
+        var ribGeometry = new THREE.TorusGeometry(p.radius * 1.03, 0.02, 6, 20);
+        var forward = new THREE.Vector3(0, 0, 1), tangent = new THREE.Vector3();
+        for (var rib = 0; rib < ribCount; rib += 1) {
+          var fraction = (rib + 0.5) / ribCount;
+          var ribMesh = new THREE.Mesh(ribGeometry, c.m("metal"));
+          ribMesh.position.copy(curve.getPointAt(fraction));
+          curve.getTangentAt(fraction, tangent);
+          ribMesh.quaternion.setFromUnitVectors(forward, tangent.normalize());
+          c.body.add(ribMesh);
+        }
+      }
+      var middle = curve.getPointAt(0.5);
+      c.anchor("inlet", vectors[0].x, vectors[0].y, vectors[0].z); c.anchor("outlet", vectors[vectors.length - 1].x, vectors[vectors.length - 1].y, vectors[vectors.length - 1].z); c.anchor("middle", middle.x, middle.y, middle.z);
+    }
+  });
+
+  define("cabinet", {
+    container: true, seeThrough: true, anchors: ["frame", "shelf", "door", "interior"],
+    params: { width: number(1.8, 0.8, 4), height: number(2.6, 0.8, 5), depth: number(1.6, 0.6, 3), shelves: integer(2, 0, 6), door: flag(true) },
+    build: function (c, p) {
+      var W = p.width, H = p.height, D = p.depth, post = 0.05;
+      var frame = c.m("metal"), panel = c.main("shell");
+      [-1, 1].forEach(function (a) { [-1, 1].forEach(function (b) { c.body.add(place(boxMesh(post, H, post, frame), a * (W / 2 - post / 2), 0, b * (D / 2 - post / 2))); }); });
+      c.body.add(c.housed(place(boxMesh(W, H, 0.04, panel), 0, 0, -D / 2 + 0.02)));
+      c.body.add(c.housed(place(boxMesh(W, 0.05, D, panel), 0, H / 2 - 0.025, 0)));
+      c.body.add(c.housed(place(boxMesh(W, 0.05, D, panel), 0, -H / 2 + 0.025, 0)));
+      var firstShelf = null;
+      for (var shelf = 0; shelf < p.shelves; shelf += 1) {
+        var shelfMesh = place(boxMesh(W - 0.12, 0.03, D - 0.12, c.m("body")), 0, -H / 2 + H * (shelf + 1) / (p.shelves + 1), 0);
+        c.body.add(shelfMesh); if (!firstShelf) { firstShelf = shelfMesh; }
+      }
+      var hinge = new THREE.Group(); hinge.position.set(-W / 2, 0, D / 2); hinge.rotation.y = p.door ? 1.45 : 0; c.body.add(hinge);
+      if (p.door) {
+        hinge.add(c.housed(place(boxMesh(W * 0.98, H * 0.96, 0.05, panel), W / 2, 0, 0.03)));
+        hinge.add(place(boxMesh(0.04, H * 0.3, 0.05, frame), W * 0.93, 0, 0.08));
+      }
+      c.anchor("frame", W / 2 - post / 2, H / 2 - post / 2, D / 2 - post / 2); c.anchor("shelf", 0, firstShelf ? firstShelf.position.y : 0, 0); c.anchor("door", 0, 0, 0, hinge); c.anchor("interior", 0, 0, 0);
+    }
+  });
+
+  // ===========================================================================
+  // Natural and other
+  // ===========================================================================
+
+  define("cell", {
+    defaultMotion: "pulse", container: true, seeThrough: true, anchors: ["membrane", "nucleus", "nucleolus", "organelle"],
+    params: { radius: number(0.9, 0.3, 2), organelles: integer(4, 0, 8) },
+    build: function (c, p) {
+      var R = p.radius;
+      c.body.add(sphereMesh(R, c.m("glass"), 40, 28));
+      var nucleus = place(sphereMesh(R * 0.38, c.m("cold"), 28, 20), R * 0.1, R * 0.05, 0); c.body.add(nucleus);
+      c.body.add(place(sphereMesh(R * 0.12, c.m("hot"), 16, 12), R * 0.2, R * 0.1, R * 0.1));
+      var firstOrganelle = null;
+      for (var index = 0; index < p.organelles; index += 1) {
+        var angle = index * 2.4, tilt = (index % 3 - 1) * 0.5, orbit = R * (0.62 + 0.1 * (index % 2));
+        var organelle = new THREE.Mesh(new THREE.CapsuleGeometry(R * 0.07, R * 0.16, 4, 10), c.m(index % 2 ? "organic" : "accent"));
+        organelle.position.set(Math.cos(angle) * orbit, Math.sin(tilt) * R * 0.4, Math.sin(angle) * orbit); organelle.rotation.set(angle, 0, angle * 0.5);
+        c.body.add(organelle); if (!firstOrganelle) { firstOrganelle = organelle; }
+      }
+      c.anchor("membrane", R, 0, 0); c.anchor("nucleus", R * 0.1, R * 0.05, R * 0.38); c.anchor("nucleolus", R * 0.2, R * 0.1, R * 0.22);
+      c.anchor("organelle", firstOrganelle ? firstOrganelle.position.x : R * 0.6, firstOrganelle ? firstOrganelle.position.y : 0, firstOrganelle ? firstOrganelle.position.z : 0);
+    }
+  });
+
+  define("planet", {
+    container: false, anchors: ["crust", "mantle", "core"],
+    params: { radius: number(1.4, 0.5, 3), layers: integer(4, 2, 6) },
+    build: function (c, p) {
+      var R = p.radius, roleList = ["body", "accent", "organic", "hot", "hot", "hot"];
+      c.body.rotation.y = Math.PI; // the cut faces the viewer
+      for (var layer = 0; layer < p.layers; layer += 1) {
+        var outerRadius = R * (p.layers - layer) / p.layers, innerRadius = R * (p.layers - layer - 1) / p.layers;
+        var role = layer === 0 && p.layers > 1 ? roleList[0] : roleList[Math.min(5, Math.round(layer * 5 / (p.layers - 1)))];
+        var material = c.m(role + "");
+        var sphere = new THREE.Mesh(new THREE.SphereGeometry(outerRadius, 48, 28, 0, Math.PI * 1.5), material);
+        material.side = THREE.DoubleSide;
+        c.body.add(sphere);
+        var capA = new THREE.Mesh(new THREE.RingGeometry(innerRadius, outerRadius, 40, 1, HALF_PI, Math.PI), material);
+        var capB = new THREE.Mesh(new THREE.RingGeometry(innerRadius, outerRadius, 40, 1, HALF_PI, Math.PI), material);
+        capB.rotation.y = -HALF_PI;
+        c.body.add(capA); c.body.add(capB);
+      }
+      c.anchor("crust", -R, 0, 0); c.anchor("mantle", -R * 0.65, 0, 0); c.anchor("core", -R * 0.15, 0, 0);
+    }
+  });
+
+  define("wave", {
+    defaultMotion: "oscillate", anchors: ["start", "end", "crest", "trough"],
+    params: { amplitude: number(0.3, 0.05, 1), wavelength: number(1, 0.3, 3), length: number(4, 1, 8) },
+    build: function (c, p) {
+      var curve = new THREE.Curve();
+      curve.getPoint = function (t, target) { var x = -p.length / 2 + t * p.length; return (target || new THREE.Vector3()).set(x, p.amplitude * Math.sin(TAU * (x + p.length / 2) / p.wavelength), 0); };
+      var mover = new THREE.Group(); c.body.add(mover);
+      mover.add(new THREE.Mesh(new THREE.TubeGeometry(curve, Math.min(400, Math.ceil(p.length / p.wavelength * 24)), 0.035, 8, false), c.main("cold")));
+      c.mover = mover; c.moverAmplitude = p.wavelength * 0.5; c.oscillateAxis = "x";
+      c.anchor("start", -p.length / 2, 0, 0, mover); c.anchor("end", p.length / 2, 0, 0, mover);
+      c.anchor("crest", -p.length / 2 + p.wavelength / 4, p.amplitude, 0, mover); c.anchor("trough", -p.length / 2 + p.wavelength * 0.75, -p.amplitude, 0, mover);
+    }
+  });
+
+  define("heart", {
+    defaultMotion: "pulse", container: true, anchors: ["left_ventricle", "right_ventricle", "left_atrium", "right_atrium", "aorta", "pulmonary_artery", "vena_cava"],
+    params: { size: number(1, 0.4, 2.5) },
+    build: function (c, p) {
+      var wallMaterial = c.main("organic");
+      function chamber(radius, scale, position, tiltZ, bloodRole) {
+        var wall = latheMesh(sphereShellProfile(radius, radius * 0.8), wallMaterial, 36);
+        wall.scale.set(scale[0], scale[1], scale[2]); wall.position.set(position[0], position[1], position[2]); wall.rotation.z = tiltZ;
+        var blood = new THREE.Mesh(new THREE.SphereGeometry(radius * 0.79, 28, 20), c.m(bloodRole));
+        blood.scale.copy(wall.scale); blood.position.copy(wall.position); blood.rotation.copy(wall.rotation);
+        blood.userData.capRole = bloodRole;
+        c.body.add(wall); c.body.add(blood); c.housed(wall); c.housed(blood);
+        return wall;
+      }
+      chamber(0.55, [0.9, 1.3, 0.9], [0.3, -0.25, 0], -0.3, "hot");
+      chamber(0.5, [0.85, 1.1, 0.85], [-0.42, -0.12, 0.2], 0.2, "cold");
+      chamber(0.3, [1, 0.9, 0.9], [0.42, 0.28, -0.18], 0, "hot");
+      chamber(0.32, [1, 0.9, 0.9], [-0.55, 0.22, 0.02], 0, "cold");
+      function vessel(path, radii, role) {
+        var part = sweepShape(path, radii, role);
+        c.body.add(part);
+        return part;
+      }
+      vessel([[0.2, 0.35, 0], [0.2, 0.8, 0], [0.05, 1.1, 0], [-0.3, 1.0, 0], [-0.4, 0.62, 0]], [0.15, 0.14, 0.13, 0.12], "hot");
+      vessel([[-0.25, 0.28, 0.35], [-0.28, 0.62, 0.32], [-0.58, 0.88, 0.22]], [0.12, 0.11, 0.08], "cold");
+      vessel([[-0.62, 1.1, 0.02], [-0.6, 0.45, 0.02]], [0.1, 0.1], "cold");
+      c.body.scale.setScalar(p.size);
+      c.anchor("left_ventricle", 0.35, -0.3, 0.45); c.anchor("right_ventricle", -0.5, -0.1, 0.6); c.anchor("left_atrium", 0.45, 0.3, -0.1); c.anchor("right_atrium", -0.58, 0.25, 0.25);
+      c.anchor("aorta", 0.2, 0.9, 0); c.anchor("pulmonary_artery", -0.4, 0.75, 0.3); c.anchor("vena_cava", -0.62, 0.8, 0.02);
+    }
+  });
+
+  // ===========================================================================
+  // World: the registry of parts in a scene
+  //
+  // register() adds a part; checkHousings() cuts open every container that
+  // fully encloses another part (the rule that keeps internals visible, not left
+  // to the model); update() runs default and explicit motion and the 300 ms
+  // build-up of new parts.
+  // ===========================================================================
+
+  function easeOut(progress) { return 1 - Math.pow(1 - progress, 3); }
+
+  function createWorld(scene) {
+    var parts = [];
+    var motions = new Map();
+    var totalTriangles = 0;
+    var idCounter = 0;
+
+    function trianglesOf(part) {
+      var triangles = 0;
+      part.traverse(function (node) {
+        if (node.isMesh) { triangles += (node.geometry.index ? node.geometry.index.count : node.geometry.attributes.position.count) / 3; }
+      });
+      return triangles;
+    }
+
+    // Bounds at the part's real size, even while it is still growing in.
+    function boundsOf(part) {
+      var data = part.userData;
+      var saved = null;
+      if (data.baseScale && data.growFactor !== undefined && data.growFactor < 1) { saved = part.scale.clone(); part.scale.copy(data.baseScale); }
+      part.updateMatrixWorld(true);
+      var box = new THREE.Box3();
+      ownMeshes(part).forEach(function (mesh) { mesh.geometry.computeBoundingBox(); box.union(mesh.geometry.boundingBox.clone().applyMatrix4(mesh.matrixWorld)); });
+      if (saved) { part.scale.copy(saved); part.updateMatrixWorld(true); }
+      return box;
+    }
+
+    function volumeOf(box) { var size = box.getSize(new THREE.Vector3()); return size.x * size.y * size.z; }
+
+    function register(part, options) {
+      var settings = options || {};
+      if (parts.length >= MAXIMUM_PARTS) { throw new Error("too many parts (the limit is " + MAXIMUM_PARTS + ")"); }
+      var triangles = trianglesOf(part);
+      if (totalTriangles + triangles > MAXIMUM_TOTAL_TRIANGLES) { throw new Error("the scene is too detailed"); }
+      totalTriangles += triangles;
+      idCounter += 1;
+      part.userData.partId = "part" + idCounter;
+      part.userData.triangles = triangles;
+      if (settings.solid) { part.userData.solid = true; }
+      part.userData.baseScale = part.scale.clone();
+      part.userData.growFactor = undefined;
+      part.userData.growStart = null;
+      if (!part.parent) { scene.add(part); }
+      parts.push(part);
+      if (part.userData.defaultMotion) { motions.set(part, { motion: part.userData.defaultMotion, speed: 0.6, explicit: false }); }
+      var data = part.userData;
+      if (!data.solid && !data.seeThrough && (settings.housing || (data.container && data.housingMeshes))) { cutaway(part, { wedge: true }); }
+      return part;
+    }
+
+    function unregister(part) {
+      var index = parts.indexOf(part);
+      if (index >= 0) { parts.splice(index, 1); totalTriangles = Math.max(0, totalTriangles - (part.userData.triangles || 0)); }
+      motions.delete(part);
+      if (part.parent) { part.parent.remove(part); }
+      part.traverse(function (node) { if (node.geometry) { node.geometry.dispose(); } });
+    }
+
+    function checkHousings() {
+      var cutNow = [];
+      var boxes = parts.map(boundsOf);
+      parts.forEach(function (outer, outerIndex) {
+        var data = outer.userData;
+        if (!data.container || data.seeThrough || data.solid || data.isCutAway || data.isGhost) { return; }
+        var outerBox = boxes[outerIndex];
+        var size = outerBox.getSize(new THREE.Vector3());
+        if (Math.min(size.x, size.y, size.z) < 0.25) { return; } // a plate is not a housing
+        var roomy = outerBox.clone().expandByScalar(0.03 * Math.max(size.x, size.y, size.z));
+        var outerVolume = volumeOf(outerBox);
+        var enclosesSomething = parts.some(function (inner, innerIndex) {
+          if (inner === outer) { return false; }
+          var innerBox = boxes[innerIndex];
+          return !innerBox.isEmpty() && roomy.containsBox(innerBox) && volumeOf(innerBox) < outerVolume * 0.7;
+        });
+        if (enclosesSomething) { cutaway(outer, { wedge: true }); cutNow.push(outer); }
+      });
+      return cutNow;
+    }
+
+    function animate(part, motion, options) {
+      var settings = options || {};
+      var speed = clampNumber(typeof settings.speed === "number" && isFinite(settings.speed) ? settings.speed : 1, 0.1, 6);
+      var entry = { motion: motion, speed: speed, explicit: true };
+      if (motion === "path") {
+        entry.sampler = polylineSampler(vectorsFrom((Array.isArray(settings.path) ? settings.path : []).map(cleanPoint).filter(Boolean).slice(0, 12)));
+        entry.seconds = clampNumber(typeof settings.seconds === "number" && isFinite(settings.seconds) ? settings.seconds : 4, 0.5, 60);
+        entry.basePosition = part.position.clone();
+      } else if (["spin", "oscillate", "pulse"].indexOf(motion) < 0) { return false; }
+      motions.set(part, entry);
+      return true;
+    }
+
+    function motionOf(part) { return motions.get(part) || null; }
+
+    function update(nowMilliseconds) {
+      var seconds = nowMilliseconds / 1000;
+      parts.forEach(function (part) {
+        var data = part.userData;
+        if (data.growFactor !== 1) {
+          if (data.growStart === null) { data.growStart = nowMilliseconds; }
+          var progress = clampNumber((nowMilliseconds - data.growStart) / 300, 0, 1);
+          data.growFactor = progress;
+          part.scale.copy(data.baseScale).multiplyScalar(0.01 + 0.99 * easeOut(progress));
+        }
+      });
+      motions.forEach(function (entry, part) {
+        if (entry.motion === "path") {
+          var travelled = seconds * entry.speed / entry.seconds;
+          part.position.copy(entry.sampler(travelled, new THREE.Vector3()));
+        } else { applyMotion(part, entry.motion, seconds * entry.speed); }
+      });
+    }
+
+    function bounds() {
+      var box = new THREE.Box3();
+      parts.forEach(function (part) { box.union(boundsOf(part)); });
+      return box;
+    }
+
+    return { parts: parts, register: register, unregister: unregister, checkHousings: checkHousings, animate: animate, motionOf: motionOf, update: update, bounds: bounds, boundsOf: boundsOf };
+  }
+
+  function describe() {
+    var description = { roles: ROLE_NAMES.slice(), media: FLOW_MEDIA.slice(), kinds: {} };
+    Object.keys(kinds).forEach(function (name) { description.kinds[name] = { params: JSON.parse(JSON.stringify(kinds[name].params)), anchors: kinds[name].anchors.slice() }; });
+    return description;
+  }
+
+  global.LessonParts = {
+    kinds: kinds, roles: ROLE_NAMES, build: build, clampParams: clampParams, describe: describe, isPaletteMaterial: isPaletteMaterial,
+    primitive: primitive, lathe: latheShape, extrude: extrudeShape, tube: tubeShape, sweep: sweepShape, surface: surfaceShape, subtract: subtract,
+    cutaway: cutaway, applyGhost: applyGhost, clearGhost: clearGhost, applyMotion: applyMotion, createFlow: createFlow, flowMedia: FLOW_MEDIA, createWorld: createWorld,
+    ownMeshes: ownMeshes, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR
+  };
+})(typeof window !== "undefined" ? window : globalThis);
+
+// ===========================================================================
+// 3b. The helper API the model's code calls (DOM-free; the page supplies hooks)
+// ===========================================================================
+(function (global) {
+  "use strict";
+  var THREE = global.THREE;
+  var Parts = global.LessonParts;
+  if (!THREE || !Parts) { return; }
+
+  // hooks: say(sentence), photo(query), label(object, text), highlight(part), view(position, target), frameScene()
+  function create(options) {
+    var scene = options.scene, world = options.world, hooks = options.hooks;
+    var flows = [];
+      // ---- Options shared by every helper that makes a part ----
+
+    function vectorOption(value, fallback) {
+      if (Array.isArray(value) && value.length >= 3 && value.slice(0, 3).every(function (entry) { return typeof entry === "number" && isFinite(entry); })) { return value; }
+      return fallback;
+    }
+
+    // Places, registers and returns a freshly built part.
+    function addPart(part, options) {
+      if (!part) { throw new Error("could not build that part"); }
+      var settings = options && typeof options === "object" ? options : {};
+      var at = vectorOption(settings.at, [0, 0, 0]), rotation = vectorOption(settings.rot, [0, 0, 0]);
+      part.position.set(Math.max(-50, Math.min(50, at[0])), Math.max(-50, Math.min(50, at[1])), Math.max(-50, Math.min(50, at[2])));
+      part.rotation.set(rotation[0], rotation[1], rotation[2]);
+      if (typeof settings.scale === "number" && isFinite(settings.scale)) { part.scale.setScalar(Math.max(0.05, Math.min(20, settings.scale))); }
+      else if (Array.isArray(settings.scale) && settings.scale.length >= 3) { part.scale.set(settings.scale[0] || 1, settings.scale[1] || 1, settings.scale[2] || 1); }
+      var parent = settings.parent && settings.parent.isObject3D ? settings.parent : null;
+      if (parent) { parent.add(part); }
+      return world.register(part, { solid: !!settings.solid, housing: !!settings.housing });
+    }
+
+    function roleOf(options) { return options && typeof options === "object" && typeof options.role === "string" ? options.role : null; }
+
+      // ---- The helper API ----
+
+    var api = {
+      PI: Math.PI,
+      console: { log: function () {}, warn: function () {}, error: function () {} },
+
+      // Narration: closes the previous beat and starts the next. The app speaks it.
+      say: function (text) {
+        if (typeof text !== "string" || !text.trim()) { throw new Error("say needs a sentence"); }
+        hooks.say(text.trim().slice(0, 600));
+      },
+      // A real photo for this beat: the app searches for it and shows it beside the object.
+      photo: function (query) {
+        if (typeof query !== "string" || !query.trim()) { throw new Error("photo needs a search phrase"); }
+        hooks.photo(query.trim().slice(0, 100));
+      },
+
+      // Primitives
+      box: function (width, height, depth, options) { return addPart(Parts.primitive("box", [width, height, depth], roleOf(options)), options); },
+      sphere: function (radius, options) { return addPart(Parts.primitive("sphere", [radius], roleOf(options)), options); },
+      cyl: function (radius, height, options) { return addPart(Parts.primitive("cylinder", [radius, height], roleOf(options)), options); },
+      cone: function (radius, height, options) { return addPart(Parts.primitive("cone", [radius, height], roleOf(options)), options); },
+      torus: function (radius, tube, options) { return addPart(Parts.primitive("torus", [radius, tube], roleOf(options)), options); },
+      lathe: function (profile, options) { return addPart(Parts.lathe(profile, roleOf(options)), options); },
+      extrude: function (outline, depth, options) { return addPart(Parts.extrude(outline, depth, options, roleOf(options)), options); },
+      tube: function (path, radius, options) { return addPart(Parts.tube(path, radius, roleOf(options)), options); },
+      sweep: function (path, radii, options) { return addPart(Parts.sweep(path, radii, roleOf(options)), options); },
+      surface: function (callback, columns, rows, options) { return addPart(Parts.surface(callback, columns, rows, roleOf(options)), options); },
+
+      // Booleans, housings and glass
+      subtract: function (partA, partB, options) {
+        var result = Parts.subtract(partA, partB);
+        world.unregister(partA); world.unregister(partB);
+        return addPart(result, options);
+      },
+      cutaway: function (part, options) {
+        var outcome = Parts.cutaway(part, options && typeof options === "object" ? options : { wedge: true });
+        return part;
+      },
+      housing: function (part) { if (!part.userData.isCutAway) { api.cutaway(part, { wedge: true }); } return part; },
+      ghost: function (part, opacity) { Parts.applyGhost(part, opacity); return part; },
+      group: function (items, options) {
+        var group = new THREE.Group();
+        (Array.isArray(items) ? items : []).forEach(function (item) { if (item && item.isObject3D) { if (item.parent) { item.parent.remove(item); } group.add(item); } });
+        group.anchor = function (name) {
+          var found = null;
+          group.children.forEach(function (child) { if (!found && child.userData && child.userData.anchors && child.userData.anchors[name]) { found = child.userData.anchors[name]; } });
+          return found || group;
+        };
+        var settings = options && typeof options === "object" ? options : {};
+        var at = vectorOption(settings.at, [0, 0, 0]), rotation = vectorOption(settings.rot, [0, 0, 0]);
+        group.position.set(at[0], at[1], at[2]); group.rotation.set(rotation[0], rotation[1], rotation[2]);
+        if (typeof settings.scale === "number" && isFinite(settings.scale)) { group.scale.setScalar(Math.max(0.05, Math.min(20, settings.scale))); }
+        scene.add(group);
+        return group;
+      },
+      remove: function (part) {
+        if (!part || !part.isObject3D) { return; }
+        part.traverse(function (node) { if (node.userData && node.userData.partId !== undefined && world.parts.indexOf(node) >= 0) { world.unregister(node); } });
+        if (part.parent) { part.parent.remove(part); }
+      },
+
+      // Motion and flow
+      animate: function (part, motion, options) {
+        if (!world.animate(part, motion, options)) { throw new Error("animate motion must be spin, oscillate, pulse or path"); }
+        return part;
+      },
+      flow: function (path, medium, options) {
+        var created = Parts.createFlow(path, Parts.flowMedia.indexOf(medium) >= 0 ? medium : "air");
+        scene.add(created.group);
+        flows.push({ flow: created });
+        while (flows.length > 8) { var oldest = flows.shift(); scene.remove(oldest.flow.group); oldest.flow.dispose(); }
+        return created.group;
+      },
+
+      // Annotation and camera
+      label: function (target, text) {
+        if (!target || !target.isObject3D) { throw new Error("label needs a part or an anchor"); }
+        hooks.label(target, String(text).slice(0, 40));
+      },
+      // World position of a part or an anchor as [x, y, z], so pipes and flows can start and end exactly on a part.
+    pos: function (target) {
+      if (!target || !target.isObject3D) { throw new Error("pos needs a part or an anchor"); }
+      target.updateWorldMatrix(true, false);
+      var worldPosition = new THREE.Vector3().setFromMatrixPosition(target.matrixWorld);
+      return [Number(worldPosition.x.toFixed(3)), Number(worldPosition.y.toFixed(3)), Number(worldPosition.z.toFixed(3))];
+    },
+    highlight: function (part) { if (part && part.isObject3D) { hooks.highlight(part); } },
+      view: function (position, target) {
+        var from = vectorOption(position, null), to = vectorOption(target, [0, 0.4, 0]);
+        hooks.view(from ? new THREE.Vector3(from[0], from[1], from[2]) : null, new THREE.Vector3(to[0], to[1], to[2]));
+      }
+    };
+
+    // One helper per library kind: gear({ teeth: 12, at: [0, 0, 0] }).
+    Object.keys(Parts.kinds).forEach(function (kindName) {
+      api[kindName] = function (options) {
+        var settings = options && typeof options === "object" ? options : {};
+        return addPart(Parts.build(kindName, settings, roleOf(settings)), settings);
+      };
+    });
+    api.fan = api.bladeRing;
+    api.piston = api.pistonCylinder;
+
+
+    function updateFlows(nowMilliseconds) { flows.forEach(function (entry) { entry.flow.update(nowMilliseconds); }); }
+
+    return { api: api, updateFlows: updateFlows, flowCount: function () { return flows.length; } };
+  }
+
+  global.LessonApi = { create: create };
+})(typeof window !== "undefined" ? window : globalThis);
+
+// ===========================================================================
+// 4. The page runtime (needs a DOM and WebGL; not loaded by the bun tests)
+// ===========================================================================
 (function () {
   "use strict";
   var THREE = window.THREE;
-  var canvas = document.getElementById("studio-canvas");
+  var Parts = window.LessonParts;
+  var canvas = typeof document !== "undefined" && document.getElementById ? document.getElementById("studio-canvas") : null;
+  if (!THREE || !Parts || !canvas) { return; }
   var labelLayer = document.querySelector(".sd-callouts");
   var labelSvg = document.getElementById("sd-callout-svg");
 
-  // ---- Scene ---------------------------------------------------------------
+  // ---- Scene: Visualize Engine A's studio light, a transparent background ---------------
 
   var renderer = new THREE.WebGLRenderer({ canvas: canvas, antialias: true, alpha: true, premultipliedAlpha: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   renderer.setClearColor(0x000000, 0);
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.06;
 
   var scene = new THREE.Scene(); // background stays null: the desktop shows through
-  var camera = new THREE.PerspectiveCamera(40, 1, 0.1, 200);
-  camera.position.set(0, 1.5, 9);
+  var camera = new THREE.PerspectiveCamera(40, 1, 0.1, 300);
+  camera.position.set(2.5, 3, 9);
 
   var controls = new THREE.OrbitControls(camera, canvas);
   controls.target.set(0, 0.4, 0);
@@ -45,134 +2122,164 @@
   controls.enableRotate = true; // left-drag
   controls.update();
 
-  scene.add(new THREE.HemisphereLight(0xffffff, 0x556677, 0.95));
-  scene.add(new THREE.AmbientLight(0xffffff, 0.35));
-  var keyLight = new THREE.DirectionalLight(0xffffff, 1.1);
-  keyLight.position.set(4, 6, 5);
-  scene.add(keyLight);
+  scene.add(new THREE.HemisphereLight(0xf8f7f2, 0xc8c5bc, 0.68));
+  var keyLight = new THREE.DirectionalLight(0xfff6ea, 1.85); keyLight.position.set(4, 6, 5); scene.add(keyLight);
+  var fillLight = new THREE.DirectionalLight(0xdce8ff, 0.75); fillLight.position.set(-5, 2, 3); scene.add(fillLight);
+  var rimLight = new THREE.DirectionalLight(0xfff2e2, 0.55); rimLight.position.set(-2, 4, -5); scene.add(rimLight);
 
   canvas.__studioStage = { scene: scene, camera: camera, renderer: renderer, controls: controls };
 
-  // ---- State ---------------------------------------------------------------
+  var world = Parts.createWorld(scene);
 
-  var beats = [];
-  var partsById = {};
-  var labels = [];          // {target, text, chip, line, halo, dot}
-  var flows = [];           // {fromId, toId, group, dots, head, line}
-  var tweens = [];          // {startTime, duration, update(progress)}
+  // ---- State ------------------------------------------------------------------------
+
+  var beats = [];              // {say, statements: [], started}
+  var labels = [];             // {target, object, chip, line, halo, dot}
+  var tweens = [];
   var cameraTween = null;
+  var userTookCamera = false;
+  var explicitViewThisBeat = false;
+  var frameTimer = null;
+  var labelCounter = 0;
+  var stats = { statementsRun: 0, statementsSkipped: 0, skippedReasons: [], say: 0, autoCutaways: 0, firstStatementAt: null, lastStatementAt: null };
 
-  var studio = {
-    steps: [],
-    currentStep: -1,
-    variant: null,
-    pause: function () {},
-    seekStep: seekStep
-  };
+  var studio = { steps: [], currentStep: -1, variant: null, pause: function () {}, seekStep: seekStep };
   window.__studio = studio;
 
-  window.__live = {
-    addBeat: addBeat,
-    partCount: function () { return Object.keys(partsById).length; },
-    labelCount: function () { return labels.length; },
-    // For tests and the harness: where a part's label anchor is on screen right now.
-    screenPositionOfPart: function (partId) {
-      var part = partsById[partId];
-      return part ? projectToScreen(part) : null;
-    }
-  };
-
-  function addBeat(beat) {
-    if (!beat || typeof beat.say !== "string") { return; }
-    var index = beats.length;
-    beats.push(beat);
-    var callouts = [];
-    (beat.ops || []).forEach(function (operation) {
-      if (operation.op === "label") { callouts.push({ target: operation.partId, label: operation.text }); }
-    });
-    studio.steps.push({ step: index, title: "", narration: beat.say, callouts: callouts });
+  function postToApp(message) {
+    try { window.webkit.messageHandlers.deskbuddyLesson.postMessage(message); } catch (ignored) { /* not inside the app */ }
   }
 
-  // ---- Applying a beat --------------------------------------------------------
+  // ---- Statements: run one, in order, each inside its own try/catch ----------------------
+
+  var sandbox = null;
+
+  function runStatement(statement) {
+    var outcome = sandbox.run(statement);
+    var now = performance.now();
+    if (stats.firstStatementAt === null) { stats.firstStatementAt = now; }
+    stats.lastStatementAt = now;
+    if (outcome.ok) { stats.statementsRun += 1; }
+    else {
+      stats.statementsSkipped += 1;
+      if (stats.skippedReasons.length < 40) { stats.skippedReasons.push(outcome.error + "  <-  " + statement.slice(0, 120)); }
+    }
+    stats.autoCutaways += world.checkHousings().length;
+    scheduleFraming();
+  }
+
+  var scanner = window.LessonScanner.create();
+
+  function handleStatement(statement) {
+    if (/^say\s*\(/.test(statement)) { runStatement(statement); return; }
+    var beat = beats[beats.length - 1];
+    // Before the first say(): set-up code runs at once. After it: now if the narrator is already on that beat, else when it gets there.
+    if (!beat || beat.started) { runStatement(statement); } else { beat.statements.push(statement); }
+  }
+
+  function feed(text) {
+    if (typeof text !== "string") { return; }
+    scanner.push(text).forEach(handleStatement);
+  }
+
+  function finish() {
+    scanner.finish().forEach(handleStatement);
+    postToApp({ type: "liveFinished", beats: beats.length });
+  }
 
   function seekStep(stepIndex) {
     var beat = beats[stepIndex];
     if (!beat) { return; }
     studio.currentStep = stepIndex;
     clearLabels();
-    clearFlows();
-    var operations = beat.ops || [];
-    // Parts first, so labels and flows in the same beat can refer to them.
-    operations.forEach(function (operation) { if (operation.op === "part") { addPart(operation); } });
-    operations.forEach(function (operation) {
-      if (operation.op === "label") { addLabel(operation); }
-      else if (operation.op === "flow") { addFlow(operation); }
-      else if (operation.op === "highlight") { highlightPart(operation.partId); }
-      else if (operation.op === "camera") { moveCamera(operation); }
-    });
+    explicitViewThisBeat = false;
+    beat.started = true;
+    var queued = beat.statements;
+    beat.statements = [];
+    queued.forEach(runStatement);
   }
 
-  function addPart(spec) {
-    if (partsById[spec.id]) { return; } // replayed beat: the part is already there
-    var size = spec.size;
-    var geometry;
-    var doubleSided = false;
-    switch (spec.shape) {
-      case "box": geometry = new THREE.BoxGeometry(size[0], size[1], size[2]); break;
-      case "cylinder": geometry = new THREE.CylinderGeometry(size[0], size[0], size[1], 40); break;
-      case "cone": geometry = new THREE.ConeGeometry(size[0], size[1], 40); break;
-      case "sphere": geometry = new THREE.SphereGeometry(size[0], 32, 20); break;
-      case "torus": geometry = new THREE.TorusGeometry(size[0], size[1], 16, 64); break;
-      case "tube": geometry = new THREE.CylinderGeometry(size[0], size[0], size[1], 40, 1, true); doubleSided = true; break;
-      default: return;
+  var built = window.LessonApi.create({
+    scene: scene, world: world,
+    hooks: {
+      say: function (sentence) {
+        var index = beats.length;
+        beats.push({ say: sentence, statements: [], started: false });
+        stats.say += 1;
+        studio.steps.push({ step: index, title: "", narration: sentence, callouts: [] });
+        postToApp({ type: "liveBeat", index: index, say: sentence });
+      },
+      photo: function (query) { postToApp({ type: "livePhoto", beatIndex: Math.max(0, beats.length - 1), query: query }); },
+      label: function (target, text) { addLabel({ object: target, text: text }); },
+      highlight: highlightPart,
+      view: function (position, target) {
+        explicitViewThisBeat = true;
+        if (!position) { frameScene(); return; }
+        moveCamera(position, target);
+      }
     }
-    var material = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(spec.color || "#9fd8ff"),
-      metalness: 0.15,
-      roughness: 0.45,
-      emissive: new THREE.Color(0x000000),
-      side: doubleSided ? THREE.DoubleSide : 0
-    });
-    var mesh = new THREE.Mesh(geometry, material);
-    mesh.position.set(spec.position[0], spec.position[1], spec.position[2]);
-    mesh.rotation.set(spec.rotation[0], spec.rotation[1], spec.rotation[2]);
-    var parent = spec.parent && partsById[spec.parent];
-    (parent || scene).add(mesh);
-    partsById[spec.id] = mesh;
+  });
+  sandbox = window.LessonSandbox.create({ api: built.api });
 
-    // Grow in so a new part is noticed rather than popping into place.
-    mesh.scale.setScalar(0.01);
-    startTween(450, function (progress) { mesh.scale.setScalar(0.01 + 0.99 * easeOut(progress)); });
+  // ---- Camera ---------------------------------------------------------------------------------
+
+  function easeOut(progress) { return 1 - Math.pow(1 - progress, 3); }
+  function easeInOut(progress) { return progress < 0.5 ? 4 * progress * progress * progress : 1 - Math.pow(-2 * progress + 2, 3) / 2; }
+  function startTween(durationMilliseconds, update) { tweens.push({ startTime: performance.now(), duration: durationMilliseconds, update: update }); }
+
+  function moveCamera(toPosition, toTarget) {
+    cameraTween = { startTime: performance.now(), duration: 900, fromPosition: camera.position.clone(), toPosition: toPosition, fromTarget: controls.target.clone(), toTarget: toTarget };
+  }
+  controls.addEventListener("start", function () { userTookCamera = true; cameraTween = null; }); // the user took over
+
+  // Keeps everything built so far in view, from the current viewing direction.
+  function frameScene() {
+    var box = world.bounds();
+    if (box.isEmpty()) { return; }
+    var center = box.getCenter(new THREE.Vector3());
+    var radius = Math.max(box.getSize(new THREE.Vector3()).length() / 2, 0.6);
+    var verticalHalf = THREE.MathUtils.degToRad(camera.fov / 2);
+    var horizontalHalf = Math.atan(Math.tan(verticalHalf) * camera.aspect);
+    var distance = radius / Math.sin(Math.min(verticalHalf, horizontalHalf)) * 1.08;
+    var direction = new THREE.Vector3().subVectors(camera.position, controls.target);
+    if (direction.lengthSq() < 1e-6) { direction.set(0.25, 0.35, 1); }
+    direction.normalize();
+    moveCamera(center.clone().addScaledVector(direction, distance), center);
   }
 
-  function highlightPart(partId) {
-    var mesh = partsById[partId];
-    if (!mesh) { return; }
+  function scheduleFraming() {
+    if (userTookCamera || explicitViewThisBeat) { return; }
+    clearTimeout(frameTimer);
+    frameTimer = setTimeout(function () { if (!userTookCamera && !explicitViewThisBeat) { frameScene(); } }, 140);
+  }
+
+  // ---- Highlight ------------------------------------------------------------------------------
+
+  function highlightPart(part) {
+    var materials = [];
+    Parts.ownMeshes(part).forEach(function (mesh) {
+      (Array.isArray(mesh.material) ? mesh.material : [mesh.material]).forEach(function (material) {
+        if (material.emissive && materials.indexOf(material) < 0) { materials.push({ material: material, base: material.emissive.clone(), baseIntensity: material.emissiveIntensity }); }
+      });
+    });
+    materials = materials.filter(function (entry, index, all) { return all.findIndex(function (other) { return other.material === entry.material; }) === index; });
     startTween(1100, function (progress) {
       var pulse = Math.sin(progress * Math.PI);
-      mesh.material.emissive.setRGB(0.55 * pulse, 0.5 * pulse, 0.15 * pulse);
+      materials.forEach(function (entry) { entry.material.emissive.setRGB(entry.base.r + 0.55 * pulse, entry.base.g + 0.5 * pulse, entry.base.b + 0.15 * pulse); entry.material.emissiveIntensity = 1; });
+      if (progress >= 1) { materials.forEach(function (entry) { entry.material.emissive.copy(entry.base); entry.material.emissiveIntensity = entry.baseIntensity; }); }
     });
   }
 
-  function moveCamera(spec) {
-    cameraTween = {
-      startTime: performance.now(), duration: 900,
-      fromPosition: camera.position.clone(), toPosition: new THREE.Vector3(spec.position[0], spec.position[1], spec.position[2]),
-      fromTarget: controls.target.clone(), toTarget: new THREE.Vector3(spec.target[0], spec.target[1], spec.target[2])
-    };
-  }
-  controls.addEventListener("start", function () { cameraTween = null; }); // the user took over
-
-  // ---- Labels (same DOM as the director's callouts) -------------------------------
+  // ---- Labels (same DOM as the director's callouts) -----------------------------------------------
 
   var SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 
   function addLabel(spec) {
-    var part = partsById[spec.partId];
-    if (!part) { return; }
+    labelCounter += 1;
+    var targetId = "label" + labelCounter;
     var chip = document.createElement("div");
     chip.className = "sd-callout-chip";
-    chip.setAttribute("data-target", spec.partId);
+    chip.setAttribute("data-target", targetId);
     chip.setAttribute("data-visible", "false");
     chip.textContent = spec.text;
     labelLayer.appendChild(chip);
@@ -186,7 +2293,9 @@
     dot.setAttribute("class", "sd-callout-dot");
     dot.setAttribute("r", "3");
     [line, halo, dot].forEach(function (node) { node.style.display = "none"; labelSvg.appendChild(node); });
-    labels.push({ target: spec.partId, part: part, chip: chip, line: line, halo: halo, dot: dot });
+    labels.push({ target: targetId, object: spec.object, chip: chip, line: line, halo: halo, dot: dot });
+    // The label appears when the statement that creates it runs, which is as the voice reaches that part.
+    if (window.__deskbuddyRevealLabels) { window.__deskbuddyRevealLabels([{ target: targetId, offsetSeconds: 0 }]); }
   }
 
   function clearLabels() {
@@ -196,29 +2305,25 @@
   }
 
   var scratchVector = null;
-  function projectToScreen(mesh) {
+  function projectToScreen(object) {
     scratchVector = scratchVector || new THREE.Vector3();
-    mesh.getWorldPosition(scratchVector);
+    object.getWorldPosition(scratchVector);
     scratchVector.project(camera);
     var width = canvas.clientWidth || window.innerWidth;
     var height = canvas.clientHeight || window.innerHeight;
-    return {
-      x: (scratchVector.x * 0.5 + 0.5) * width,
-      y: (-scratchVector.y * 0.5 + 0.5) * height,
-      inFront: scratchVector.z > -1 && scratchVector.z < 1
-    };
+    return { x: (scratchVector.x * 0.5 + 0.5) * width, y: (-scratchVector.y * 0.5 + 0.5) * height, inFront: scratchVector.z > -1 && scratchVector.z < 1 };
   }
 
   // Chip beside its part, leader line from the part to the chip's nearest edge,
   // like the director: recomputed every frame, so labels follow the part when
-  // the object rotates or moves.
+  // the object rotates, moves or animates.
   function layoutLabels() {
     var viewportWidth = window.innerWidth;
     var viewportHeight = window.innerHeight;
     var margin = 12;
     var placedBoxes = [];
     labels.forEach(function (label) {
-      var anchor = projectToScreen(label.part);
+      var anchor = projectToScreen(label.object);
       var onScreen = anchor.inFront && anchor.x > -30 && anchor.x < viewportWidth + 30 && anchor.y > -30 && anchor.y < viewportHeight + 30;
       if (!onScreen) {
         label.chip.setAttribute("data-visible", "false");
@@ -254,66 +2359,7 @@
     });
   }
 
-  // ---- Flow arrows: dots travelling from one part to another ---------------------
-
-  var yAxis = null, flowDirection = null, flowFrom = null, flowTo = null;
-
-  function addFlow(spec) {
-    var fromPart = partsById[spec.from], toPart = partsById[spec.to];
-    if (!fromPart || !toPart) { return; }
-    var material = new THREE.MeshBasicMaterial({ color: new THREE.Color("#4fd1ff") });
-    var group = new THREE.Group();
-    var head = new THREE.Mesh(new THREE.ConeGeometry(0.12, 0.34, 20), material);
-    group.add(head);
-    var dots = [];
-    for (var dotIndex = 0; dotIndex < 5; dotIndex += 1) {
-      var dot = new THREE.Mesh(new THREE.SphereGeometry(0.075, 12, 8), material);
-      group.add(dot);
-      dots.push(dot);
-    }
-    scene.add(group);
-    flows.push({ fromPart: fromPart, toPart: toPart, group: group, head: head, dots: dots, material: material });
-  }
-
-  function clearFlows() {
-    flows.forEach(function (flow) {
-      scene.remove(flow.group);
-      flow.group.traverse(function (node) { if (node.geometry) { node.geometry.dispose(); } });
-      flow.material.dispose();
-    });
-    flows = [];
-  }
-
-  function updateFlows(nowMilliseconds) {
-    if (!flows.length) { return; }
-    yAxis = yAxis || new THREE.Vector3(0, 1, 0);
-    flowDirection = flowDirection || new THREE.Vector3();
-    flowFrom = flowFrom || new THREE.Vector3();
-    flowTo = flowTo || new THREE.Vector3();
-    flows.forEach(function (flow) {
-      flow.fromPart.getWorldPosition(flowFrom);
-      flow.toPart.getWorldPosition(flowTo);
-      flowDirection.subVectors(flowTo, flowFrom);
-      var length = flowDirection.length();
-      if (length < 0.001) { return; }
-      flowDirection.divideScalar(length);
-      flow.head.quaternion.setFromUnitVectors(yAxis, flowDirection);
-      flow.head.position.copy(flowTo).addScaledVector(flowDirection, -0.2);
-      flow.dots.forEach(function (dot, dotIndex) {
-        var progress = ((nowMilliseconds / 1700) + dotIndex / flow.dots.length) % 1;
-        dot.position.copy(flowFrom).addScaledVector(flowDirection, progress * Math.max(0, length - 0.35));
-      });
-    });
-  }
-
-  // ---- Tweens and the frame loop -------------------------------------------------
-
-  function easeOut(progress) { return 1 - Math.pow(1 - progress, 3); }
-  function easeInOut(progress) { return progress < 0.5 ? 4 * progress * progress * progress : 1 - Math.pow(-2 * progress + 2, 3) / 2; }
-
-  function startTween(durationMilliseconds, update) {
-    tweens.push({ startTime: performance.now(), duration: durationMilliseconds, update: update });
-  }
+  // ---- Frame loop --------------------------------------------------------------------------------
 
   function resizeIfNeeded() {
     var width = canvas.clientWidth, height = canvas.clientHeight;
@@ -328,7 +2374,8 @@
 
   function frame(nowMilliseconds) {
     resizeIfNeeded();
-
+    world.update(nowMilliseconds);
+    built.updateFlows(nowMilliseconds);
     tweens = tweens.filter(function (tween) {
       var progress = Math.min(1, (nowMilliseconds - tween.startTime) / tween.duration);
       tween.update(progress);
@@ -341,10 +2388,32 @@
       if (progress >= 1) { cameraTween = null; }
     }
     controls.update();
-    updateFlows(nowMilliseconds);
     renderer.render(scene, camera);
     layoutLabels();
     requestAnimationFrame(frame);
   }
   requestAnimationFrame(frame);
+
+  // ---- What the app and the test harness see --------------------------------------------------------
+
+  window.__live = {
+    feed: feed,
+    finish: finish,
+    stats: function () {
+      var partsByKind = {}, cutawaysCsg = 0, cutawaysGhost = 0;
+      world.parts.forEach(function (part) {
+        partsByKind[part.userData.kind] = (partsByKind[part.userData.kind] || 0) + 1;
+        if (part.userData.cutMethod === "csg") { cutawaysCsg += 1; } else if (part.userData.cutMethod === "ghost") { cutawaysGhost += 1; }
+      });
+      return {
+        statementsRun: stats.statementsRun, statementsSkipped: stats.statementsSkipped, skippedReasons: stats.skippedReasons.slice(),
+        beats: beats.length, parts: world.parts.length, partsByKind: partsByKind, labels: labels.length,
+        cutawaysCsg: cutawaysCsg, cutawaysGhost: cutawaysGhost, autoCutaways: stats.autoCutaways
+      };
+    },
+    partCount: function () { return world.parts.length; },
+    labelCount: function () { return labels.length; },
+    // For tests and the harness: where a label's anchor is on screen right now.
+    screenPositionOfLabel: function (index) { return labels[index] ? projectToScreen(labels[index].object) : null; }
+  };
 })();
