@@ -18,7 +18,9 @@ struct LessonAudioClipCache {
     private var clipsByText: [String: Data] = [:]
     private var textsOldestFirst: [String] = []
 
-    init(maximumClipCount: Int) {
+    // `nonisolated` because the app target isolates types to the main actor by default,
+    // and the prefetcher's own nonisolated init builds this value.
+    nonisolated init(maximumClipCount: Int) {
         self.maximumClipCount = maximumClipCount
     }
 

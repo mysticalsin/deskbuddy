@@ -14,14 +14,16 @@ struct LessonSample: Equatable {
     let slug: String
     /// The vendored HTML file's name without extension.
     let bundledFileName: String
+    /// Shown in the panel header until the page reports its own title.
+    let displayTitle: String
     /// Reads after "Let's look at how ...", e.g. "a jet engine".
     let spokenTopic: String
 }
 
 enum LessonSampleCatalog {
     static let samples: [LessonSample] = [
-        LessonSample(slug: "turbofan", bundledFileName: "turbofan-studio", spokenTopic: "a jet engine"),
-        LessonSample(slug: "lru", bundledFileName: "lru-studio", spokenTopic: "an LRU cache"),
+        LessonSample(slug: "turbofan", bundledFileName: "turbofan-studio", displayTitle: "How a Jet Engine Works", spokenTopic: "a jet engine"),
+        LessonSample(slug: "lru", bundledFileName: "lru-studio", displayTitle: "How an LRU Cache Works", spokenTopic: "an LRU cache"),
     ]
 
     /// The sample a `deskbuddy://lesson/sample/<slug>` link points at, or nil
