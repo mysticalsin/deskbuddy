@@ -177,6 +177,14 @@ final class CompanionManager: ObservableObject {
         return ElevenLabsTTSClient(proxyURL: "\(Self.workerBaseURL)/tts")
     }()
 
+    /// The live lesson panel and its own voice client. A separate client so the
+    /// companion's `stopPlayback()` calls (every new turn) never cut a lesson
+    /// line off behind the narrator's back; push-to-talk pauses the lesson explicitly.
+    private lazy var lessonStagePanelManager = LessonStagePanelManager()
+    private lazy var lessonTextToSpeechClient: ElevenLabsTTSClient = {
+        return ElevenLabsTTSClient(proxyURL: "\(Self.workerBaseURL)/tts")
+    }()
+
     /// Conversation history so Claude remembers prior exchanges within a session.
     /// Each entry is the user's transcript and Claude's response.
     private var conversationHistory: [(userTranscript: String, assistantResponse: String)] = []
@@ -438,6 +446,7 @@ final class CompanionManager: ObservableObject {
         localMCP.stop()
         screenDrawingController.clearAll()
         dismissImageCard()
+        lessonStagePanelManager.dismiss()
         buddyDictationManager.cancelCurrentDictation()
         overlayWindowManager.hideOverlay()
         transientHideTask?.cancel()
@@ -638,6 +647,9 @@ final class CompanionManager: ObservableObject {
             // push-to-talk, dictation owns the keys.
             guard !dictationController.isDictating else { return }
             guard !selectedDictationShortcut.conflictsWithPushToTalk else { return }
+
+            // Talking over an open lesson pauses its voice; the lesson stays open.
+            lessonStagePanelManager.pauseNarration()
 
             // Talking to Deskbuddy while it is driving the Mac means "stop, I've got it".
             if takeoverSession.state.isRunning {
@@ -1842,6 +1854,17 @@ final class CompanionManager: ObservableObject {
     /// for pages that understand one (for example `browser` on Integrations).
     func showSettings(page: HomeSettingsPage? = nil, anchor: String? = nil) {
         homeWindowManager.show(page: page, anchor: anchor)
+    }
+
+    // MARK: - Live lessons (L1)
+
+    /// Handles `deskbuddy://lesson/sample/<turbofan|lru>`: opens the lesson
+    /// panel and starts narrating at once. Returns false for any other URL.
+    @discardableResult
+    func handleLessonDeepLink(_ lessonURL: URL) -> Bool {
+        guard let lessonSample = LessonSampleCatalog.sample(forDeepLink: lessonURL) else { return false }
+        lessonStagePanelManager.present(sample: lessonSample, textToSpeechClient: lessonTextToSpeechClient)
+        return true
     }
 
     /// Handles `deskbuddy://settings[/<page>[/<anchor>]]`. Returns false for
