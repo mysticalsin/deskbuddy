@@ -4,11 +4,18 @@
 //
 // Usage (run through run.sh, which compiles this with the app sources it needs):
 //   tools/lesson-preview/run.sh --fixtures [fixture.js ...] [--out DIR] [--settle SECONDS]
+//   (--author-only with --worker only asks the model and saves <slug>.js, no rendering; the programs can then be
+//    checked on the CPU with bun: tools/lesson-preview/check-programs.ts)
 //   tools/lesson-preview/run.sh --worker http://localhost:8788 --topic "how a heart pumps blood" [--topic ...]
 //                               [--model claude-sonnet-4-6] [--out DIR]
+// Add --serial to render one topic at a time (frame timings are only honest when one web view
+// owns the GPU), --paced SECONDS to hold each beat like the voice does (the object is checked against the
+// panel while the build-up and the camera move, as in the app) and --size WxH for the panel size (default 1000x640, like the app's panel).
 // Output in DIR (default tools/lesson-preview/out): <slug>-beat<N>.png per beat, sheet.png (contact
 // sheet, one row per topic), <slug>.json (time to first statement, statements run/skipped, corner
-// alpha, cutaways = "inside visible" count) and, with --worker, <slug>.js (the program the model wrote).
+// alpha, cutaways = "inside visible" count, framePercentileMs p50/p95, maxFrameMs, cutawayMs per CSG op,
+// triangles, objectFitsPanel (object inside the central 90% on every beat), floatingParts) and, with
+// --worker, <slug>.js (the program the model wrote). metrics.js is injected into the page to measure it.
 
 import AppKit
 import WebKit
@@ -21,6 +28,13 @@ struct Options {
     var model: String?
     var outputDirectory = ""
     var settleSeconds = 0.9
+    var runSerially = false
+    var pacedSeconds = 0.0
+    var simulateWheel = false
+    var authorOnly = false
+    var evaluateAfterFirstBeat = ""
+    var panelWidth = 1000.0
+    var panelHeight = 640.0
 }
 
 func parseOptions() -> Options {
@@ -37,6 +51,14 @@ func parseOptions() -> Options {
         case "--model": options.model = next()
         case "--out": options.outputDirectory = next()
         case "--settle": options.settleSeconds = Double(next()) ?? 0.9
+        case "--serial": options.runSerially = true
+        case "--wheel": options.simulateWheel = true
+        case "--author-only": options.authorOnly = true
+        case "--eval": options.evaluateAfterFirstBeat = next()
+        case "--paced": options.pacedSeconds = Double(next()) ?? 3
+        case "--size":
+            let parts = next().split(separator: "x").compactMap { Double($0) }
+            if parts.count == 2 { options.panelWidth = parts[0]; options.panelHeight = parts[1] }
         default: options.fixturePaths.append(argument)
         }
         index += 1
@@ -117,7 +139,29 @@ struct JobResult {
     let beatPaths: [URL]
 }
 
+@MainActor func authorOnly(_ job: PreviewJob) async -> JobResult {
+    guard let workerURL = options.workerURL, let topic = job.topic else { return JobResult(job: job, beatPaths: []) }
+    let startedAt = Date()
+    var programText = ""
+    var firstTextSeconds: Double?
+    let author = LiveLessonAuthor(
+        provider: WorkerAnthropicLessonProvider(workerBaseURL: workerURL, configureRequest: { _ in }, onNonSuccessResponse: { status, body in print("HTTP \(status): \(String(decoding: body, as: UTF8.self))") }),
+        model: options.model ?? LiveLessonAuthor.defaultModel)
+    do {
+        for try await event in author.author(topic: topic) {
+            if case .textDelta(let text) = event {
+                programText += text
+                if firstTextSeconds == nil { firstTextSeconds = Date().timeIntervalSince(startedAt) }
+            }
+        }
+    } catch { print("\(job.slug): request failed: \(error)") }
+    try? programText.write(to: outputDirectory.appendingPathComponent("\(job.slug).js"), atomically: true, encoding: .utf8)
+    print("\(job.slug): first text \(String(format: "%.1f", firstTextSeconds ?? -1)) s, finished \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) s, \(programText.count) characters")
+    return JobResult(job: job, beatPaths: [])
+}
+
 @MainActor func render(_ job: PreviewJob, windowOrigin: CGFloat) async -> JobResult {
+    if options.authorOnly { return await authorOnly(job) }
     let hologramSource = try? String(contentsOf: lessonsDirectory.appendingPathComponent("lesson-hologram.js"), encoding: .utf8)
     let controller = LessonWebViewController(hologramScriptSource: hologramSource)
     let log = MessageLog()
@@ -132,8 +176,14 @@ struct JobResult {
         }
     }
     let webView = controller.webView
-    webView.frame = NSRect(x: 0, y: 0, width: 1000, height: 640)
-    let window = NSWindow(contentRect: NSRect(x: windowOrigin, y: 100, width: 1000, height: 640), styleMask: [.borderless], backing: .buffered, defer: false)
+    if let metricsSource = try? String(contentsOf: repositoryRoot.appendingPathComponent("tools/lesson-preview/metrics.js"), encoding: .utf8) {
+        webView.configuration.userContentController.addUserScript(WKUserScript(source: metricsSource, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+    }
+    // Dev harness only: do not treat the view as hidden when the Mac's screen is locked or another window covers it,
+    // or requestAnimationFrame stops and every frame metric reads zero.
+    if ProcessInfo.processInfo.environment["LESSON_PREVIEW_IGNORE_OCCLUSION"] != nil, webView.responds(to: Selector(("_setWindowOcclusionDetectionEnabled:"))) { webView.setValue(false, forKey: "_windowOcclusionDetectionEnabled") }
+    webView.frame = NSRect(x: 0, y: 0, width: options.panelWidth, height: options.panelHeight)
+    let window = NSWindow(contentRect: NSRect(x: windowOrigin, y: 100, width: options.panelWidth, height: options.panelHeight), styleMask: [.borderless], backing: .buffered, defer: false)
     window.isOpaque = false
     window.backgroundColor = .clear
     window.contentView = webView
@@ -178,13 +228,57 @@ struct JobResult {
 
     var beatPaths: [URL] = []
     var corners: [Int] = []
+    var fitPerBeat: [[String: Any]] = []
+    var floatingPerBeat: [Int] = []
+    var finalFloatingNames: [String] = []
+    var fitSamples: [[String: Any]] = []
     for beatIndex in 0..<log.beatCount {
         controller.seekStep(beatIndex)
-        await pause(options.settleSeconds)
+        if options.pacedSeconds > 0 {
+            // Like the voice: stay on this beat for a few seconds and watch the framing the whole time.
+            let beatStart = Date()
+            var scrolledThisBeat = false
+            while Date().timeIntervalSince(beatStart) < options.pacedSeconds {
+                await pause(0.25)
+                if options.simulateWheel && !scrolledThisBeat && Date().timeIntervalSince(beatStart) > 1.0 {
+                    scrolledThisBeat = true
+                    _ = await evaluate(webView, "for (var i = 0; i < 4; i++) { document.getElementById('studio-canvas').dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true, cancelable: true })); } return 1;")
+                }
+                let sampleText = await evaluate(webView, "return JSON.stringify(window.__metrics.fit());")
+                if let sample = (try? JSONSerialization.jsonObject(with: Data(sampleText.utf8))) as? [String: Any] { fitSamples.append(sample) }
+            }
+        }
+        // The camera eases to its new framing after the build-up; wait for it to stop, not for a fixed time.
+        await pause(0.45)
+        for _ in 0..<100 {
+            if let stable = Int(await evaluate(webView, "return window.__metrics ? window.__metrics.stableFrames() : 99;")), stable >= 10 { break }
+            await pause(0.05)
+        }
+        await pause(options.settleSeconds > 0.9 ? options.settleSeconds - 0.9 : 0)
+        if beatIndex == 0 && !options.evaluateAfterFirstBeat.isEmpty { print("eval:", await evaluate(webView, options.evaluateAfterFirstBeat)) }
+        _ = await evaluate(webView, "window.__metrics && window.__metrics.pause(); return 1;")
+        let fitText = await evaluate(webView, "return JSON.stringify(window.__metrics.fit());")
+        let fit = (try? JSONSerialization.jsonObject(with: Data(fitText.utf8))) as? [String: Any] ?? [:]
+        fitPerBeat.append(fit)
+        let floatingText = await evaluate(webView, "return JSON.stringify(window.__metrics.floating());")
+        finalFloatingNames = (try? JSONSerialization.jsonObject(with: Data(floatingText.utf8))) as? [String] ?? []
+        floatingPerBeat.append(finalFloatingNames.count)
         let url = outputDirectory.appendingPathComponent("\(job.slug)-beat\(beatIndex + 1).png")
         corners = await snapshot(webView, to: url)
         beatPaths.append(url)
+        _ = await evaluate(webView, "window.__metrics && window.__metrics.resume(); return 1;")
     }
+    // Three seconds of the finished object spinning, for the frame-time statistics.
+    await pause(3.0)
+    let frameText = await evaluate(webView, "return JSON.stringify(window.__metrics.frameStatistics());")
+    let frameStatistics = (try? JSONSerialization.jsonObject(with: Data(frameText.utf8))) as? [String: Any] ?? [:]
+    let callbackText = await evaluate(webView, "return JSON.stringify(window.__metrics.callbackStatistics());")
+    let callbackStatistics = (try? JSONSerialization.jsonObject(with: Data(callbackText.utf8))) as? [String: Any] ?? [:]
+    let cutawayText = await evaluate(webView, "return JSON.stringify(window.__metrics.cutawayMilliseconds());")
+    let cutawayMilliseconds = (try? JSONSerialization.jsonObject(with: Data(cutawayText.utf8))) as? [Double] ?? []
+    let triangleCount = Int(await evaluate(webView, "return window.__metrics.triangles();")) ?? -1
+    if (frameStatistics["count"] as? Int ?? 0) < 60 { print("WARNING: \(job.slug): fewer than 60 frames were delivered (display asleep or window hidden); frame metrics are not valid") }
+    let objectFitsPanel = !fitPerBeat.isEmpty && fitPerBeat.allSatisfy { ($0["fits"] as? Bool) == true }
 
     let statsText = await evaluate(webView, "return JSON.stringify(window.__live.stats());")
     let stats = (try? JSONSerialization.jsonObject(with: Data(statsText.utf8))) as? [String: Any] ?? [:]
@@ -198,11 +292,29 @@ struct JobResult {
         "statementsRun": stats["statementsRun"] ?? -1,
         "statementsSkipped": stats["statementsSkipped"] ?? -1,
         "skippedReasons": stats["skippedReasons"] ?? [],
+        "slowestStatements": stats["slowestStatements"] ?? [],
         "parts": stats["parts"] ?? -1,
         "cornerAlpha": corners,
         "cornersTransparent": corners.count == 4 && corners.allSatisfy { $0 == 0 },
         "insideVisibleCutaways": cutawayCount,
         "autoCutaways": stats["autoCutaways"] ?? 0,
+        "framePercentileMs": ["p50": ((frameStatistics["p50"] as? Double) ?? 0).rounded(), "p95": (((frameStatistics["p95"] as? Double) ?? 0) * 10).rounded() / 10, "p95Smoothed4": (((frameStatistics["p95Smoothed"] as? Double) ?? 0) * 10).rounded() / 10],
+        "maxFrameMs": (((frameStatistics["max"] as? Double) ?? 0) * 10).rounded() / 10,
+        "framesMeasured": frameStatistics["count"] ?? 0,
+        "meanFrameMs": (((frameStatistics["mean"] as? Double) ?? 0) * 100).rounded() / 100,
+        "pageCallbackMs": ["mean": (((callbackStatistics["mean"] as? Double) ?? 0) * 100).rounded() / 100, "p95": ((callbackStatistics["p95"] as? Double) ?? 0).rounded(), "max": ((callbackStatistics["max"] as? Double) ?? 0).rounded()],
+        "frameHistogram": frameStatistics["histogram"] ?? [:],
+        "cutawayMs": cutawayMilliseconds,
+        "triangles": triangleCount,
+        "objectFitsPanel": objectFitsPanel,
+        "fitPerBeat": fitPerBeat,
+        "floatingParts": finalFloatingNames.count,
+        "floatingPartNames": finalFloatingNames,
+        "floatingPerBeat": floatingPerBeat,
+        "serial": options.runSerially,
+        "pacedSeconds": options.pacedSeconds,
+        "fitSamples": fitSamples,
+        "worstFitWhilePlaying": fitSamples.map { max(abs(($0["minX"] as? Double) ?? 0), abs(($0["maxX"] as? Double) ?? 0), abs(($0["minY"] as? Double) ?? 0), abs(($0["maxY"] as? Double) ?? 0)) }.max() ?? 0,
     ]
     if !log.errors.isEmpty { summary["pageErrors"] = log.errors }
     if let requestFailure { summary["requestFailure"] = requestFailure }
@@ -210,9 +322,11 @@ struct JobResult {
         try? data.write(to: outputDirectory.appendingPathComponent("\(job.slug).json"))
     }
     let skipped = summary["statementsSkipped"] ?? "?"
-    print("\(job.slug): beats \(log.beatCount), first statement \(summary["timeToFirstStatementSeconds"]!) s, stream \(summary["streamEndedSeconds"]!) s, run \(summary["statementsRun"]!) skipped \(skipped), corners \(corners), cutaways \(cutawayCount)")
+    let framePercentiles = summary["framePercentileMs"] as? [String: Double] ?? [:]
+    print("\(job.slug): beats \(log.beatCount), first statement \(summary["timeToFirstStatementSeconds"]!) s, stream \(summary["streamEndedSeconds"]!) s, run \(summary["statementsRun"]!) skipped \(skipped), corners \(corners), cutaways \(cutawayCount) \(cutawayMilliseconds) ms, frame p50 \(framePercentiles["p50"] ?? 0) p95 \(framePercentiles["p95"] ?? 0) (4-frame \(framePercentiles["p95Smoothed4"] ?? 0)) max \(summary["maxFrameMs"]!) ms, fits \(objectFitsPanel), floating \(finalFloatingNames.count), triangles \(triangleCount)")
     controller.tearDown()
-    window.orderOut(nil)
+    window.contentView = nil
+    window.close()
     return JobResult(job: job, beatPaths: beatPaths)
 }
 
@@ -241,22 +355,28 @@ struct JobResult {
 
 let application = NSApplication.shared
 application.setActivationPolicy(.accessory)
+// An accessory process is a candidate for App Nap, which throttles requestAnimationFrame and would make every frame metric read zero.
+let keepAwakeActivity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "lesson preview frame timing")
 
 MainActor.assumeIsolated {
     Task { @MainActor in
         let overallStart = Date()
         var results: [JobResult] = []
-        await withTaskGroup(of: JobResult.self) { group in
-            for (jobIndex, job) in jobs.enumerated() {
-                group.addTask { @MainActor in await render(job, windowOrigin: CGFloat(40 + jobIndex * 30)) }
+        if options.runSerially {
+            for (jobIndex, job) in jobs.enumerated() { results.append(await render(job, windowOrigin: CGFloat(40 + jobIndex * 30))) }
+        } else {
+            await withTaskGroup(of: JobResult.self) { group in
+                for (jobIndex, job) in jobs.enumerated() {
+                    group.addTask { @MainActor in await render(job, windowOrigin: CGFloat(40 + jobIndex * 30)) }
+                }
+                for await result in group { results.append(result) }
             }
-            for await result in group { results.append(result) }
         }
         results.sort { $0.job.slug < $1.job.slug }
-        writeContactSheet(results)
+        if !options.authorOnly { writeContactSheet(results) }
         print(String(format: "total %.1f s, output %@", Date().timeIntervalSince(overallStart), outputDirectory.path))
         exit(0)
     }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 240) { print("TIMEOUT"); exit(2) }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 600) { print("TIMEOUT"); exit(2) }
 }
 application.run()

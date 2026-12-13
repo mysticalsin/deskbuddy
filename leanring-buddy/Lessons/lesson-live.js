@@ -369,6 +369,7 @@
   var ROLE_NAMES = Object.keys(ROLES);
   var EDGE_COLOR = 0x2d3036;
   var EDGE_OPACITY = 0.22;
+  var EDGE_CREASE_DEGREES = 28; // only real creases get a line, not the facets of a smooth curve
 
   function makeMaterial(role) {
     var spec = ROLES[role] || ROLES.metal;
@@ -437,15 +438,15 @@
   function place(object, x, y, z) { object.position.set(x, y, z); return object; }
 
   function cylinderMesh(radiusTop, radiusBottom, height, material, segments) {
-    return new THREE.Mesh(new THREE.CylinderGeometry(radiusTop, radiusBottom, height, segments || 32), material);
+    return new THREE.Mesh(new THREE.CylinderGeometry(radiusTop, radiusBottom, height, segments || 48), material);
   }
   function boxMesh(width, height, depth, material) { return new THREE.Mesh(new THREE.BoxGeometry(width, height, depth), material); }
   function sphereMesh(radius, material, widthSegments, heightSegments) {
-    return new THREE.Mesh(new THREE.SphereGeometry(radius, widthSegments || 24, heightSegments || 16), material);
+    return new THREE.Mesh(new THREE.SphereGeometry(radius, widthSegments || 40, heightSegments || 28), material);
   }
   function latheMesh(profile, material, segments) {
     material.side = THREE.DoubleSide;
-    return new THREE.Mesh(new THREE.LatheGeometry(profile.map(function (pair) { return new THREE.Vector2(pair[0], pair[1]); }), segments || 40), material);
+    return new THREE.Mesh(new THREE.LatheGeometry(profile.map(function (pair) { return new THREE.Vector2(pair[0], pair[1]); }), Math.max(segments || 64, 48)), material);
   }
   // A ring with a hole, as a closed lathe profile.
   function ringProfile(innerRadius, outerRadius, halfHeight) {
@@ -498,8 +499,9 @@
 
   function tubeGeometry(path, radius, radialSegments) {
     var length = Math.max(path.getLength(), 0.05);
-    var tubularSegments = Math.min(400, Math.max(8, Math.ceil(length * 14)));
-    return new THREE.TubeGeometry(path, tubularSegments, radius, radialSegments || 12, false);
+    var tubularSegments = Math.min(400, Math.max(12, Math.ceil(length * 20)));
+    // At least 24 sides (15 degrees each): fewer would show as long crease lines along the pipe.
+    return new THREE.TubeGeometry(path, tubularSegments, radius, Math.max(24, radialSegments || 24), false);
   }
 
   // A sampler over a polyline by arc length: returns a function (fraction) -> Vector3.
@@ -554,17 +556,38 @@
     return root;
   }
 
+  // The triangles a mesh's contour lines are built from. A cut cap is a flat face cut out of a curved
+  // shell, so its triangulation (with T-junctions along the rim) would show as stray lines: caps are left
+  // out, and the rim still gets its line from the body faces around it.
+  function edgeSourceGeometry(mesh) {
+    var geometry = mesh.geometry;
+    if (!Array.isArray(mesh.material) || !geometry.groups || !geometry.groups.length) { return geometry; }
+    var capIndexes = [];
+    mesh.material.forEach(function (material, index) { if (material.userData && material.userData.isCap) { capIndexes.push(index); } });
+    if (!capIndexes.length) { return geometry; }
+    var source = geometry.index ? geometry.index.array : null;
+    var kept = [];
+    geometry.groups.forEach(function (group) {
+      if (capIndexes.indexOf(group.materialIndex) >= 0) { return; }
+      for (var cursor = group.start; cursor < group.start + group.count; cursor += 1) { kept.push(source ? source[cursor] : cursor); }
+    });
+    var bodyOnly = new THREE.BufferGeometry();
+    bodyOnly.setAttribute("position", geometry.attributes.position);
+    bodyOnly.setIndex(kept);
+    return bodyOnly;
+  }
+
   // Thin contour lines on every opaque mesh, as Visualize does.
   function addEdges(mesh) {
     if (mesh.userData.edges) { mesh.remove(mesh.userData.edges); mesh.userData.edges.geometry.dispose(); mesh.userData.edges = null; }
     var materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
     if (materials.some(function (material) { return material.userData.role === "glass"; })) { return; }
-    var geometry = mesh.geometry;
+    var geometry = edgeSourceGeometry(mesh);
     var triangles = (geometry.index ? geometry.index.count : geometry.attributes.position.count) / 3;
     if (triangles > 30000) { return; }
     var lineMaterial = new THREE.LineBasicMaterial({ color: EDGE_COLOR, transparent: true, opacity: EDGE_OPACITY, depthWrite: false });
     lineMaterial.userData.baseOpacity = EDGE_OPACITY;
-    var lines = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 18), lineMaterial);
+    var lines = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, EDGE_CREASE_DEGREES), lineMaterial);
     lines.renderOrder = 2;
     lines.userData.isEdges = true;
     mesh.add(lines);
@@ -627,7 +650,7 @@
     if (shape === "box") { geometry = new THREE.BoxGeometry(positive(dims[0], 1), positive(dims[1], 1), positive(dims[2], 1)); }
     else if (shape === "cylinder") { geometry = new THREE.CylinderGeometry(positive(dims[0], 0.5), positive(dims[0], 0.5), positive(dims[1], 1), 40); }
     else if (shape === "cone") { geometry = new THREE.ConeGeometry(positive(dims[0], 0.5), positive(dims[1], 1), 40); }
-    else if (shape === "sphere") { geometry = new THREE.SphereGeometry(positive(dims[0], 0.5), 40, 24); }
+    else if (shape === "sphere") { geometry = new THREE.SphereGeometry(positive(dims[0], 0.5), 48, 32); }
     else if (shape === "torus") { geometry = new THREE.TorusGeometry(positive(dims[0], 1), positive(dims[1], 0.2), 20, 56); }
     else { return null; }
     return wrapMesh(new THREE.Mesh(geometry, material), shape, role);
@@ -842,7 +865,7 @@
   }
 
   // Cap faces get the cut colour, or the mesh's own capRole (blood inside a heart wall keeps its colour).
-  function getCutMaterial(role) { var key = ROLES[role] ? role : "cut"; if (!cutMaterials[key]) { cutMaterials[key] = makeMaterial(key); cutMaterials[key].side = THREE.DoubleSide; } return cutMaterials[key]; }
+  function getCutMaterial(role) { var key = ROLES[role] ? role : "cut"; if (!cutMaterials[key]) { cutMaterials[key] = makeMaterial(key); cutMaterials[key].side = THREE.DoubleSide; cutMaterials[key].userData.isCap = true; } return cutMaterials[key]; }
 
   function cutMeshWithBrush(mesh, cutterGeometry, cutterMatrixInMeshSpace) {
     var evaluator = sharedEvaluator || (sharedEvaluator = new THREE.Evaluator());
@@ -856,7 +879,7 @@
     return evaluator.evaluate(brushA, brushB, THREE.SUBTRACTION);
   }
 
-  function cutaway(part, options) {
+  function createCutawayJob(part, options) {
     var settings = options || {};
     var meshes = targetMeshes(part);
     // A non-uniformly scaled mesh would turn the cutter into a sheared box: bake its own transform into its vertices first.
@@ -872,38 +895,60 @@
     });
     part.updateMatrixWorld(true);
     var frameObject = settings.plane ? part : (part.userData.body || part);
-    var frameBounds = boundsInFrame(meshes, frameObject);
-    var outcome = { method: "csg", removedMeshes: 0 };
-    var replacements = [];
+    var cutter = null, cutterGeometry = null, setupFailure = null;
     try {
-      var cutter = cutterMatrixInFrame(settings, frameBounds, frameObject);
-      var cutterGeometry = new THREE.BoxGeometry(1, 1, 1);
-      var frameToWorld = frameObject.matrixWorld;
-      meshes.forEach(function (mesh) {
-        var inverseMesh = new THREE.Matrix4().copy(mesh.matrixWorld).invert();
-        var cutterInMesh = new THREE.Matrix4().multiplyMatrices(inverseMesh, new THREE.Matrix4().multiplyMatrices(frameToWorld, cutter.matrix));
-        var result = cutMeshWithBrush(mesh, cutterGeometry, cutterInMesh);
-        replacements.push({ mesh: mesh, geometry: result.geometry, material: result.material });
-      });
-    } catch (error) {
-      replacements.forEach(function (replacement) { replacement.geometry.dispose(); });
+      cutter = cutterMatrixInFrame(settings, boundsInFrame(meshes, frameObject), frameObject);
+      cutterGeometry = new THREE.BoxGeometry(1, 1, 1);
+    } catch (error) { setupFailure = error; }
+    var outcome = { method: "csg", removedMeshes: 0 };
+    var nextMesh = 0;
+    var failed = false;
+
+    function fallBackToGhost(error) {
+      failed = true;
       applyGhost(part, 0.28);
       part.userData.cutMethod = "ghost";
-      return { method: "ghost", reason: String(error && error.message ? error.message : error) };
+      outcome.method = "ghost";
+      outcome.reason = String(error && error.message ? error.message : error);
     }
-    replacements.forEach(function (replacement) {
-      var mesh = replacement.mesh;
-      var triangles = replacement.geometry.index ? replacement.geometry.index.count / 3 : replacement.geometry.attributes.position.count / 3;
-      if (triangles < 1) { if (mesh.parent) { mesh.parent.remove(mesh); } outcome.removedMeshes += 1; return; }
-      mesh.geometry.dispose();
-      mesh.geometry = replacement.geometry;
-      mesh.material = replacement.material;
-      materialList(mesh).forEach(function (material) { material.side = THREE.DoubleSide; });
-      addEdges(mesh);
-    });
-    part.userData.isCutAway = true;
-    part.userData.cutMethod = "csg";
-    return outcome;
+
+    function step() {
+      if (failed || nextMesh >= meshes.length && !setupFailure) {
+        if (!failed && !part.userData.isCutAway) { part.userData.isCutAway = true; part.userData.cutMethod = "csg"; }
+        return true;
+      }
+      if (setupFailure) { fallBackToGhost(setupFailure); return true; }
+      var mesh = meshes[nextMesh];
+      nextMesh += 1;
+      var startedAt = performance.now();
+      try {
+        var inverseMesh = new THREE.Matrix4().copy(mesh.matrixWorld).invert();
+        var cutterInMesh = new THREE.Matrix4().multiplyMatrices(inverseMesh, new THREE.Matrix4().multiplyMatrices(frameObject.matrixWorld, cutter.matrix));
+        var result = cutMeshWithBrush(mesh, cutterGeometry, cutterInMesh);
+        var triangles = result.geometry.index ? result.geometry.index.count / 3 : result.geometry.attributes.position.count / 3;
+        if (triangles < 1) { if (mesh.parent) { mesh.parent.remove(mesh); } outcome.removedMeshes += 1; }
+        else {
+          mesh.geometry.dispose();
+          mesh.geometry = result.geometry;
+          mesh.material = result.material;
+          materialList(mesh).forEach(function (material) { material.side = THREE.DoubleSide; });
+          addEdges(mesh);
+        }
+      } catch (error) { fallBackToGhost(error); }
+      cutawayLog.push({ ms: Math.round((performance.now() - startedAt) * 100) / 100, method: failed ? "ghost" : "csg" });
+      if (!failed && nextMesh >= meshes.length) { part.userData.isCutAway = true; part.userData.cutMethod = "csg"; return true; }
+      return failed;
+    }
+    return { step: step, outcome: outcome, remaining: function () { return failed ? 0 : meshes.length - nextMesh; } };
+  }
+
+  // One entry per cut mesh: how long the boolean took on the main thread, and whether it worked.
+  var cutawayLog = [];
+
+  function cutaway(part, options) {
+    var job = createCutawayJob(part, options);
+    while (!job.step()) { /* cut every mesh now */ }
+    return job.outcome;
   }
 
   // subtract(a, b): cut b out of a (both primitives); returns a new primitive part.
@@ -929,6 +974,115 @@
   }
 
   // ---- Motion ------------------------------------------------------------------------
+
+  // ---- Framing, measuring and connecting --------------------------------------------------
+
+  // Bounding box of a part's own meshes, in world space, at the size it has right now.
+  function partBounds(part) {
+    part.updateMatrixWorld(true);
+    var box = new THREE.Box3();
+    ownMeshes(part).forEach(function (mesh) {
+      if (!mesh.geometry.boundingBox) { mesh.geometry.computeBoundingBox(); }
+      box.union(mesh.geometry.boundingBox.clone().applyMatrix4(mesh.matrixWorld));
+    });
+    return box;
+  }
+
+  // Where to put the camera so the whole box sits inside the central 90% of a panel of any shape: the
+  // camera looks at the centre of the box's bounding sphere from `direction`, at the distance where that
+  // sphere fills about 80% of the narrower view angle. The sphere contains the box, so the box always fits.
+  function fitCamera(box, settings) {
+    var center = box.getCenter(new THREE.Vector3());
+    var radius = Math.max(box.getSize(new THREE.Vector3()).length() / 2, settings.minimumRadius || 0.6);
+    var verticalHalf = THREE.MathUtils.degToRad(settings.fov / 2);
+    var horizontalHalf = Math.atan(Math.tan(verticalHalf) * settings.aspect);
+    var distance = radius / Math.sin(Math.min(verticalHalf, horizontalHalf)) * (settings.margin || 1.15);
+    var direction = settings.direction.clone();
+    if (direction.lengthSq() < 1e-6) { direction.set(0.25, 0.35, 1); }
+    direction.normalize();
+    return { position: center.clone().addScaledVector(direction, distance), target: center };
+  }
+
+  // Normalized (-1..1) screen box of every mesh of the given parts, as the camera sees them now.
+  function projectedBounds(parts, camera) {
+    camera.updateMatrixWorld(true);
+    var result = { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity };
+    var corner = new THREE.Vector3();
+    parts.forEach(function (part) {
+      part.updateMatrixWorld(true);
+      ownMeshes(part).forEach(function (mesh) {
+        if (!mesh.geometry.boundingBox) { mesh.geometry.computeBoundingBox(); }
+        var box = mesh.geometry.boundingBox;
+        [box.min.x, box.max.x].forEach(function (x) { [box.min.y, box.max.y].forEach(function (y) { [box.min.z, box.max.z].forEach(function (z) {
+          corner.set(x, y, z).applyMatrix4(mesh.matrixWorld).project(camera);
+          result.minX = Math.min(result.minX, corner.x); result.maxX = Math.max(result.maxX, corner.x);
+          result.minY = Math.min(result.minY, corner.y); result.maxY = Math.max(result.maxY, corner.y);
+        }); }); });
+      });
+    });
+    return result;
+  }
+
+  // Parts whose bounding box is farther than `ratio` of the scene radius from every other part's box.
+  function floatingParts(parts, ratio) {
+    var entries = parts.map(function (part) { return { part: part, box: partBounds(part) }; }).filter(function (entry) { return !entry.box.isEmpty(); });
+    if (entries.length < 2) { return []; }
+    var all = new THREE.Box3();
+    entries.forEach(function (entry) { all.union(entry.box); });
+    var tolerance = (ratio === undefined ? 0.02 : ratio) * (all.getSize(new THREE.Vector3()).length() / 2);
+    function gapBetween(a, b) {
+      var dx = Math.max(0, a.min.x - b.max.x, b.min.x - a.max.x);
+      var dy = Math.max(0, a.min.y - b.max.y, b.min.y - a.max.y);
+      var dz = Math.max(0, a.min.z - b.max.z, b.min.z - a.max.z);
+      return Math.sqrt(dx * dx + dy * dy + dz * dz);
+    }
+    return entries.filter(function (entry, index) {
+      var nearest = Infinity;
+      entries.forEach(function (other, otherIndex) { if (otherIndex !== index) { nearest = Math.min(nearest, gapBetween(entry.box, other.box)); } });
+      return nearest > tolerance;
+    }).map(function (entry) { return entry.part; });
+  }
+
+  // attach(part, "pin", other.anchor("rod")): move `part` so its named anchor lands exactly on the target.
+  function attach(part, ownAnchorName, target) {
+    if (!part || !part.isObject3D || !target || !target.isObject3D) { throw new Error("attach needs a part, one of its anchor names, and a target part or anchor"); }
+    var ownAnchor = part.anchor ? part.anchor(ownAnchorName) : null;
+    if (!ownAnchor || ownAnchor === part) { throw new Error('attach: the part has no anchor named "' + ownAnchorName + '"'); }
+    part.updateMatrixWorld(true); target.updateMatrixWorld(true);
+    var ownWorld = new THREE.Vector3().setFromMatrixPosition(ownAnchor.matrixWorld);
+    var targetWorld = new THREE.Vector3().setFromMatrixPosition(target.matrixWorld);
+    var partWorld = new THREE.Vector3().setFromMatrixPosition(part.matrixWorld).add(targetWorld).sub(ownWorld);
+    part.position.copy(part.parent ? part.parent.worldToLocal(partWorld) : partWorld);
+    part.updateMatrixWorld(true);
+    if (part.userData.baseScale) { part.userData.baseScale = part.scale.clone(); }
+    return part;
+  }
+
+  function triangleCount(parts) {
+    var total = 0;
+    parts.forEach(function (part) {
+      part.traverse(function (node) { if (node.isMesh) { total += (node.geometry.index ? node.geometry.index.count : node.geometry.attributes.position.count) / 3; } });
+    });
+    return Math.round(total);
+  }
+
+  function frameStatistics(deltas) {
+    if (!deltas.length) { return { p50: 0, p95: 0, max: 0, count: 0 }; }
+    var sorted = deltas.slice().sort(function (a, b) { return a - b; });
+    function at(fraction) { return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * fraction))]; }
+    return { p50: at(0.5), p95: at(0.95), max: sorted[sorted.length - 1], count: sorted.length };
+  }
+
+  // Flow dots and arrowheads are sized from the scene, so they read the same on a small heart as on a big engine.
+  function flowSizeScaleForRadius(sceneRadius) { return clampNumber(sceneRadius / 3, 0.3, 2.2); }
+
+  // A flow path point that wanders far from every part is pulled back to just outside the parts' box.
+  function clampPathToBounds(path, box, padding) {
+    if (!box || box.isEmpty()) { return path; }
+    return path.map(function (point) {
+      return [clampNumber(point[0], box.min.x - padding, box.max.x + padding), clampNumber(point[1], box.min.y - padding, box.max.y + padding), clampNumber(point[2], box.min.z - padding, box.max.z + padding)];
+    });
+  }
 
   function applyMotion(part, motion, phase) {
     var data = part.userData;
@@ -966,11 +1120,11 @@
     var sampler = polylineSampler(vectors);
     var length = sampler.totalLength;
     var particleCount = Math.round(clampNumber(length * 2.5, 6, 60));
-    // Short flows (on a small part) get proportionally smaller dots, guide and arrowhead.
-    var flowScale = clampNumber(length / 5, 0.35, 1);
+    // Marker size follows the scene (setSizeScale), not this path: see flowSizeScaleForRadius.
+    var sizeScale = 1;
     var group = new THREE.Group();
     var material = new THREE.MeshBasicMaterial({ color: look.color, transparent: look.opacity < 1, opacity: look.opacity });
-    var sharedGeometry = new THREE.SphereGeometry(look.radius * flowScale, 10, 8);
+    var sharedGeometry = new THREE.SphereGeometry(look.radius, 12, 8);
     var particles = [];
     for (var index = 0; index < particleCount; index += 1) {
       var particle = new THREE.Mesh(sharedGeometry, material);
@@ -978,16 +1132,14 @@
       particles.push(particle);
     }
     // A faint guide line and an arrowhead show the direction even when particles are sparse.
-    var guideMaterial = new THREE.MeshBasicMaterial({ color: look.color, transparent: true, opacity: 0.28 });
-    var guidePath = new THREE.CurvePath();
-    for (var segment = 1; segment < vectors.length; segment += 1) { guidePath.add(new THREE.LineCurve3(vectors[segment - 1].clone(), vectors[segment].clone())); }
-    var guide = new THREE.Mesh(new THREE.TubeGeometry(guidePath, Math.min(200, vectors.length * 10), 0.012 * flowScale, 6, false), guideMaterial);
+    var guideMaterial = new THREE.LineBasicMaterial({ color: look.color, transparent: true, opacity: 0.32 });
+    var guide = new THREE.Line(new THREE.BufferGeometry().setFromPoints(vectors), guideMaterial);
     group.add(guide);
     var headMaterial = new THREE.MeshBasicMaterial({ color: look.color });
-    var head = new THREE.Mesh(new THREE.ConeGeometry(0.1 * flowScale, 0.28 * flowScale, 16), headMaterial);
+    var head = new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.2, 16), headMaterial);
     var last = vectors[vectors.length - 1], beforeLast = vectors[vectors.length - 2];
     var direction = new THREE.Vector3().subVectors(last, beforeLast).normalize();
-    head.position.copy(last).addScaledVector(direction, -0.12);
+    head.position.copy(last);
     head.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction);
     group.add(head);
     var scratch = new THREE.Vector3();
@@ -1003,10 +1155,11 @@
           sampler(fraction + 0.01, ahead);
           side.subVectors(ahead, scratch).cross(new THREE.Vector3(0, 1, 0));
           if (side.lengthSq() < 1e-8) { side.set(0, 0, 1); }
-          side.normalize().multiplyScalar(Math.sin(timeMilliseconds / 260 + particleIndex * 1.7) * look.wobble);
+          side.normalize().multiplyScalar(Math.sin(timeMilliseconds / 260 + particleIndex * 1.7) * look.wobble * sizeScale);
           scratch.add(side);
         }
         particles[particleIndex].position.copy(scratch);
+        particles[particleIndex].scale.setScalar(sizeScale);
       }
     }
     update(0);
@@ -1015,7 +1168,9 @@
       group.traverse(function (node) { if (node.geometry) { node.geometry.dispose(); } });
       material.dispose(); guideMaterial.dispose(); headMaterial.dispose();
     }
-    return { group: group, particleCount: particleCount, update: update, dispose: dispose };
+    function setSizeScale(scale) { sizeScale = scale; head.scale.setScalar(scale); head.position.copy(last).addScaledVector(direction, -0.1 * scale); }
+    setSizeScale(1);
+    return { group: group, particleCount: particleCount, update: update, dispose: dispose, setSizeScale: setSizeScale };
   }
 
   // ---- Shared shapes for the kinds below -------------------------------------------------
@@ -1805,7 +1960,10 @@
 
   function easeOut(progress) { return 1 - Math.pow(1 - progress, 3); }
 
-  function createWorld(scene) {
+  function createWorld(scene, options) {
+    // With deferCuts, auto-opened housings are cut one mesh per frame inside a small time budget (see update).
+    var deferCuts = !!(options && options.deferCuts);
+    var cutJobs = [];
     var parts = [];
     var motions = new Map();
     var totalTriangles = 0;
@@ -1831,6 +1989,15 @@
       return box;
     }
 
+    function openHousing(part) {
+      if (!deferCuts) { cutaway(part, { wedge: true }); return; }
+      part.userData.cutPending = true;
+      var job = createCutawayJob(part, { wedge: true });
+      job.part = part;
+      job.framesToWait = 2; // the statement that made the part already used this frame's time
+      cutJobs.push(job);
+    }
+
     function volumeOf(box) { var size = box.getSize(new THREE.Vector3()); return size.x * size.y * size.z; }
 
     function register(part, options) {
@@ -1850,7 +2017,7 @@
       parts.push(part);
       if (part.userData.defaultMotion) { motions.set(part, { motion: part.userData.defaultMotion, speed: 0.6, explicit: false }); }
       var data = part.userData;
-      if (!data.solid && !data.seeThrough && (settings.housing || (data.container && data.housingMeshes))) { cutaway(part, { wedge: true }); }
+      if (!data.solid && !data.seeThrough && (settings.housing || (data.container && data.housingMeshes))) { openHousing(part); }
       return part;
     }
 
@@ -1867,7 +2034,7 @@
       var boxes = parts.map(boundsOf);
       parts.forEach(function (outer, outerIndex) {
         var data = outer.userData;
-        if (!data.container || data.seeThrough || data.solid || data.isCutAway || data.isGhost) { return; }
+        if (!data.container || data.seeThrough || data.solid || data.isCutAway || data.cutPending || data.isGhost) { return; }
         var outerBox = boxes[outerIndex];
         var size = outerBox.getSize(new THREE.Vector3());
         if (Math.min(size.x, size.y, size.z) < 0.25) { return; } // a plate is not a housing
@@ -1878,7 +2045,7 @@
           var innerBox = boxes[innerIndex];
           return !innerBox.isEmpty() && roomy.containsBox(innerBox) && volumeOf(innerBox) < outerVolume * 0.7;
         });
-        if (enclosesSomething) { cutaway(outer, { wedge: true }); cutNow.push(outer); }
+        if (enclosesSomething) { openHousing(outer); cutNow.push(outer); }
       });
       return cutNow;
     }
@@ -1898,8 +2065,23 @@
 
     function motionOf(part) { return motions.get(part) || null; }
 
+    var lastSeconds = 0;
+
+    // Cut at most ~10 ms worth of meshes per frame (always at least one), so opening a big part never stalls a frame.
+    function runCutJobs() {
+      var startedAt = performance.now();
+      while (cutJobs.length) {
+        var job = cutJobs[0];
+        if (job.framesToWait > 0) { job.framesToWait -= 1; break; }
+        if (job.step()) { cutJobs.shift(); job.part.userData.cutPending = false; }
+        if (performance.now() - startedAt > 10) { break; }
+      }
+    }
+
     function update(nowMilliseconds) {
       var seconds = nowMilliseconds / 1000;
+      lastSeconds = seconds;
+      runCutJobs();
       parts.forEach(function (part) {
         var data = part.userData;
         if (data.growFactor !== 1) {
@@ -1917,13 +2099,35 @@
       });
     }
 
+    // Bounds that hold for the whole motion: a spinning blade, a sliding piston or a pulsing heart reaches
+    // farther than its box at any one instant, and framing must not put the object at the panel's edge.
+    function envelopeOf(part) {
+      var entry = motions.get(part);
+      if (!entry || entry.motion === "path") { return boundsOf(part); }
+      var envelope = new THREE.Box3();
+      var steps = 16;
+      for (var step = 0; step < steps; step += 1) {
+        applyMotion(part, entry.motion, (step / steps) * Math.PI);
+        envelope.union(boundsOf(part));
+      }
+      applyMotion(part, entry.motion, lastSeconds * entry.speed);
+      return envelope;
+    }
+
     function bounds() {
       var box = new THREE.Box3();
       parts.forEach(function (part) { box.union(boundsOf(part)); });
       return box;
     }
 
-    return { parts: parts, register: register, unregister: unregister, checkHousings: checkHousings, animate: animate, motionOf: motionOf, update: update, bounds: bounds, boundsOf: boundsOf };
+    // The box the camera frames: every part over its whole motion.
+    function frameBounds() {
+      var box = new THREE.Box3();
+      parts.forEach(function (part) { box.union(envelopeOf(part)); });
+      return box;
+    }
+
+    return { parts: parts, pendingCuts: function () { return cutJobs.length; }, register: register, unregister: unregister, checkHousings: checkHousings, animate: animate, motionOf: motionOf, update: update, bounds: bounds, frameBounds: frameBounds, boundsOf: boundsOf };
   }
 
   function describe() {
@@ -1936,7 +2140,9 @@
     kinds: kinds, roles: ROLE_NAMES, build: build, clampParams: clampParams, describe: describe, isPaletteMaterial: isPaletteMaterial,
     primitive: primitive, lathe: latheShape, extrude: extrudeShape, tube: tubeShape, sweep: sweepShape, surface: surfaceShape, subtract: subtract,
     cutaway: cutaway, applyGhost: applyGhost, clearGhost: clearGhost, applyMotion: applyMotion, createFlow: createFlow, flowMedia: FLOW_MEDIA, createWorld: createWorld,
-    ownMeshes: ownMeshes, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR
+    ownMeshes: ownMeshes, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR,
+    fitCamera: fitCamera, projectedBounds: projectedBounds, floatingParts: floatingParts, attach: attach, partBounds: partBounds, triangleCount: triangleCount,
+    frameStatistics: frameStatistics, edgeSourceGeometry: edgeSourceGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
   };
 })(typeof window !== "undefined" ? window : globalThis);
 
@@ -2044,7 +2250,11 @@
         return part;
       },
       flow: function (path, medium, options) {
-        var created = Parts.createFlow(path, Parts.flowMedia.indexOf(medium) >= 0 ? medium : "air");
+        // A flow follows the parts: a point far from every part is pulled back next to them.
+        var sceneBounds = world.bounds();
+        var sceneRadius = sceneBounds.isEmpty() ? 3 : sceneBounds.getSize(new THREE.Vector3()).length() / 2;
+        var cleanedPath = Array.isArray(path) ? Parts.clampPathToBounds(path.filter(function (point) { return Array.isArray(point) && point.length >= 3 && point.every(function (value) { return typeof value === "number" && isFinite(value); }); }), sceneBounds, 0.12 * sceneRadius) : path;
+        var created = Parts.createFlow(cleanedPath, Parts.flowMedia.indexOf(medium) >= 0 ? medium : "air");
         scene.add(created.group);
         flows.push({ flow: created });
         while (flows.length > 8) { var oldest = flows.shift(); scene.remove(oldest.flow.group); oldest.flow.dispose(); }
@@ -2056,6 +2266,8 @@
         if (!target || !target.isObject3D) { throw new Error("label needs a part or an anchor"); }
         hooks.label(target, String(text).slice(0, 40));
       },
+      // attach(part, "ownAnchorName", other.anchor("name")): move part so that anchor lands exactly on the target.
+      attach: function (part, ownAnchorName, target) { Parts.attach(part, String(ownAnchorName), target); return part; },
       // World position of a part or an anchor as [x, y, z], so pipes and flows can start and end exactly on a part.
     pos: function (target) {
       if (!target || !target.isObject3D) { throw new Error("pos needs a part or an anchor"); }
@@ -2081,7 +2293,12 @@
     api.piston = api.pistonCylinder;
 
 
-    function updateFlows(nowMilliseconds) { flows.forEach(function (entry) { entry.flow.update(nowMilliseconds); }); }
+    function updateFlows(nowMilliseconds) {
+      if (!flows.length) { return; }
+      var sceneBounds = world.bounds();
+      var sizeScale = Parts.flowSizeScaleForRadius(sceneBounds.isEmpty() ? 3 : sceneBounds.getSize(new THREE.Vector3()).length() / 2);
+      flows.forEach(function (entry) { entry.flow.setSizeScale(sizeScale); entry.flow.update(nowMilliseconds); });
+    }
 
     return { api: api, updateFlows: updateFlows, flowCount: function () { return flows.length; } };
   }
@@ -2118,18 +2335,68 @@
   controls.enableDamping = true;
   controls.dampingFactor = 0.12;
   controls.enablePan = true;    // right-drag
-  controls.enableZoom = true;   // scroll
+  // Scrolling over the floating panel (the user's chat is underneath) must not zoom the object out of its frame.
+  // lesson-hologram.js switches zoom on for every lesson after load, so the live page pins it off.
+  Object.defineProperty(controls, "enableZoom", { get: function () { return false; }, set: function () {} });
   controls.enableRotate = true; // left-drag
   controls.update();
 
-  scene.add(new THREE.HemisphereLight(0xf8f7f2, 0xc8c5bc, 0.68));
-  var keyLight = new THREE.DirectionalLight(0xfff6ea, 1.85); keyLight.position.set(4, 6, 5); scene.add(keyLight);
-  var fillLight = new THREE.DirectionalLight(0xdce8ff, 0.75); fillLight.position.set(-5, 2, 3); scene.add(fillLight);
-  var rimLight = new THREE.DirectionalLight(0xfff2e2, 0.55); rimLight.position.set(-2, 4, -5); scene.add(rimLight);
+  // Studio light: a generated "room" environment (no file, no network) for soft reflections and fill,
+  // plus a key and a rim light for form.
+  var environmentGenerator = new THREE.PMREMGenerator(renderer);
+  scene.environment = environmentGenerator.fromScene(new THREE.RoomEnvironment(), 0.04).texture;
+  scene.environmentIntensity = 0.62;
+  environmentGenerator.dispose();
+  scene.add(new THREE.HemisphereLight(0xf8f7f2, 0xc8c5bc, 0.32));
+  var keyLight = new THREE.DirectionalLight(0xfff6ea, 1.5); keyLight.position.set(4, 6, 5); scene.add(keyLight);
+  var fillLight = new THREE.DirectionalLight(0xdce8ff, 0.4); fillLight.position.set(-5, 2, 3); scene.add(fillLight);
+  var rimLight = new THREE.DirectionalLight(0xfff2e2, 0.7); rimLight.position.set(-2, 4, -5); scene.add(rimLight);
+
+  // A soft contact shadow under the object, drawn from a gradient made in code. It sits on the lowest
+  // point of the parts and is resized whenever the framing changes.
+  var shadowTexture = (function () {
+    var shadowCanvas = document.createElement("canvas");
+    shadowCanvas.width = shadowCanvas.height = 128;
+    var context = shadowCanvas.getContext("2d");
+    var gradient = context.createRadialGradient(64, 64, 0, 64, 64, 64);
+    gradient.addColorStop(0, "rgba(0,0,0,0.30)"); gradient.addColorStop(0.5, "rgba(0,0,0,0.12)"); gradient.addColorStop(1, "rgba(0,0,0,0)");
+    context.fillStyle = gradient; context.fillRect(0, 0, 128, 128);
+    return new THREE.CanvasTexture(shadowCanvas);
+  })();
+  var contactShadow = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: shadowTexture, transparent: true, depthWrite: false }));
+  contactShadow.rotation.x = -Math.PI / 2;
+  contactShadow.renderOrder = -1;
+  contactShadow.visible = false;
+  scene.add(contactShadow);
+
+  // Compile every shader the lesson can need now, while nothing is on screen, so no part's first
+  // appearance stalls a frame.
+  (function warmUpShaders() {
+    var warmGroup = new THREE.Group();
+    var geometry = new THREE.BoxGeometry(0.01, 0.01, 0.01);
+    Parts.roles.forEach(function (roleName) {
+      [THREE.FrontSide, THREE.DoubleSide].forEach(function (side) {
+        var material = Parts.makeMaterial(roleName);
+        material.side = side;
+        warmGroup.add(new THREE.Mesh(geometry, material));
+      });
+    });
+    warmGroup.add(new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ color: 0xffffff })));
+    warmGroup.add(new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.5 })));
+    warmGroup.add(new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 18), new THREE.LineBasicMaterial({ color: 0, transparent: true, opacity: 0.2 })));
+    warmGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(1, 0, 0)]), new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.3 })));
+    scene.add(warmGroup);
+    renderer.compile(scene, camera);
+    scene.remove(warmGroup);
+    warmGroup.traverse(function (node) { if (node.material) { node.material.dispose(); } });
+    // The first boolean pays for setting up the CSG library (about 20 ms); do it now, on a throwaway box.
+    Parts.cutaway(Parts.primitive("box", [1, 1, 1], null), { wedge: true });
+    Parts.cutawayLog.length = 0;
+  })();
 
   canvas.__studioStage = { scene: scene, camera: camera, renderer: renderer, controls: controls };
 
-  var world = Parts.createWorld(scene);
+  var world = Parts.createWorld(scene, { deferCuts: true });
 
   // ---- State ------------------------------------------------------------------------
 
@@ -2137,11 +2404,10 @@
   var labels = [];             // {target, object, chip, line, halo, dot}
   var tweens = [];
   var cameraTween = null;
-  var userTookCamera = false;
   var explicitViewThisBeat = false;
   var frameTimer = null;
   var labelCounter = 0;
-  var stats = { statementsRun: 0, statementsSkipped: 0, skippedReasons: [], say: 0, autoCutaways: 0, firstStatementAt: null, lastStatementAt: null };
+  var stats = { statementsRun: 0, statementsSkipped: 0, skippedReasons: [], slowest: [], say: 0, autoCutaways: 0, firstStatementAt: null, lastStatementAt: null };
 
   var studio = { steps: [], currentStep: -1, variant: null, pause: function () {}, seekStep: seekStep };
   window.__studio = studio;
@@ -2155,8 +2421,13 @@
   var sandbox = null;
 
   function runStatement(statement) {
+    var startedAt = performance.now();
     var outcome = sandbox.run(statement);
     var now = performance.now();
+    // Keep the five slowest statements, so a hitch can be traced to the code that caused it.
+    stats.slowest.push({ ms: Math.round((now - startedAt) * 10) / 10, statement: statement.slice(0, 60) });
+    stats.slowest.sort(function (a, b) { return b.ms - a.ms; });
+    if (stats.slowest.length > 5) { stats.slowest.length = 5; }
     if (stats.firstStatementAt === null) { stats.firstStatementAt = now; }
     stats.lastStatementAt = now;
     if (outcome.ok) { stats.statementsRun += 1; }
@@ -2228,29 +2499,36 @@
   function startTween(durationMilliseconds, update) { tweens.push({ startTime: performance.now(), duration: durationMilliseconds, update: update }); }
 
   function moveCamera(toPosition, toTarget) {
-    cameraTween = { startTime: performance.now(), duration: 900, fromPosition: camera.position.clone(), toPosition: toPosition, fromTarget: controls.target.clone(), toTarget: toTarget };
+    cameraTween = { startTime: performance.now(), duration: 700, fromPosition: camera.position.clone(), toPosition: toPosition, fromTarget: controls.target.clone(), toTarget: toTarget };
   }
-  controls.addEventListener("start", function () { userTookCamera = true; cameraTween = null; }); // the user took over
+  // The user may turn the object; framing keeps working from whatever direction they chose, so a new part
+  // never ends up outside the panel.
 
-  // Keeps everything built so far in view, from the current viewing direction.
+  // Keeps everything built so far in view: fit the bounding sphere of all parts, never a single part.
   function frameScene() {
+    var box = world.frameBounds();
+    if (box.isEmpty()) { return; }
+    var direction = new THREE.Vector3().subVectors(camera.position, controls.target);
+    var fit = Parts.fitCamera(box, { fov: camera.fov, aspect: camera.aspect, direction: direction });
+    moveCamera(fit.position, fit.target);
+    placeContactShadow();
+  }
+
+  // The shadow lies on the lowest point the parts rest at, a little wider than the object's footprint.
+  function placeContactShadow() {
     var box = world.bounds();
     if (box.isEmpty()) { return; }
-    var center = box.getCenter(new THREE.Vector3());
-    var radius = Math.max(box.getSize(new THREE.Vector3()).length() / 2, 0.6);
-    var verticalHalf = THREE.MathUtils.degToRad(camera.fov / 2);
-    var horizontalHalf = Math.atan(Math.tan(verticalHalf) * camera.aspect);
-    var distance = radius / Math.sin(Math.min(verticalHalf, horizontalHalf)) * 1.08;
-    var direction = new THREE.Vector3().subVectors(camera.position, controls.target);
-    if (direction.lengthSq() < 1e-6) { direction.set(0.25, 0.35, 1); }
-    direction.normalize();
-    moveCamera(center.clone().addScaledVector(direction, distance), center);
+    var size = box.getSize(new THREE.Vector3());
+    var diameter = Math.max(Math.max(size.x, size.z) * 1.15, 1);
+    contactShadow.scale.set(diameter, diameter * 0.8, 1);
+    contactShadow.position.set((box.min.x + box.max.x) / 2, box.min.y - 0.02, (box.min.z + box.max.z) / 2);
+    contactShadow.visible = true;
   }
 
   function scheduleFraming() {
-    if (userTookCamera || explicitViewThisBeat) { return; }
+    if (explicitViewThisBeat) { return; }
     clearTimeout(frameTimer);
-    frameTimer = setTimeout(function () { if (!userTookCamera && !explicitViewThisBeat) { frameScene(); } }, 140);
+    frameTimer = setTimeout(function () { if (!explicitViewThisBeat) { frameScene(); } }, 60);
   }
 
   // ---- Highlight ------------------------------------------------------------------------------
@@ -2265,7 +2543,7 @@
     materials = materials.filter(function (entry, index, all) { return all.findIndex(function (other) { return other.material === entry.material; }) === index; });
     startTween(1100, function (progress) {
       var pulse = Math.sin(progress * Math.PI);
-      materials.forEach(function (entry) { entry.material.emissive.setRGB(entry.base.r + 0.55 * pulse, entry.base.g + 0.5 * pulse, entry.base.b + 0.15 * pulse); entry.material.emissiveIntensity = 1; });
+      materials.forEach(function (entry) { entry.material.emissive.setRGB(entry.base.r + 0.3 * pulse, entry.base.g + 0.26 * pulse, entry.base.b + 0.08 * pulse); entry.material.emissiveIntensity = 1; });
       if (progress >= 1) { materials.forEach(function (entry) { entry.material.emissive.copy(entry.base); entry.material.emissiveIntensity = entry.baseIntensity; }); }
     });
   }
@@ -2361,15 +2639,19 @@
 
   // ---- Frame loop --------------------------------------------------------------------------------
 
+  var lastCanvasWidth = 0, lastCanvasHeight = 0;
+  // Resize only when the panel's size really changed. (Comparing canvas.width with a rounded
+  // size resized the renderer on every frame whenever the size was fractional.)
   function resizeIfNeeded() {
     var width = canvas.clientWidth, height = canvas.clientHeight;
     if (!width || !height) { return; }
-    var needsResize = canvas.width !== Math.round(width * renderer.getPixelRatio()) || canvas.height !== Math.round(height * renderer.getPixelRatio());
-    if (needsResize) {
-      renderer.setSize(width, height, false);
-      camera.aspect = width / height;
-      camera.updateProjectionMatrix();
-    }
+    if (width === lastCanvasWidth && height === lastCanvasHeight) { return; }
+    lastCanvasWidth = width; lastCanvasHeight = height;
+    renderer.setSize(width, height, false);
+    camera.aspect = width / height;
+    camera.updateProjectionMatrix();
+    // The panel changed shape: fit the object to the new shape too.
+    if (world.parts.length) { scheduleFraming(); }
   }
 
   function frame(nowMilliseconds) {
@@ -2408,7 +2690,7 @@
       return {
         statementsRun: stats.statementsRun, statementsSkipped: stats.statementsSkipped, skippedReasons: stats.skippedReasons.slice(),
         beats: beats.length, parts: world.parts.length, partsByKind: partsByKind, labels: labels.length,
-        cutawaysCsg: cutawaysCsg, cutawaysGhost: cutawaysGhost, autoCutaways: stats.autoCutaways
+        cutawaysCsg: cutawaysCsg, cutawaysGhost: cutawaysGhost, autoCutaways: stats.autoCutaways, slowestStatements: stats.slowest.slice()
       };
     },
     partCount: function () { return world.parts.length; },

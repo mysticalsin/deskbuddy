@@ -570,11 +570,284 @@ describe("author prompt matches the library", () => {
     }
   });
 
+  test("every helper the page exposes to model code is documented, with its signature", () => {
+    const hooks = { say() {}, photo() {}, label() {}, highlight() {}, view() {} };
+    const built = scope.LessonApi.create({ scene: new THREE.Scene(), world: LessonParts.createWorld(new THREE.Scene()), hooks });
+    const aliases = ["fan", "piston", "PI", "console"]; // shorthand names that are not worth prompt tokens
+    for (const helperName of Object.keys(built.api)) {
+      if (aliases.includes(helperName)) continue;
+      expect(promptText, `helper ${helperName}`).toContain(helperName + "(");
+    }
+  });
+
+  test("the prompt tells the model that every part must touch another and how to attach", () => {
+    expect(promptText).toMatch(/attach\(/);
+    expect(promptText).toMatch(/touch/i);
+  });
+
   test("every palette role the model may pick is named", () => {
     for (const roleName of ["shell", "body", "metal", "dark", "hot", "cold", "fluid", "accent", "organic", "glass"]) expect(promptText).toContain(roleName);
   });
 
   test("the prompt stays under about 4k tokens", () => {
     expect(promptText.length / 3.6).toBeLessThan(4000);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Design and lag pass: framing, floating parts, attach, cap edges, flow size, metrics
+// ---------------------------------------------------------------------------
+
+describe("framing", () => {
+  function perspective(aspect: number) {
+    const camera = new THREE.PerspectiveCamera(40, aspect, 0.1, 300);
+    return camera;
+  }
+  function placeCamera(camera: any, fit: any) {
+    camera.position.copy(fit.position);
+    camera.lookAt(fit.target);
+    camera.updateMatrixWorld(true);
+    camera.updateProjectionMatrix();
+  }
+  const boxes = [
+    new THREE.Box3(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1, 1)),
+    new THREE.Box3(new THREE.Vector3(-4, -0.3, -0.5), new THREE.Vector3(4, 0.3, 0.5)), // long and thin
+    new THREE.Box3(new THREE.Vector3(-0.4, -3, -0.4), new THREE.Vector3(0.4, 3, 0.4)), // tall
+    new THREE.Box3(new THREE.Vector3(2, 5, -3), new THREE.Vector3(7, 8, 4)),            // off-centre
+  ];
+
+  test("fitCamera keeps the whole object inside the central 90% for any panel shape and direction", () => {
+    for (const aspect of [0.5, 1, 1.6, 2.6]) {
+      for (const box of boxes) {
+        for (const direction of [new THREE.Vector3(0.25, 0.35, 1), new THREE.Vector3(1, 0.2, 0.1), new THREE.Vector3(0, 1, 0.3), new THREE.Vector3(-1, -0.5, -1)]) {
+          const camera = perspective(aspect);
+          const fit = LessonParts.fitCamera(box, { fov: 40, aspect, direction });
+          placeCamera(camera, fit);
+          const corners = [];
+          for (const x of [box.min.x, box.max.x]) for (const y of [box.min.y, box.max.y]) for (const z of [box.min.z, box.max.z]) corners.push(new THREE.Vector3(x, y, z).project(camera));
+          for (const corner of corners) {
+            expect(Math.abs(corner.x)).toBeLessThanOrEqual(0.9);
+            expect(Math.abs(corner.y)).toBeLessThanOrEqual(0.9);
+          }
+        }
+      }
+    }
+  });
+
+  test("fitCamera looks at the centre of the box and never frames closer than the minimum radius", () => {
+    const tiny = new THREE.Box3(new THREE.Vector3(-0.01, -0.01, -0.01), new THREE.Vector3(0.01, 0.01, 0.01));
+    const fit = LessonParts.fitCamera(tiny, { fov: 40, aspect: 1.5, direction: new THREE.Vector3(0, 0, 1) });
+    expect(fit.target.length()).toBeLessThan(1e-9);
+    expect(fit.position.distanceTo(fit.target)).toBeGreaterThan(0.6);
+  });
+
+  test("projectedBounds reports the normalized screen box of the meshes of the given parts", () => {
+    const part = LessonParts.build("gear", { radius: 1 }, null);
+    part.position.set(0, 0, 0);
+    part.updateMatrixWorld(true);
+    const camera = perspective(1.6);
+    const box = new THREE.Box3().setFromObject(part);
+    placeCamera(camera, LessonParts.fitCamera(box, { fov: 40, aspect: 1.6, direction: new THREE.Vector3(0, 0, 1) }));
+    const projected = LessonParts.projectedBounds([part], camera);
+    expect(projected.minX).toBeGreaterThan(-0.9);
+    expect(projected.maxX).toBeLessThan(0.9);
+    expect(projected.maxY - projected.minY).toBeGreaterThan(0.3); // fills a decent part of the panel
+  });
+});
+
+describe("floating parts and attach", () => {
+  function boxPart(x: number, y = 0, z = 0, size = 1) {
+    const part = LessonParts.primitive("box", [size, size, size], null);
+    part.position.set(x, y, z);
+    part.updateMatrixWorld(true);
+    return part;
+  }
+
+  test("parts that touch or overlap are not floating", () => {
+    expect(LessonParts.floatingParts([boxPart(0), boxPart(1), boxPart(1.5, 0.4)])).toEqual([]);
+  });
+
+  test("a part farther than 2% of the scene radius from every other part is floating", () => {
+    const a = boxPart(0), b = boxPart(1), far = boxPart(6);
+    expect(LessonParts.floatingParts([a, b, far])).toEqual([far]);
+    const nearlyTouching = boxPart(1.03); // a gap of 0.03, scene radius about 1.5: 2% is 0.03 to 0.04
+    expect(LessonParts.floatingParts([a, nearlyTouching]).length).toBeLessThanOrEqual(2);
+  });
+
+  test("a single part is never floating", () => {
+    expect(LessonParts.floatingParts([boxPart(0)])).toEqual([]);
+  });
+
+  test("attach moves a part so its named anchor lands exactly on a target anchor", () => {
+    const block = LessonParts.build("pistonCylinder", {}, null);
+    const crank = LessonParts.build("crank", {}, null);
+    block.position.set(3, 2, 1); block.updateMatrixWorld(true);
+    crank.position.set(-9, 4, 2); crank.updateMatrixWorld(true);
+    LessonParts.attach(crank, "pin", block.anchor("rod"));
+    const pinPosition = new THREE.Vector3().setFromMatrixPosition((crank.anchor("pin")).matrixWorld);
+    const rodPosition = new THREE.Vector3().setFromMatrixPosition((block.anchor("rod")).matrixWorld);
+    expect(pinPosition.distanceTo(rodPosition)).toBeLessThan(1e-6);
+  });
+
+  test("attach rejects a missing anchor with a readable error", () => {
+    const a = LessonParts.build("gear", {}, null), b = LessonParts.build("gear", {}, null);
+    expect(() => LessonParts.attach(a, "nope", b.anchor("hub"))).toThrow(/anchor/);
+  });
+});
+
+describe("cut caps and edges", () => {
+  test("edges are built from the body faces only, so a cap shows no triangulation lines", () => {
+    const heartPart = LessonParts.build("heart", { size: 2 }, null);
+    heartPart.updateMatrixWorld(true);
+    LessonParts.cutaway(heartPart, { wedge: true });
+    let checkedMeshes = 0;
+    heartPart.traverse((node: any) => {
+      if (!node.isMesh || !Array.isArray(node.material)) return;
+      const source = LessonParts.edgeSourceGeometry(node);
+      const capIndexes = node.material.map((material: any, index: number) => (material.userData.isCap ? index : -1)).filter((index: number) => index >= 0);
+      if (!capIndexes.length) return;
+      checkedMeshes += 1;
+      // None of the triangles that remain belongs to a cap group.
+      const capTriangleCount = node.geometry.groups.filter((group: any) => capIndexes.includes(group.materialIndex)).reduce((sum: number, group: any) => sum + group.count / 3, 0);
+      const fullTriangleCount = (node.geometry.index ? node.geometry.index.count : node.geometry.attributes.position.count) / 3;
+      const sourceTriangleCount = (source.index ? source.index.count : source.attributes.position.count) / 3;
+      expect(capTriangleCount).toBeGreaterThan(0);
+      expect(sourceTriangleCount).toBe(fullTriangleCount - capTriangleCount);
+    });
+    expect(checkedMeshes).toBeGreaterThan(0);
+  });
+
+  test("an uncut mesh keeps its own geometry as the edge source", () => {
+    const part = LessonParts.primitive("box", [1, 1, 1], null);
+    const mesh = LessonParts.ownMeshes(part)[0];
+    expect(LessonParts.edgeSourceGeometry(mesh)).toBe(mesh.geometry);
+  });
+});
+
+describe("flow size and placement", () => {
+  test("a flow's dots and arrowhead follow setSizeScale", () => {
+    const flow = LessonParts.createFlow([[0, 0, 0], [3, 0, 0]], "liquid");
+    flow.update(0);
+    flow.setSizeScale(1);
+    const dot = flow.group.children.find((child: any) => child.isMesh && child.geometry.type === "SphereGeometry");
+    const before = dot.scale.x;
+    flow.setSizeScale(2);
+    flow.update(16);
+    expect(dot.scale.x).toBeCloseTo(before * 2, 5);
+  });
+
+  test("flow marker size is tied to the scene radius, not to the path", () => {
+    expect(LessonParts.flowSizeScaleForRadius(1)).toBeLessThan(LessonParts.flowSizeScaleForRadius(4));
+    expect(LessonParts.flowSizeScaleForRadius(0.01)).toBeGreaterThan(0.1);
+    expect(LessonParts.flowSizeScaleForRadius(100)).toBeLessThan(3);
+  });
+
+  test("clampPathToBounds pulls a stray point back next to the parts and leaves good points alone", () => {
+    const box = new THREE.Box3(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1, 1));
+    const clamped = LessonParts.clampPathToBounds([[0, 0, 0], [0.5, 0.2, 0], [0, 40, 0]], box, 0.2);
+    expect(clamped[0]).toEqual([0, 0, 0]);
+    expect(clamped[1]).toEqual([0.5, 0.2, 0]);
+    expect(clamped[2][1]).toBeCloseTo(1.2 + 0, 5); // half-extent 1 plus 0.2 padding
+    expect(LessonParts.clampPathToBounds([[0, 0, 0]], new THREE.Box3(), 0.2)).toEqual([[0, 0, 0]]); // empty scene: untouched
+  });
+});
+
+describe("metrics", () => {
+  test("cutawayLog records one entry per cut mesh with the time and method", () => {
+    LessonParts.cutawayLog.length = 0;
+    const part = LessonParts.build("heart", { size: 2 }, null);
+    part.updateMatrixWorld(true);
+    LessonParts.cutaway(part, { wedge: true });
+    expect(LessonParts.cutawayLog.length).toBeGreaterThan(3); // a heart is several meshes
+    for (const entry of LessonParts.cutawayLog) {
+      expect(entry.method).toBe("csg");
+      expect(typeof entry.ms).toBe("number");
+    }
+  });
+
+  test("with deferred cuts a housing is opened over later frames, never twice, and ends up identical", () => {
+    const world = LessonParts.createWorld(new THREE.Scene(), { deferCuts: true });
+    const heartPart = LessonParts.build("heart", { size: 2 }, null);
+    world.register(heartPart);
+    expect(heartPart.userData.isCutAway).toBeFalsy();
+    expect(world.pendingCuts()).toBe(1);
+    world.checkHousings(); // must not queue the same housing again
+    expect(world.pendingCuts()).toBe(1);
+    LessonParts.cutawayLog.length = 0;
+    let frames = 0;
+    while (world.pendingCuts() > 0 && frames < 200) { world.update(frames * 16); frames += 1; }
+    expect(world.pendingCuts()).toBe(0);
+    expect(heartPart.userData.isCutAway).toBe(true);
+    expect(heartPart.userData.cutPending).toBe(false);
+    expect(frames).toBeGreaterThan(0);
+    expect(LessonParts.cutawayLog.length).toBeGreaterThan(3);
+  });
+
+  test("triangleCount adds up every part's triangles", () => {
+    const parts = [LessonParts.build("gear", {}, null), LessonParts.primitive("box", [1, 1, 1], null)];
+    expect(LessonParts.triangleCount(parts)).toBeGreaterThan(12);
+    expect(LessonParts.triangleCount([])).toBe(0);
+  });
+
+  test("frameStatistics gives p50, p95, the maximum and the count", () => {
+    const statistics = LessonParts.frameStatistics([16, 16, 17, 16, 18, 16, 40, 16, 16, 16]);
+    expect(statistics.p50).toBe(16);
+    expect(statistics.p95).toBeGreaterThanOrEqual(18);
+    expect(statistics.max).toBe(40);
+    expect(LessonParts.frameStatistics([])).toEqual({ p50: 0, p95: 0, max: 0, count: 0 });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Saved lesson programs (tools/lesson-preview/fixtures) must meet the budgets on the CPU
+// ---------------------------------------------------------------------------
+
+import { readdirSync } from "node:fs";
+import { checkProgram } from "../../lesson-preview/headless";
+
+describe("saved lesson programs meet the design budgets", () => {
+  const fixturesDirectory = join(import.meta.dir, "../../lesson-preview/fixtures");
+  const fixtureNames = readdirSync(fixturesDirectory).filter((name) => name.endsWith(".js")).sort();
+
+  test("there are fixtures to check", () => {
+    expect(fixtureNames.length).toBeGreaterThanOrEqual(5);
+  });
+
+  for (const fixtureName of fixtureNames) {
+    test(`${fixtureName}: at most one skipped statement, no floating parts, within the triangle budget, fits any panel`, () => {
+      const report = checkProgram(readFileSync(join(fixturesDirectory, fixtureName), "utf8"));
+      expect(report.beats).toBeGreaterThanOrEqual(4);
+      expect(report.statementsSkipped, report.skippedReasons.join("\n")).toBeLessThanOrEqual(1);
+      expect(report.floatingParts, "parts that touch nothing").toEqual([]);
+      expect(report.triangles).toBeLessThanOrEqual(80000);
+      for (const [aspect, fits] of Object.entries(report.fitsPanelAtAspects)) expect(fits, `panel aspect ${aspect}`).toBe(true);
+    });
+  }
+});
+
+describe("studio look needs", () => {
+  test("the bundle carries what the offline studio light and the contact shadow use", () => {
+    for (const name of ["RoomEnvironment", "PMREMGenerator", "CanvasTexture", "PlaneGeometry", "Line", "MeshPhysicalMaterial", "Evaluator", "Brush"]) {
+      expect(typeof THREE[name], name).toBe("function");
+    }
+  });
+
+  test("the page script builds its environment in code and loads nothing", () => {
+    const pageScript = readFileSync(join(lessonsDirectory, "lesson-live.js"), "utf8");
+    expect(pageScript).toMatch(/new THREE\.RoomEnvironment\(\)/);
+    expect(pageScript).toMatch(/PMREMGenerator/);
+    expect(pageScript).not.toMatch(/TextureLoader|RGBELoader|\.hdr|\.exr/);
+  });
+
+  test("the live page pins zoom off (scrolling over the panel must not zoom the object out of its frame)", () => {
+    const pageScript = readFileSync(join(lessonsDirectory, "lesson-live.js"), "utf8");
+    expect(pageScript).toMatch(/defineProperty\(controls, "enableZoom"/);
+    expect(pageScript).not.toMatch(/enableZoom = true/);
+  });
+
+  test("the resize check compares CSS sizes, so a fractional panel size does not resize every frame", () => {
+    const pageScript = readFileSync(join(lessonsDirectory, "lesson-live.js"), "utf8");
+    expect(pageScript).toMatch(/lastCanvasWidth/);
+    expect(pageScript).not.toMatch(/canvas\.width !== Math\.round/);
   });
 });

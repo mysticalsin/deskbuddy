@@ -1,39 +1,27 @@
-say("A refrigerator does not make cold, it moves heat out of the food box and dumps it into your kitchen. Here is the insulated cabinet where your food sits.");
-const fridge = cabinet({ width: 2.6, height: 4, depth: 1.8, shelves: 2, door: false, at: [-2, 2, 0] });
-label(fridge, "Cabinet");
-
-say("Inside the top of the cabinet is the evaporator coil. Very cold liquid refrigerant flows through it and soaks up heat from the air and food.");
-const evap = coil({ passes: 5, width: 1.8, role: "cold", at: [-2, 3.2, 0] });
+say("A refrigerator does not make cold. It moves heat out of the food box and into the room. Here is the insulated cabinet where your food sits.");
+const fridge = cabinet({ width: 2.6, height: 4.2, depth: 1.8, shelves: 2, door: false, at: [-2, 0, 0] });
+label(fridge, "Food cabinet");
+say("Inside the cabinet is the evaporator, a cold coil. Liquid refrigerant boils in it and soaks up heat from the food, so the air inside cools down.");
+const evap = coil({ passes: 5, width: 1.8, fins: true, role: "cold", at: [-2, 1.2, 0] });
 label(evap, "Evaporator");
-flow([pos(evap.anchor("inlet")), pos(evap.anchor("outlet"))], "liquid");
-
-say("The warmed refrigerant is now a gas, and the compressor sucks it out of the coil and squeezes it, which makes it hot and high pressure.");
-const comp = compressor({ radius: 0.8, height: 1.4, style: "scroll", at: [3, 0.9, 0] });
+flow([pos(evap.anchor("inlet")), pos(evap.anchor("bend")), pos(evap.anchor("outlet"))], "heat");
+say("Next, the compressor squeezes the warm gas. Squeezing makes it hot and high pressure, and the motor inside keeps it pumping around the loop.");
+const comp = compressor({ radius: 0.8, height: 1.4, style: "scroll", at: [2.4, -1.5, 0] });
 label(comp, "Compressor");
-const e1 = pos(evap.anchor("outlet"));
-const c1 = pos(comp.anchor("inlet"));
-const suction = pipe({ path: [e1, [e1[0], 0.9, e1[2] + 1.2], [c1[0], 0.9, e1[2] + 1.2], c1], radius: 0.09, role: "cold" });
-flow([e1, [e1[0], 0.9, e1[2] + 1.2], [c1[0], 0.9, e1[2] + 1.2], c1], "gas");
-
-say("The hot gas runs through the condenser coil on the outside. Here it loses its heat to the room air and turns back into a liquid.");
-const cond = coil({ passes: 5, width: 1.8, role: "hot", at: [3, 3.4, 0] });
+const pipeIn = pipe({ path: [pos(evap.anchor("outlet")), [0.2, pos(evap.anchor("outlet"))[1], 0], [0.2, pos(comp.anchor("inlet"))[1], 0], pos(comp.anchor("inlet"))], radius: 0.1, role: "cold" });
+flow([pos(evap.anchor("outlet")), [0.2, pos(evap.anchor("outlet"))[1], 0], [0.2, pos(comp.anchor("inlet"))[1], 0], pos(comp.anchor("inlet"))], "gas");
+say("The hot gas then flows into the condenser coil on the back. Fins let the heat escape into the room air, and the gas cools into a liquid.");
+const cond = coil({ passes: 5, width: 2, fins: true, role: "hot", at: [2.4, 1.2, 0] });
 label(cond, "Condenser");
-const c2 = pos(comp.anchor("outlet"));
-const d1 = pos(cond.anchor("inlet"));
-const hotPipe = pipe({ path: [c2, [c2[0], d1[1], c2[2]], d1], radius: 0.09, role: "hot" });
-flow([c2, [c2[0], d1[1], c2[2]], d1], "heat");
-
-say("The warm liquid then squeezes through a tiny expansion valve. Its pressure drops suddenly, so it turns icy cold and heads back to the evaporator.");
-const exp = valve({ style: "poppet", diameter: 0.5, at: [0.3, 5.0, 0] });
-label(exp, "Expansion valve");
-const d2 = pos(cond.anchor("outlet"));
-const e2 = pos(evap.anchor("inlet"));
-const p1 = [d2[0], 5.0, d2[2]];
-const p2 = [e2[0], 5.0, e2[2]];
-const liquidPipe = pipe({ path: [d2, p1, p2, e2], radius: 0.09, role: "fluid" });
-flow([d2, p1, p2, e2], "liquid");
-
-say("So the refrigerant loops forever: it picks up heat inside, the compressor pushes it out, the condenser releases it, and the valve makes it cold again.");
+const pipeHot = pipe({ path: [pos(comp.anchor("outlet")), [4.2, pos(comp.anchor("outlet"))[1], 0], [4.2, pos(cond.anchor("inlet"))[1], 0], pos(cond.anchor("inlet"))], radius: 0.1, role: "hot" });
+flow([pos(comp.anchor("outlet")), [4.2, pos(comp.anchor("outlet"))[1], 0], [4.2, pos(cond.anchor("inlet"))[1], 0], pos(cond.anchor("inlet"))], "gas");
+flow([pos(cond.anchor("inlet")), pos(cond.anchor("outlet"))], "heat");
+say("The warm liquid passes through a small valve. The sudden pressure drop chills it, and it arrives at the evaporator cold, ready to soak up heat again.");
+const vlv = valve({ style: "poppet", diameter: 0.5, at: [0.2, -0.2, 0] });
+label(vlv, "Expansion valve");
+const pipeA = pipe({ path: [pos(cond.anchor("outlet")), [0.2, pos(cond.anchor("outlet"))[1], 0], pos(vlv)], radius: 0.1, role: "fluid" });
+const pipeB = pipe({ path: [pos(vlv), [0.2, pos(evap.anchor("inlet"))[1], 0], pos(evap.anchor("inlet"))], radius: 0.1, role: "cold" });
+flow([pos(cond.anchor("outlet")), [0.2, pos(cond.anchor("outlet"))[1], 0], pos(vlv), [0.2, pos(evap.anchor("inlet"))[1], 0], pos(evap.anchor("inlet"))], "liquid");
+say("So the refrigerant runs in a loop: evaporator takes heat in, compressor pushes it, condenser lets heat out, and the valve cools it again.");
 highlight(evap);
-highlight(comp);
 highlight(cond);

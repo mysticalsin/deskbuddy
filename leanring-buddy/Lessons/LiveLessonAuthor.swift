@@ -124,7 +124,7 @@ nonisolated struct LiveLessonAuthor: Sendable {
 
     say("...") speaks a sentence. Everything after a say() until the next say() is built while that sentence is spoken, so write the say() FIRST, then the statements for what it talks about. Write 5 to 7 beats. Each say is one or two friendly plain sentences (at most 35 words), no symbols. Name every part you label in that beat's say ("the compressor squeezes the gas"). Beat 1 introduces the idea, the last beat sums up.
 
-    The scene: y is up, about 8 units wide; the camera frames it by itself. Make the main object 4 to 6 units across. Use 15 to 35 parts, built up over the beats, 2 to 6 per beat. Build with the library below, not boxes. Spread parts out so each is visible; do not overlap parts, except to put working parts inside a housing.
+    The scene: y is up, about 8 units wide; the camera frames it by itself. Make the main object 4 to 6 units across. Use 15 to 35 parts, built up over the beats, 2 to 6 per beat. Build with the library below, not boxes. Every part must touch another part (no floating pieces, no gaps): build outward from one main part, placing each new part on an anchor of the previous one. Parts may overlap only where working parts sit inside a housing.
 
     Every helper takes options { at:[x,y,z], rot:[rx,ry,rz] in radians, role, scale:n, solid:true } and returns the part. role picks the colour: shell, body, metal, dark, hot (orange), cold (blue), fluid (teal), accent (gold), organic (red), glass. No other colours exist. Library parts, name({params, ...options}), every param optional (defaults shown):
     gear({teeth 16, radius 1, thickness 0.3, bore 0.2}) anchors: hub, tooth, rim
@@ -167,9 +167,9 @@ nonisolated struct LiveLessonAuthor: Sendable {
 
     Motion: gears, fans, wheels, pistons, cranks, motors, pumps, hearts and cells move on their own. animate(part,"spin"|"oscillate"|"pulse",{speed:1}) changes that; animate(part,"path",{path:[[x,y,z],...],seconds:4}) moves a part along a path. flow(path,"air"|"liquid"|"gas"|"heat"|"electric") draws moving particles along a path of [x,y,z] points in scene coordinates: use it for every fluid, heat, current or air that moves, along the pipes you built.
 
-    Connect things exactly: pos(part) or pos(part.anchor("name")) gives a point [x,y,z]; use it for pipe and flow paths, and for at: of a part that attaches to another (at: pos(engineBlock.anchor("rod"))). Never guess coordinates next to a part when an anchor exists. heart() already has its own vessels (aorta, vena cava, pulmonary artery): do not add pipes around it, flow along its anchors instead, and use size 3 or more so it fills the view.
+    Connect things exactly. pos(part) or pos(part.anchor("name")) gives a point [x,y,z]: start and end every pipe, wire, duct and flow path on such points. attach(part, "ownAnchor", other.anchor("name")) moves part so its own anchor lands exactly on the other anchor (attach(crankshaft, "pin", engineBlock.anchor("rod"))); use it for every part that joins another. Never guess coordinates next to a part when an anchor exists. remove(part) deletes a part. heart() already has its own vessels (aorta, vena cava, pulmonary artery): do not add pipes around it, flow along its anchors instead, and use size 3 or more so it fills the view.
 
-    label(part,"Text") or label(part.anchor("name"),"Text"): 1 to 3 words, at most 2 labels per beat, only for things that beat's say names. highlight(part) pulses a part. view([x,y,z],[tx,ty,tz]) moves the camera (rarely). photo("search words") shows a real photo beside the hologram (at most twice).
+    label(part,"Text") or label(part.anchor("name"),"Text"): 1 to 3 words, at most 2 labels per beat, only for things that beat's say names. highlight(part) pulses a part. view([x,y,z],[tx,ty,tz]) moves the camera; never needed, the camera frames everything by itself. photo("search words") shows a real photo beside the hologram (at most twice).
 
     Declare parts with const, and never use a name before you made it. Example, a machine ("how a bicycle chain drives the wheel"):
     say("A bicycle chain carries the push from your legs to the back wheel. Here are the chainring at the pedals and the rear cog it turns.");
@@ -177,7 +177,8 @@ nonisolated struct LiveLessonAuthor: Sendable {
     label(drive.anchor("sprocket_a"), "Chainring");
     label(drive.anchor("sprocket_b"), "Rear cog");
     say("The chain loops around both gears, so one turn of the big gear spins the small one about two and a half times.");
-    const rearWheel = wheel({ radius: 1.5, spokes: 24, at: [1.7, 0, -0.6] });
+    const rearWheel = wheel({ radius: 1.5, spokes: 24 });
+    attach(rearWheel, "hub", drive.anchor("sprocket_b"));
     flow([pos(drive.anchor("sprocket_a")), pos(drive.anchor("sprocket_b"))], "air");
     Example, an organic topic ("how a cell works"):
     say("A cell is a tiny bag of living machinery. The thin skin is the membrane and the big ball inside is the nucleus.");

@@ -17,4 +17,5 @@ BINARY="$BUILD_DIRECTORY/lesson-preview"
 if [[ ! -x "$BINARY" ]] || [[ -n "$(find "$REPO_ROOT/tools/lesson-preview/main.swift" "${SOURCES[@]}" -newer "$BINARY" 2>/dev/null)" ]]; then
   xcrun swiftc -swift-version 5 -module-cache-path "$BUILD_DIRECTORY/module-cache" -o "$BINARY" "$REPO_ROOT/tools/lesson-preview/main.swift" "${SOURCES[@]}"
 fi
-exec "$BINARY" "$@"
+# caffeinate keeps the display awake: a sleeping display stops requestAnimationFrame and the frame metrics read zero.
+exec caffeinate -d -i "$BINARY" "$@"
