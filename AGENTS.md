@@ -67,6 +67,7 @@ Every worker request must send either `X-App-Token` equal to the `APP_TOKEN` sec
 | `PostHogAPIKey` / `PostHogHost` | Analytics; off when the key is empty | off |
 | `SUFeedURL` / `SUPublicEDKey` | Sparkle appcast URL and EdDSA public key; the updater stays off (with a reason in Settings → General) unless both are set. See `docs/RELEASING.md`. | empty |
 | `OnboardingVideoURL` | Optional intro video; without it the demo + prompt run directly | none |
+| `VoiceTranscriptionProvider` | `assemblyai` / `openai` / `apple`; `scripts/dev-local.sh` sets `apple` when no AssemblyAI key is present | `assemblyai` (Info.plist) |
 | `SupabaseURL` / `SupabaseAnonKey` | Supabase project URL + anon key for sign-in (`AuthManager`); auth state is `.unavailable` without them | none |
 
 Set per-developer values without committing them, e.g. `defaults write com.deskbuddy.app WorkerAppToken <token>`.
@@ -266,8 +267,8 @@ npx wrangler secret put OPENAI_API_KEY      # realtime voice (/realtime/session)
 # Deploy
 npx wrangler deploy
 
-# Local dev (copy worker/.dev.vars.example to worker/.dev.vars and fill it in)
-npx wrangler dev
+# Local dev: keys from the Keychain, .dev.vars only while running, app pointed at localhost
+zsh scripts/dev-local.sh            # --check lists which keys are present
 
 # Tests (auth + routing, upstream APIs mocked)
 bun test

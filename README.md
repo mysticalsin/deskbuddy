@@ -23,21 +23,20 @@ See [`docs/reverse-engineering/MASTER_PLAN.md`](docs/reverse-engineering/MASTER_
 - None of the analysed product's prompts, copy, sounds, voices, videos, icons, extension code or harness code is copied. Specs describe behaviour only.
 - The project uses its own backend (`worker/`) and its own keys. It never calls the analysed product's services.
 
-## Quickstart
-1. **Worker**
+## Quickstart (local)
+1. **Keys in the Keychain**, one generic password per key name under one service (default `deskbuddy`):
    ```bash
-   cd worker && npm install
-   cp .dev.vars.example .dev.vars   # fill in APP_TOKEN (openssl rand -hex 32) + API keys
-   npx wrangler dev                 # or: wrangler secret put … && npx wrangler deploy
-   bun test                         # auth + routing tests
+   security add-generic-password -U -s deskbuddy -a ANTHROPIC_API_KEY -w
    ```
-2. **App**
+   Required: `ANTHROPIC_API_KEY`. Optional, each unlocks a feature: `ELEVENLABS_API_KEY` (spoken replies), `ASSEMBLYAI_API_KEY` (streaming transcription, else Apple Speech), `OPENAI_API_KEY` (realtime voice), `COMPOSIO_API_KEY`, `SUPABASE_JWT_SECRET`, `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`. Check with `zsh scripts/dev-local.sh --check`.
+2. **Agent harness and browser host** (once, and after harness changes):
    ```bash
-   defaults write com.deskbuddy.app WorkerBaseURL http://localhost:8787   # or your deployed worker URL
-   defaults write com.deskbuddy.app WorkerAppToken <same APP_TOKEN>
-   open leanring-buddy.xcodeproj    # set your signing team, then Cmd+R
+   bash scripts/build-harness.sh --install && bash scripts/build-browser-host.sh --install
    ```
-3. Hold **Ctrl+Option**, ask about your screen, and release.
+3. **Worker**: `zsh scripts/dev-local.sh` (set `DESKBUDDY_KEYCHAIN_SERVICE` if your keys live under another service). It creates a local app token in the Keychain, writes `worker/.dev.vars` only while the worker runs, points the app at `http://localhost:8787`, and starts `wrangler dev`.
+4. **App**: `open leanring-buddy.xcodeproj`, scheme `leanring-buddy`. Without an Apple Developer team, set Signing → Team to None ("Sign to Run Locally"). Cmd+R, grant Microphone, Screen Recording and Accessibility, then hold **Ctrl+Option** and ask about your screen.
+
+Deploying the worker instead: `cd worker && npx wrangler secret put <NAME>` for each key, `npx wrangler deploy`, then `defaults write com.deskbuddy.app WorkerBaseURL <url>` and `WorkerAppToken <token>`.
 
 ## Layout (current)
 - `leanring-buddy/`: Swift app (project and scheme names kept from upstream)

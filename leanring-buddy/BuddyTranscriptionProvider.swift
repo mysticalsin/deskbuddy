@@ -43,8 +43,10 @@ enum BuddyTranscriptionProviderFactory {
     }
 
     private static func resolveProvider() -> any BuddyTranscriptionProvider {
+        // Overridable so a developer without an AssemblyAI key can pick Apple Speech:
+        // `defaults write com.deskbuddy.app VoiceTranscriptionProvider apple`
         let preferredProviderRawValue = AppBundleConfiguration
-            .stringValue(forKey: "VoiceTranscriptionProvider")?
+            .overridableStringValue(forKey: "VoiceTranscriptionProvider")?
             .lowercased()
         let preferredProvider = preferredProviderRawValue.flatMap(PreferredProvider.init(rawValue:))
 
