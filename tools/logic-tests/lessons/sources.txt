@@ -1,0 +1,5 @@
+leanring-buddy/Lessons/LessonContract.swift
+leanring-buddy/Lessons/LessonNarrationPlan.swift
+leanring-buddy/Lessons/LessonNavigationPolicy.swift
+leanring-buddy/Lessons/LessonSampleCatalog.swift
+leanring-buddy/Lessons/LessonSpeechPrefetcher.swift
