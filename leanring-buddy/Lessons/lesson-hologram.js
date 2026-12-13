@@ -6,7 +6,11 @@
 // layered on top of it.
 //
 //   1. Hide all page chrome (title, step pills, telemetry, buttons, dock, tune
-//      panel, challenge card, captions, callout labels, evidence dialog).
+//      panel, challenge card, captions, evidence dialog). The one thing kept is
+//      the director's per-step part labels (callouts), restyled as a light pill
+//      with a dark outline and a leader line. They are hidden until the app
+//      reveals them (`__deskbuddyRevealLabels`) at the moment the voice says
+//      the part, and hidden again when the step ends (`__deskbuddyHideLabels`).
 //   2. Make html, body, the stage and the canvas transparent.
 //   3. Make WebGL canvases transparent: force `alpha: true, premultipliedAlpha:
 //      true` on every webgl / webgl2 context. After the director has built the
@@ -32,7 +36,6 @@
 
   var HOLOGRAM_HIDDEN_CHROME_SELECTORS = [
     ".sd-top",
-    ".sd-callouts",
     ".sd-challenge",
     ".sd-subtitle-wrap",
     ".sd-tune",
@@ -50,8 +53,7 @@
     ".sd-hint",
     "#sd-subtitle",
     ".sd-btn",
-    ".sd-variant-btn",
-    ".sd-callout-chip"
+    ".sd-variant-btn"
   ];
 
   // ---- 1, 2, 5: CSS -------------------------------------------------------
@@ -68,6 +70,30 @@
     ".sd-stage {",
     "  filter: drop-shadow(0 0 1.5px rgba(255, 255, 255, 0.7)) drop-shadow(0 10px 24px rgba(0, 0, 0, 0.42));",
     "}",
+    // Part labels (callouts): a light pill with a dark outline and a leader
+    // line, readable on any desktop. The director positions them every frame
+    // from the part's projected position, so they follow the part when the
+    // object rotates or moves. Hidden until revealed (see __deskbuddyRevealLabels).
+    ".sd-callout-chip {",
+    "  background: rgba(255, 255, 255, 0.94) !important;",
+    "  color: #14171c !important;",
+    "  border: 1px solid rgba(0, 0, 0, 0.8) !important;",
+    "  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.35) !important;",
+    "  backdrop-filter: none !important;",
+    "  -webkit-backdrop-filter: none !important;",
+    "  font: 600 12px/1.25 -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif !important;",
+    "  transition: opacity 0.25s ease !important;",
+    "}",
+    ".sd-callout-line {",
+    "  stroke: rgba(255, 255, 255, 0.95) !important;",
+    "  stroke-width: 1.6 !important;",
+    "  filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.95)) drop-shadow(0 0 1px rgba(0, 0, 0, 0.7));",
+    "}",
+    ".sd-callout-halo { fill: rgba(255, 255, 255, 0.28) !important; }",
+    ".sd-callout-dot { fill: #ffffff !important; stroke: rgba(0, 0, 0, 0.85); stroke-width: 1; }",
+    "#sd-callout-svg > * { transition: opacity 0.25s ease; }",
+    ".sd-callout-chip:not([data-holo-shown]) { opacity: 0 !important; }",
+    "#sd-callout-svg > *:not([data-holo-shown]) { opacity: 0 !important; }",
     // Engine C labels: light outline behind the ink so text reads on dark and light.
     ".ec-svg text {",
     "  paint-order: stroke fill !important;",
@@ -129,6 +155,63 @@
       event.preventDefault();
     }, true);
   });
+
+  // Right-drag pans the object; the browser's context menu (Reload, Inspect) must not open.
+  window.addEventListener("contextmenu", function (event) { event.preventDefault(); }, true);
+
+  // ---- Part labels, revealed in time with the voice -------------------------
+
+  // `data-holo-shown` marks a revealed label. Each callout is one `.sd-callout-chip`
+  // plus three SVG nodes (leader line, halo, dot), in the same order.
+  var revealedLabelTargets = {};
+  var labelRevealTimers = [];
+  var labelObserver = null;
+
+  function markRevealedLabels() {
+    var chips = document.querySelectorAll(".sd-callout-chip");
+    var svgNodes = document.querySelectorAll("#sd-callout-svg > *");
+    Array.prototype.forEach.call(chips, function (chip, chipIndex) {
+      if (!revealedLabelTargets[chip.getAttribute("data-target")]) { return; }
+      chip.setAttribute("data-holo-shown", "1");
+      for (var nodeOffset = 0; nodeOffset < 3; nodeOffset += 1) {
+        var svgNode = svgNodes[chipIndex * 3 + nodeOffset];
+        if (svgNode) { svgNode.setAttribute("data-holo-shown", "1"); }
+      }
+    });
+  }
+
+  // The director rebuilds its labels when the step changes (and a live lesson
+  // adds them as beats arrive). A label whose time has already come must show
+  // up even if its element is created after the reveal.
+  function watchForNewLabels() {
+    var labelLayer = document.querySelector(".sd-callouts");
+    if (labelObserver || !labelLayer) { return; }
+    labelObserver = new MutationObserver(markRevealedLabels);
+    labelObserver.observe(labelLayer, { childList: true, subtree: true });
+  }
+
+  window.__deskbuddyHideLabels = function () {
+    labelRevealTimers.forEach(function (timer) { clearTimeout(timer); });
+    labelRevealTimers = [];
+    revealedLabelTargets = {};
+    Array.prototype.forEach.call(document.querySelectorAll("[data-holo-shown]"), function (node) {
+      node.removeAttribute("data-holo-shown");
+    });
+  };
+
+  // `labels` is [{target, offsetSeconds}]: reveal the label for `target` that
+  // many seconds from now (0 = at once). Replaces any earlier schedule.
+  window.__deskbuddyRevealLabels = function (labels) {
+    window.__deskbuddyHideLabels();
+    watchForNewLabels();
+    (labels || []).forEach(function (label) {
+      var delayMilliseconds = Math.max(0, Number(label.offsetSeconds) || 0) * 1000;
+      labelRevealTimers.push(setTimeout(function () {
+        revealedLabelTargets[label.target] = true;
+        markRevealedLabels();
+      }, delayMilliseconds));
+    });
+  };
 
   // ---- Tweaks that need the built scene --------------------------------------
 

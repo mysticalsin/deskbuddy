@@ -1,0 +1,8 @@
+leanring-buddy/Lessons/LiveLessonOps.swift
+leanring-buddy/Lessons/LessonStreamParser.swift
+leanring-buddy/Lessons/LiveLessonTagParser.swift
+leanring-buddy/Lessons/LiveLessonSSEDecoder.swift
+leanring-buddy/Lessons/LiveLessonAuthor.swift
+leanring-buddy/Lessons/LiveLessonFixtureStream.swift
+leanring-buddy/Lessons/LessonContract.swift
+leanring-buddy/Lessons/LessonNarrationPlan.swift

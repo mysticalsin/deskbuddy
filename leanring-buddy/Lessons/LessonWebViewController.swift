@@ -144,6 +144,38 @@ final class LessonWebViewController: NSObject {
         webView.evaluateJavaScript("window.__studio && window.__studio.seekStep(\(stepIndex));", completionHandler: nil)
     }
 
+    /// Reveals each part label (director callout or live-lesson label) the given
+    /// number of seconds from now; `target` is the part key. Replaces any earlier
+    /// schedule. The page keeps every label hidden until told (see lesson-hologram.js).
+    func revealLabels(_ labelRevealSchedule: [(target: String, offsetSeconds: TimeInterval)]) {
+        let scheduleObjects: [[String: Any]] = labelRevealSchedule.map { ["target": $0.target, "offsetSeconds": $0.offsetSeconds] }
+        guard let scheduleJSON = Self.javaScriptLiteral(for: scheduleObjects) else { return }
+        webView.evaluateJavaScript("window.__deskbuddyRevealLabels && window.__deskbuddyRevealLabels(\(scheduleJSON));", completionHandler: nil)
+    }
+
+    /// Fades out every label and cancels pending reveals (the step ended).
+    func hideLabels() {
+        webView.evaluateJavaScript("window.__deskbuddyHideLabels && window.__deskbuddyHideLabels();", completionHandler: nil)
+    }
+
+    /// Live lessons: hands the page a validated beat. Nothing moves on screen
+    /// until `seekStep` reaches that beat.
+    func addLiveBeat(_ beat: LiveLessonBeat) {
+        guard let beatJSON = Self.javaScriptLiteral(for: beat.pageJSONObject) else { return }
+        webView.evaluateJavaScript("window.__live && window.__live.addBeat(\(beatJSON));", completionHandler: nil)
+    }
+
+    /// A JSON value as JavaScript source. JSON is a JavaScript subset apart from
+    /// the U+2028/2029 separators, which are escaped here.
+    private static func javaScriptLiteral(for jsonObject: Any) -> String? {
+        guard JSONSerialization.isValidJSONObject(jsonObject),
+              let jsonData = try? JSONSerialization.data(withJSONObject: jsonObject),
+              let jsonText = String(data: jsonData, encoding: .utf8) else { return nil }
+        return jsonText
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+    }
+
     func pauseLessonPage() {
         webView.evaluateJavaScript("window.__studio && window.__studio.pause();", completionHandler: nil)
     }
@@ -257,7 +289,8 @@ final class LessonWebViewController: NSObject {
             step: step.step,
             title: step.title,
             narration: step.narration,
-            narrationByVariant: step.narrationByVariant || null
+            narrationByVariant: step.narrationByVariant || null,
+            callouts: step.callouts || []
           };
         });
         post({ type: "ready", title: document.title || "", variant: studio.variant || null, steps: reportedSteps });

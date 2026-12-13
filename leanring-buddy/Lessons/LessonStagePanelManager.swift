@@ -16,6 +16,17 @@
 //  drag handle fade in at the top-right corner only while the pointer is over
 //  the lesson.
 //
+//  Moving it: left-drag orbits the object (the page), right-drag pans it inside
+//  the panel, and Option + left-drag anywhere on the object, or a drag on the
+//  hover move-handle, moves the whole panel (`LessonPointerGesture` maps the
+//  gestures; `performDrag(with:)` does the move). The moved position is kept
+//  for the rest of that lesson. The first click on the inactive panel reaches
+//  the page too (`LessonWebView.acceptsFirstMouse`).
+//
+//  Live lessons (L2) open through `presentLive`: the same panel, with the
+//  page `lesson-live.html` and a `LiveLessonAuthor` stream feeding beats to
+//  the narrator while it talks.
+//
 //  Esc: closes the lesson when the panel is the key window or the pointer is
 //  over it; otherwise (another app in front) it only pauses the narration, so
 //  an Esc meant for another app cannot tear down a lesson. With no text box,
@@ -62,6 +73,9 @@ final class LessonStagePanelManager {
     private var previouslyFrontmostApplication: NSRunningApplication?
     private var localEscapeKeyMonitor: Any?
     private var globalEscapeKeyMonitor: Any?
+    private var localMouseDownMonitor: Any?
+    /// Live lessons: the task reading the model's stream into the narrator.
+    private var liveAuthoringTask: Task<Void, Never>?
 
     var isPresented: Bool { lessonPanel != nil }
 
@@ -85,6 +99,64 @@ final class LessonStagePanelManager {
             imageManifest: Self.imageManifest(for: sample),
             imageProvider: { query in await LessonStepImageLoader.loadFirstImage(forQuery: query) }
         )
+        showLessonPanel(narrator: narrator, webViewController: webViewController, lessonFileURL: lessonFileURL)
+        return true
+    }
+
+    /// Opens a live lesson (L2) on `topic`: the panel and the intro appear at
+    /// once, `author` streams beats from the model (or a bundled fixture) and
+    /// beat 1 is spoken as soon as it closes while later beats keep streaming.
+    /// Returns false when the live page files are missing from the app.
+    @discardableResult
+    func presentLive(
+        topic: String,
+        displayTitle: String,
+        author: LiveLessonAuthor,
+        textToSpeechClient: ElevenLabsTTSClient
+    ) -> Bool {
+        dismiss()
+
+        guard let lessonFileURL = Self.prepareLiveLessonFolder() else {
+            print("⚠️ Live lesson: could not find or copy the live lesson page files")
+            return false
+        }
+
+        let webViewController = LessonWebViewController()
+        let narrator = LessonNarrator(
+            lessonTitle: displayTitle,
+            introText: LessonNarrationPlan.introSentence(forLiveTopic: topic),
+            webViewController: webViewController,
+            textToSpeechClient: textToSpeechClient,
+            imageProvider: { query in await LessonStepImageLoader.loadFirstImage(forQuery: query) },
+            isStreamingLesson: true
+        )
+        showLessonPanel(narrator: narrator, webViewController: webViewController, lessonFileURL: lessonFileURL)
+
+        liveAuthoringTask = Task { @MainActor [weak narrator] in
+            do {
+                for try await authorEvent in author.author(topic: topic) {
+                    switch authorEvent {
+                    case .beat(let beat):
+                        narrator?.appendLiveBeat(beat)
+                    case .skippedOp(let skippedReason):
+                        // A bad op never fails the lesson; the reason is only logged.
+                        print("⚠️ Live lesson skipped: \(skippedReason)")
+                    case .finished:
+                        narrator?.endLiveBeatStream()
+                    }
+                }
+            } catch is CancellationError {
+                // The lesson was closed.
+            } catch {
+                if !Task.isCancelled { narrator?.failLiveLesson(error.localizedDescription) }
+            }
+        }
+        return true
+    }
+
+    /// Builds the transparent panel around `narrator`'s page, shows it without
+    /// taking focus, starts the intro and loads the page.
+    private func showLessonPanel(narrator: LessonNarrator, webViewController: LessonWebViewController, lessonFileURL: URL) {
         narrator.onNarrationNotice = { [weak self] noticeText, noticeDuration in
             self?.onNarrationNotice?(noticeText, noticeDuration)
         }
@@ -121,7 +193,8 @@ final class LessonStagePanelManager {
         lessonPanel.isReleasedWhenClosed = false
         lessonPanel.isExcludedFromWindowsMenu = true
         lessonPanel.isMovable = true
-        // The header is the drag handle; dragging the page itself must orbit the model.
+        // Plain left-drag on the page orbits the model; moving the panel is
+        // Option + drag or the hover move-handle (see `installMouseDownMonitor`).
         lessonPanel.isMovableByWindowBackground = false
         lessonPanel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
         hostingView.frame = NSRect(origin: .zero, size: panelFrame.size)
@@ -137,6 +210,7 @@ final class LessonStagePanelManager {
         lessonPanel.orderFrontRegardless()
 
         installEscapeKeyMonitors()
+        installMouseDownMonitor()
         startPointerPolling()
 
         // The intro is spoken while the web view loads.
@@ -144,7 +218,6 @@ final class LessonStagePanelManager {
         Task { @MainActor in
             await webViewController.load(lessonFileURL: lessonFileURL)
         }
-        return true
     }
 
     /// Push-to-talk (or any other "the user is talking now") stops the voice
@@ -154,7 +227,10 @@ final class LessonStagePanelManager {
     }
 
     func dismiss() {
+        liveAuthoringTask?.cancel()
+        liveAuthoringTask = nil
         removeEscapeKeyMonitors()
+        removeMouseDownMonitor()
         stopPointerPolling()
         activeNarrator?.close()
         activeNarrator = nil
@@ -216,6 +292,30 @@ final class LessonStagePanelManager {
         }
     }
 
+    /// Copies the live page (`lesson-live.html`, `lesson-live.js`, `three.min.js`)
+    /// into its own folder under Application Support and returns the page. The
+    /// scripts are local files beside the page; the web view reads that folder only.
+    private static func prepareLiveLessonFolder() -> URL? {
+        guard let applicationSupportURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
+        let liveFolderURL = applicationSupportURL
+            .appendingPathComponent("Deskbuddy", isDirectory: true)
+            .appendingPathComponent("Lessons", isDirectory: true)
+            .appendingPathComponent("live", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: liveFolderURL, withIntermediateDirectories: true)
+            for (resourceName, resourceExtension) in [("lesson-live", "html"), ("lesson-live", "js"), ("three.min", "js")] {
+                guard let bundledURL = Bundle.main.url(forResource: resourceName, withExtension: resourceExtension) else { return nil }
+                let copyURL = liveFolderURL.appendingPathComponent("\(resourceName).\(resourceExtension)")
+                if FileManager.default.fileExists(atPath: copyURL.path) { try FileManager.default.removeItem(at: copyURL) }
+                try FileManager.default.copyItem(at: bundledURL, to: copyURL)
+            }
+            return liveFolderURL.appendingPathComponent("lesson-live.html")
+        } catch {
+            print("⚠️ Live lesson: copying the page files failed: \(error)")
+            return nil
+        }
+    }
+
     // MARK: - Placement
 
     /// About 55% of the pointer's screen width, centred horizontally, just under the notch / menu bar.
@@ -251,6 +351,33 @@ final class LessonStagePanelManager {
         pointerPollTimer?.invalidate()
         pointerPollTimer = nil
         pointerHover.isPointerOverLesson = false
+    }
+
+    // MARK: - Moving the panel
+
+    /// Option + left-drag anywhere on the panel moves it. The monitor sees the
+    /// mouse-down before the web view does, asks `LessonPointerGesture` what the
+    /// gesture means and, for a move, hands the drag to AppKit (`performDrag`),
+    /// which keeps tracking until the button is released. Every other gesture
+    /// (orbit, pan, zoom) is left to the page.
+    private func installMouseDownMonitor() {
+        removeMouseDownMonitor()
+        localMouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
+            guard let self, let lessonPanel = self.lessonPanel, event.window === lessonPanel else { return event }
+            let gestureAction = LessonPointerGesture.action(
+                forButton: .left,
+                optionKeyHeld: event.modifierFlags.contains(.option),
+                isOverMoveHandle: false // the move handle drags natively (mouseDownCanMoveWindow)
+            )
+            guard LessonPointerGesture.shouldHandleNatively(gestureAction) else { return event }
+            lessonPanel.performDrag(with: event)
+            return nil
+        }
+    }
+
+    private func removeMouseDownMonitor() {
+        if let localMouseDownMonitor { NSEvent.removeMonitor(localMouseDownMonitor) }
+        localMouseDownMonitor = nil
     }
 
     // MARK: - Escape key

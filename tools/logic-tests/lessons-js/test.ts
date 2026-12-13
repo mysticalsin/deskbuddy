@@ -114,8 +114,11 @@ describe("hologram mode hides the director's real chrome", () => {
     test(`${sampleFileName}: every body element except the stage and canvas is hidden`, () => {
       const elements = bodyMarkupElements(sampleHtmlText, selectors);
       expect(elements.length).toBeGreaterThan(20);
+      // The stage, and the director's per-step part labels (the one piece of
+      // text hologram mode keeps, synced to the voice).
       const exempt = (element: MarkupElement) =>
-        element.tagName === "body" || element.classNames.includes("sd-stage") || element.id === "studio-canvas";
+        element.tagName === "body" || element.classNames.includes("sd-stage") || element.id === "studio-canvas"
+        || element.classNames.includes("sd-callouts") || element.id === "sd-callout-svg";
       const uncovered = elements.filter((element) => !exempt(element) && !element.isHidden).map((element) => element.description);
       expect(uncovered).toEqual([]);
     });
@@ -129,6 +132,43 @@ describe("hologram mode hides the director's real chrome", () => {
       }
     });
   }
+});
+
+describe("hologram mode keeps only the part labels", () => {
+  const selectors = hologramHiddenSelectors();
+
+  test("the callout layer and chips are not in the hide list", () => {
+    expect(selectors).not.toContain(".sd-callouts");
+    expect(selectors).not.toContain(".sd-callout-chip");
+  });
+
+  for (const sampleFileName of sampleFileNames) {
+    test(`${sampleFileName}: the callout layer exists and is visible`, () => {
+      const sampleHtmlText = readFileSync(join(samplesDirectory, sampleFileName), "utf8");
+      const calloutLayer = bodyMarkupElements(sampleHtmlText, selectors).find((element) => element.classNames.includes("sd-callouts"));
+      expect(calloutLayer).toBeDefined();
+      expect(calloutLayer!.isHidden).toBe(false);
+    });
+  }
+
+  test("labels stay hidden until revealed, so they appear when the voice says the part", () => {
+    expect(hologramScriptText).toMatch(/\.sd-callout-chip:not\(\[data-holo-shown\]\)/);
+    expect(hologramScriptText).toMatch(/#sd-callout-svg > \*:not\(\[data-holo-shown\]\)/);
+    expect(hologramScriptText).toMatch(/window\.__deskbuddyRevealLabels = function/);
+    expect(hologramScriptText).toMatch(/window\.__deskbuddyHideLabels = function/);
+  });
+
+  test("labels are a light pill with a dark outline and a leader line, readable on any desktop", () => {
+    expect(hologramScriptText).toMatch(/\.sd-callout-chip \{[^}]*background: rgba\(255, 255, 255, 0\.9\d*\)/);
+    expect(hologramScriptText).toMatch(/\.sd-callout-chip \{[^}]*border: 1px solid rgba\(0, 0, 0, 0\.[6-9]/);
+    expect(hologramScriptText).toMatch(/\.sd-callout-line \{[^}]*drop-shadow/);
+    expect(hologramScriptText).toMatch(/\.sd-callout-chip \{[^}]*backdrop-filter: none/);
+  });
+
+  test("the reveal schedule is cancelled when a step ends or a new one is revealed", () => {
+    expect(hologramScriptText).toMatch(/clearTimeout/);
+    expect(hologramScriptText).toMatch(/removeAttribute\("data-holo-shown"\)/);
+  });
 });
 
 describe("hologram script behaviour that the app relies on", () => {
@@ -193,5 +233,82 @@ describe("lesson web view accepts the first mouse", () => {
   test("the controller builds that subclass, not a plain WKWebView", () => {
     expect(webViewControllerText).toMatch(/LessonWebView\(frame: \.zero, configuration: webViewConfiguration\)/);
     expect(webViewControllerText).not.toMatch(/= WKWebView\(frame: \.zero/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Live lessons (L2): the generic page runtime. The page must stay offline and
+// speak the same surface as the director so the bridge, narrator and hologram
+// script work unchanged.
+// ---------------------------------------------------------------------------
+
+describe("live lesson page", () => {
+  const liveHtmlText = readFileSync(join(lessonsDirectory, "lesson-live.html"), "utf8");
+  const liveScriptText = readFileSync(join(lessonsDirectory, "lesson-live.js"), "utf8");
+  const threeBundleText = readFileSync(join(lessonsDirectory, "three.min.js"), "utf8");
+
+  test("loads only the two local scripts, no network URL anywhere in the page", () => {
+    const scriptSources = [...liveHtmlText.matchAll(/<script[^>]*\ssrc="([^"]*)"/g)].map((match) => match[1]);
+    expect(scriptSources).toEqual(["three.min.js", "lesson-live.js"]);
+    expect(liveHtmlText).not.toMatch(/https?:\/\//);
+    expect(liveHtmlText).not.toMatch(/<link[^>]+href=/);
+  });
+
+  test("the runtime has no network or dynamic code path", () => {
+    // The SVG namespace string is an XML namespace, not a request.
+    const scriptWithoutXmlNamespaces = liveScriptText.replace(/http:\/\/www\.w3\.org\/\d+\/\w+/g, "");
+    for (const forbidden of [/\bfetch\s*\(/, /XMLHttpRequest/, /WebSocket/, /EventSource/, /sendBeacon/, /\bimport\s*\(/, /\beval\s*\(/, /new Function/, /https?:\/\//]) {
+      expect(scriptWithoutXmlNamespaces).not.toMatch(forbidden);
+    }
+  });
+
+  test("exposes the director's surface: __studio, the stage, and the callout DOM", () => {
+    expect(liveScriptText).toMatch(/window\.__studio = studio/);
+    expect(liveScriptText).toMatch(/seekStep: seekStep/);
+    expect(liveScriptText).toMatch(/canvas\.__studioStage = \{ scene: scene, camera: camera, renderer: renderer, controls: controls \}/);
+    expect(liveScriptText).toMatch(/className = "sd-callout-chip"/);
+    expect(liveScriptText).toMatch(/"data-target"/);
+    expect(liveHtmlText).toMatch(/id="studio-canvas"/);
+    expect(liveHtmlText).toMatch(/class="sd-stage"/);
+    expect(liveHtmlText).toMatch(/id="sd-callout-svg"/);
+  });
+
+  test("handles exactly the locked op set, and nothing runs before the voice reaches a beat", () => {
+    for (const operationName of ["part", "label", "flow", "highlight", "camera"]) {
+      expect(liveScriptText).toContain(`"${operationName}"`);
+    }
+    // addBeat only stores; the ops run in seekStep.
+    const addBeatBody = liveScriptText.slice(liveScriptText.indexOf("function addBeat"), liveScriptText.indexOf("// ---- Applying a beat"));
+    expect(addBeatBody).not.toMatch(/addPart|scene\.add/);
+  });
+
+  test("the scene stays transparent and a part cannot be placed by a model-controlled string", () => {
+    expect(liveScriptText).toMatch(/alpha: true, premultipliedAlpha: true/);
+    expect(liveScriptText).toMatch(/setClearColor\(0x000000, 0\)/);
+    expect(liveScriptText).not.toMatch(/scene\.background\s*=/);
+    expect(liveScriptText).not.toMatch(/innerHTML/); // label text goes through textContent
+    expect(liveScriptText).toMatch(/chip\.textContent = spec\.text/);
+  });
+
+  test("three.min.js is a classic script (window.THREE) with its MIT banner and the classes used", () => {
+    expect(threeBundleText.startsWith("/*! three.js r187")).toBe(true);
+    expect(threeBundleText).toMatch(/MIT License/);
+    expect(threeBundleText).toMatch(/window\.THREE ?=/);
+    expect(threeBundleText).not.toMatch(/^\s*import\s/m);
+    // The only URL in the bundle is the XHTML namespace string.
+    expect(threeBundleText.replace(/http:\/\/www\.w3\.org\/\d+\/\w+/g, "")).not.toMatch(/https?:\/\//);
+  });
+
+  test("three.js and its notice are credited with the version", () => {
+    const notices = readFileSync(join(import.meta.dir, "../../../THIRD_PARTY_NOTICES.md"), "utf8");
+    expect(notices).toMatch(/three\.js/);
+    expect(notices).toMatch(/0\.187\.0/);
+    expect(notices).toMatch(/Copyright © 2010-2026 three\.js authors/);
+  });
+});
+
+describe("hologram script keeps the pointer for the object", () => {
+  test("blocks the browser context menu so right-drag can pan", () => {
+    expect(hologramScriptText).toMatch(/addEventListener\("contextmenu"/);
   });
 });

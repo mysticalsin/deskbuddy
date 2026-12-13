@@ -55,6 +55,8 @@ enum LessonStepImageTimelineInput: Equatable {
     case prefetchStep(Int)
     case imageReady(stepIndex: Int)
     case imageFailed(stepIndex: Int)
+    /// Live lessons: a streamed beat carried a `photo` op with this query.
+    case queryAvailable(stepIndex: Int, query: String)
     /// Speech stopped for any reason: paused, finished, skipped or closed.
     case speechStopped
 }
@@ -69,6 +71,8 @@ struct LessonStepImageTimeline {
     private let manifest: LessonImageManifest
     /// Steps already searched (or being searched). A step is searched once per lesson.
     private var requestedSteps: Set<Int> = []
+    /// Queries that arrived while a live lesson streamed (the manifest is empty then).
+    private var streamedQueriesByStepIndex: [Int: String] = [:]
     private var readySteps: Set<Int> = []
     /// The step being spoken; nil once speech stopped, so a late image never pops up.
     private var currentStepIndex: Int?
@@ -103,6 +107,12 @@ struct LessonStepImageTimeline {
             visibleStepIndex = stepIndex
             return [.showImage(stepIndex: stepIndex)]
 
+        case .queryAvailable(let stepIndex, let rawQuery):
+            let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !query.isEmpty, streamedQueriesByStepIndex[stepIndex] == nil else { return [] }
+            streamedQueriesByStepIndex[stepIndex] = query
+            return fetchCommandIfNeeded(forStep: stepIndex)
+
         case .imageFailed:
             // Stays "requested": a failed search is not retried within the lesson.
             return []
@@ -116,7 +126,7 @@ struct LessonStepImageTimeline {
     }
 
     private mutating func fetchCommandIfNeeded(forStep stepIndex: Int) -> [LessonStepImageTimelineCommand] {
-        guard let query = manifest.query(forStep: stepIndex), !requestedSteps.contains(stepIndex) else { return [] }
+        guard let query = manifest.query(forStep: stepIndex) ?? streamedQueriesByStepIndex[stepIndex], !requestedSteps.contains(stepIndex) else { return [] }
         requestedSteps.insert(stepIndex)
         return [.fetchImage(query: query, stepIndex: stepIndex)]
     }

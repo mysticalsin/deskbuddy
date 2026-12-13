@@ -16,6 +16,17 @@
 //  search and download are `imageProvider`. `stepImage` is the photo to float
 //  beside the object right now (nil when none).
 //
+//  Part labels: each step's callouts (a director lesson's, or a live lesson's
+//  `label` ops) are revealed in time with the voice: `LessonLabelTiming` finds
+//  where the narration first names each part and turns that into seconds (real
+//  audio duration when known), and the page shows the label then. They are
+//  hidden again when the step ends.
+//
+//  Live lessons (L2): `isStreamingLesson` lessons grow while the model streams.
+//  `appendLiveBeat` adds a beat (held for the page until it is ready), tells the
+//  plan so beat 1 is spoken as soon as it arrives, and `endLiveBeatStream` /
+//  `failLiveLesson` close the stream.
+//
 //  Speech, in order of preference:
 //    1. ElevenLabs through the worker (`ElevenLabsTTSClient`), with the next
 //       line prefetched so there is no gap between steps;
@@ -29,6 +40,7 @@
 //
 
 import AppKit
+import AVFoundation
 import Combine
 import Foundation
 
@@ -61,7 +73,10 @@ final class LessonNarrator: ObservableObject {
     private var stepImageTimeline: LessonStepImageTimeline
     private var loadedImagesByStepIndex: [Int: NSImage] = [:]
 
-    private var narrationPlan = LessonNarrationPlan()
+    private let isStreamingLesson: Bool
+    private var narrationPlan: LessonNarrationPlan
+    /// Live lessons: beats that arrived before the page was ready, handed over in order at `ready`.
+    private var liveBeatsWaitingForPage: [LiveLessonBeat] = []
     private var speechTask: Task<Void, Never>?
     private var hasStarted = false
     private var hasClosed = false
@@ -72,8 +87,11 @@ final class LessonNarrator: ObservableObject {
         webViewController: LessonWebViewController,
         textToSpeechClient: ElevenLabsTTSClient,
         imageManifest: LessonImageManifest = .empty,
-        imageProvider: @escaping (String) async -> NSImage? = { _ in nil }
+        imageProvider: @escaping (String) async -> NSImage? = { _ in nil },
+        isStreamingLesson: Bool = false
     ) {
+        self.isStreamingLesson = isStreamingLesson
+        self.narrationPlan = LessonNarrationPlan(isStreamingLesson: isStreamingLesson)
         self.imageProvider = imageProvider
         self.stepImageTimeline = LessonStepImageTimeline(manifest: imageManifest)
         self.lessonTitle = lessonTitle
@@ -134,9 +152,12 @@ final class LessonNarrator: ObservableObject {
         switch pageMessage {
         case .ready(let reportedSteps, let reportedTitle):
             guard !isPageReady else { return }
-            steps = reportedSteps
-            if !reportedTitle.isEmpty { lessonTitle = reportedTitle }
+            // A live lesson's steps are the beats appended so far, not the page's (empty) list.
+            if !isStreamingLesson { steps = reportedSteps }
+            if !reportedTitle.isEmpty && !isStreamingLesson { lessonTitle = reportedTitle }
             isPageReady = true
+            for waitingBeat in liveBeatsWaitingForPage { webViewController.addLiveBeat(waitingBeat) }
+            liveBeatsWaitingForPage = []
             apply(narrationPlan.handle(.pageReady(steps: reportedSteps)))
 
         case .stepChanged(let reportedStepIndex):
@@ -159,16 +180,52 @@ final class LessonNarrator: ObservableObject {
         }
     }
 
+    // MARK: - Live lessons
+
+    /// A beat the model finished. It goes to the page (once ready) and to the plan.
+    func appendLiveBeat(_ beat: LiveLessonBeat) {
+        guard isStreamingLesson, !hasClosed else { return }
+        let stepIndex = steps.count
+        steps.append(LessonStep(index: stepIndex, title: "", narration: beat.say, callouts: beat.callouts))
+        if isPageReady { webViewController.addLiveBeat(beat) } else { liveBeatsWaitingForPage.append(beat) }
+        // Search for the photo as soon as the beat arrives, so it is there when the beat is spoken.
+        if let photoQuery = beat.photoQuery {
+            applyImageTimeline(.queryAvailable(stepIndex: stepIndex, query: photoQuery))
+        }
+        apply(narrationPlan.handle(.beatsAppended([steps[stepIndex]])))
+    }
+
+    /// The model's stream is complete: after the last beat the lesson finishes.
+    func endLiveBeatStream() {
+        guard isStreamingLesson, !hasClosed else { return }
+        apply(narrationPlan.handle(.beatStreamEnded))
+    }
+
+    /// The model stream failed. Beats already received still play; with none, the lesson closes.
+    func failLiveLesson(_ failureDescription: String) {
+        guard isStreamingLesson, !hasClosed else { return }
+        onNarrationNotice?("The lesson stopped. \(failureDescription)", 6)
+        if steps.isEmpty {
+            isNarrating = false
+            apply(narrationPlan.handle(.pageFailed))
+            onLessonFailed?()
+        } else {
+            endLiveBeatStream()
+        }
+    }
+
     // MARK: - Carrying out plan commands
 
     private func apply(_ commands: [LessonNarrationCommand]) {
         for command in commands {
             switch command {
             case .speakIntro(let text, let token):
-                startSpeaking(text, token: token, sceneLeadSeconds: 0)
+                startSpeaking(text, stepIndex: nil, token: token, sceneLeadSeconds: 0)
 
             case .seekStep(let stepIndex):
                 currentStepIndex = stepIndex
+                // The previous step's labels fade out as the scene moves on.
+                webViewController.hideLabels()
                 webViewController.seekStep(stepIndex)
                 applyImageTimeline(.stepBegan(stepIndex))
 
@@ -179,11 +236,12 @@ final class LessonNarrator: ObservableObject {
                     speechPrefetcher.prefetch(text: steps[stepIndex].narration)
                 }
 
-            case .speak(let text, _, let token):
-                startSpeaking(text, token: token, sceneLeadSeconds: LessonNarrationPlan.sceneLeadSeconds)
+            case .speak(let text, let stepIndex, let token):
+                startSpeaking(text, stepIndex: stepIndex, token: token, sceneLeadSeconds: LessonNarrationPlan.sceneLeadSeconds)
 
             case .stopSpeech:
                 cancelSpeech()
+                webViewController.hideLabels()
                 applyImageTimeline(.speechStopped)
 
             case .pausePage:
@@ -193,6 +251,7 @@ final class LessonNarrator: ObservableObject {
             case .finished:
                 isNarrating = false
                 isFinished = true
+                webViewController.hideLabels()
                 applyImageTimeline(.speechStopped)
             }
         }
@@ -229,7 +288,7 @@ final class LessonNarrator: ObservableObject {
         case interrupted
     }
 
-    private func startSpeaking(_ text: String, token: Int, sceneLeadSeconds: TimeInterval) {
+    private func startSpeaking(_ text: String, stepIndex: Int?, token: Int, sceneLeadSeconds: TimeInterval) {
         speechTask?.cancel()
         speechTask = Task { @MainActor [weak self] in
             // Let the scene get a head start on the words.
@@ -238,7 +297,7 @@ final class LessonNarrator: ObservableObject {
             }
             guard let self, !Task.isCancelled else { return }
 
-            let outcome = await self.speak(text)
+            let outcome = await self.speak(text, stepIndex: stepIndex)
             // Cancelled means this narrator moved on (skip, pause, close): the
             // plan already knows, so nothing more to report.
             guard !Task.isCancelled else { return }
@@ -252,12 +311,31 @@ final class LessonNarrator: ObservableObject {
         }
     }
 
-    private func speak(_ text: String) async -> SpeechOutcome {
+    /// Schedules the step's part labels against the narration (see `LessonLabelTiming`).
+    private func revealLabels(forStepIndex stepIndex: Int?, speechDurationSeconds: TimeInterval?) {
+        guard let stepIndex, steps.indices.contains(stepIndex), !steps[stepIndex].callouts.isEmpty else { return }
+        let callouts = steps[stepIndex].callouts
+        let revealOffsets = LessonLabelTiming.labelRevealOffsets(
+            narration: steps[stepIndex].narration,
+            callouts: callouts,
+            speechDurationSeconds: speechDurationSeconds
+        )
+        webViewController.revealLabels(zip(callouts, revealOffsets).map { (target: $0.target, offsetSeconds: $1) })
+    }
+
+    /// The playing time of an audio clip, or nil when it cannot be read (the labels then use 2.6 words per second).
+    private static func audioDurationSeconds(of audioData: Data) -> TimeInterval? {
+        guard let audioPlayer = try? AVAudioPlayer(data: audioData), audioPlayer.duration > 0 else { return nil }
+        return audioPlayer.duration
+    }
+
+    private func speak(_ text: String, stepIndex: Int?) async -> SpeechOutcome {
         if SystemOutputMuteController.isDefaultOutputMuted() {
             // Speaking into a muted Mac would lose the line. There is no subtitle
             // strip in hologram mode, so the notch carries the text for as long
             // as saying it would take.
             let mutedDuration = LessonMutedSpeechTiming.durationSeconds(forText: text)
+            revealLabels(forStepIndex: stepIndex, speechDurationSeconds: mutedDuration)
             onNarrationNotice?(text, mutedDuration)
             try? await Task.sleep(for: .seconds(mutedDuration))
             return .finishedNaturally
@@ -266,11 +344,13 @@ final class LessonNarrator: ObservableObject {
         do {
             let audioData = try await speechPrefetcher.audio(forText: text)
             try Task.checkCancellation()
+            revealLabels(forStepIndex: stepIndex, speechDurationSeconds: Self.audioDurationSeconds(of: audioData))
             let didPlayToEnd = try await textToSpeechClient.playAudioUntilFinished(audioData)
             return didPlayToEnd ? .finishedNaturally : .interrupted
         } catch {
             if Task.isCancelled { return .interrupted }
             print("⚠️ Lesson ElevenLabs voice failed, using the system voice: \(error)")
+            revealLabels(forStepIndex: stepIndex, speechDurationSeconds: nil)
             let didPlayToEnd = await systemVoice.speak(text)
             return didPlayToEnd ? .finishedNaturally : .interrupted
         }

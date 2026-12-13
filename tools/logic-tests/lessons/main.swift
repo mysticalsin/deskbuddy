@@ -480,6 +480,202 @@ do {
     check(emptyTimeline.handle(.stepBegan(0)).isEmpty, "a lesson without a manifest never shows images")
 }
 
+// MARK: - Callouts in the contract and label timing
+
+print("== label timing")
+do {
+    let rawSteps: [[String: Any]] = [
+        ["step": 0, "title": "A", "narration": "n", "callouts": [["target": "rear_turbine", "label": "Rear power turbine", "place": "top"], ["target": "shaft", "label": "Center drive shaft"]]],
+        ["step": 1, "title": "B", "narration": "n"],
+    ]
+    let steps = LessonStep.decodeSteps(fromJSONArray: rawSteps, currentVariant: nil)
+    check(steps[0].callouts == [LessonCallout(target: "rear_turbine", label: "Rear power turbine"), LessonCallout(target: "shaft", label: "Center drive shaft")], "decodes each step's callouts (target and label)")
+    check(steps[1].callouts.isEmpty, "a step without callouts has none")
+    check(LessonStep(index: 0, title: "t", narration: "n").callouts.isEmpty, "callouts default to none")
+}
+do {
+    let narration = "Air enters the fan, then the center drive shaft spins the rear power turbine."
+    let callouts = [
+        LessonCallout(target: "shaft", label: "Center drive shaft"),
+        LessonCallout(target: "rear_turbine", label: "Rear power turbine"),
+    ]
+    // Words: air(0) enters(1) the(2) fan(3) then(4) the(5) center(6) drive(7) shaft(8) spins(9) the(10) rear(11) power(12) turbine(13)
+    let fallbackOffsets = LessonLabelTiming.labelRevealOffsets(narration: narration, callouts: callouts, speechDurationSeconds: nil)
+    check(abs(fallbackOffsets[0] - 6.0 / 2.6) < 0.0001, "a label is revealed at its first word, using 2.6 words per second without a duration")
+    check(abs(fallbackOffsets[1] - 11.0 / 2.6) < 0.0001, "a later part is revealed later")
+    let measuredOffsets = LessonLabelTiming.labelRevealOffsets(narration: narration, callouts: callouts, speechDurationSeconds: 7.0)
+    check(abs(measuredOffsets[0] - 3.0) < 0.0001, "with the real duration the offset is the word's share of it (6 of 14 words of 7 s)")
+    check(abs(measuredOffsets[1] - 5.5) < 0.0001, "the second label uses the same scale (11 of 14 words of 7 s)")
+    check(LessonLabelTiming.labelRevealOffsets(narration: narration, callouts: callouts, speechDurationSeconds: 0) == fallbackOffsets, "a zero duration falls back to 2.6 words per second")
+
+    let unmentioned = LessonLabelTiming.labelRevealOffsets(narration: "Nothing relevant is said here.", callouts: callouts, speechDurationSeconds: 5)
+    check(unmentioned == [0, 0], "callouts that are never mentioned appear at the start of the step")
+
+    let byKey = LessonLabelTiming.labelRevealOffsets(
+        narration: "First the intake, then the high pressure compressor squeezes the air.",
+        callouts: [LessonCallout(target: "high_pressure_compressor", label: "HPC")], speechDurationSeconds: nil)
+    check(abs(byKey[0] - 5.0 / 2.6) < 0.0001, "the part key counts when the label is not spoken (high_pressure_compressor)")
+
+    let punctuated = LessonLabelTiming.labelRevealOffsets(
+        narration: "Look at the CENTER, drive-shaft; it spins!",
+        callouts: [LessonCallout(target: "shaft", label: "Center drive shaft")], speechDurationSeconds: nil)
+    check(abs(punctuated[0] - 3.0 / 2.6) < 0.0001, "matching ignores case and punctuation")
+
+    let plural = LessonLabelTiming.labelRevealOffsets(
+        narration: "The turbine blades extract energy.",
+        callouts: [LessonCallout(target: "blade", label: "Turbine blade")], speechDurationSeconds: nil)
+    check(abs(plural[0] - 1.0 / 2.6) < 0.0001, "a plural in the narration still matches the singular label")
+
+    let headNoun = LessonLabelTiming.labelRevealOffsets(
+        narration: "Fuel burns inside the combustor.",
+        callouts: [LessonCallout(target: "chamber", label: "Combustor")], speechDurationSeconds: nil)
+    check(abs(headNoun[0] - 4.0 / 2.6) < 0.0001, "a one-word label matches that word")
+
+    let lastWordOnly = LessonLabelTiming.labelRevealOffsets(
+        narration: "Hot gas spins the turbine.",
+        callouts: [LessonCallout(target: "rear_turbine", label: "Rear power turbine")], speechDurationSeconds: nil)
+    check(abs(lastWordOnly[0] - 4.0 / 2.6) < 0.0001, "when only the label's last word is spoken (turbine) that word is used")
+
+    check(LessonLabelTiming.labelRevealOffsets(narration: "", callouts: callouts, speechDurationSeconds: 3) == [0, 0], "empty narration reveals everything at the start")
+    check(LessonLabelTiming.labelRevealOffsets(narration: "Hello there", callouts: [], speechDurationSeconds: 3).isEmpty, "no callouts, no offsets")
+    check(LessonLabelTiming.labelRevealOffsets(narration: "the the the", callouts: [LessonCallout(target: "x", label: "The")], speechDurationSeconds: nil) == [0], "a label made only of filler words is not matched on the filler")
+}
+
+// MARK: - Pointer gestures
+
+print("== pointer gestures")
+do {
+    check(LessonPointerGesture.action(forButton: .left, optionKeyHeld: false, isOverMoveHandle: false) == .rotateObject, "left-drag rotates the object")
+    check(LessonPointerGesture.action(forButton: .left, optionKeyHeld: true, isOverMoveHandle: false) == .moveWindow, "option + left-drag anywhere moves the whole panel")
+    check(LessonPointerGesture.action(forButton: .right, optionKeyHeld: false, isOverMoveHandle: false) == .panObject, "right-drag pans the object inside the panel")
+    check(LessonPointerGesture.action(forButton: .right, optionKeyHeld: true, isOverMoveHandle: false) == .panObject, "option does not change right-drag")
+    check(LessonPointerGesture.action(forButton: .left, optionKeyHeld: false, isOverMoveHandle: true) == .moveWindow, "dragging the move handle moves the panel")
+    check(LessonPointerGesture.action(forButton: .right, optionKeyHeld: false, isOverMoveHandle: true) == .panObject, "only a left-drag on the handle moves the panel")
+    check(LessonPointerGesture.shouldHandleNatively(.moveWindow), "moving the panel is handled by the app")
+    check(!LessonPointerGesture.shouldHandleNatively(.rotateObject) && !LessonPointerGesture.shouldHandleNatively(.panObject), "rotate and pan go to the page")
+}
+
+// MARK: - Streaming narration plan (live lessons)
+
+print("== streaming plan")
+func makeBeatSteps(_ range: Range<Int>) -> [LessonStep] {
+    range.map { LessonStep(index: $0, title: "", narration: "Beat \($0).") }
+}
+do {
+    var plan = LessonNarrationPlan(isStreamingLesson: true)
+    let startCommands = plan.handle(.start(introText: "Let's look at how a bike works."))
+    let introToken = speakToken(in: startCommands)!
+    check(plan.handle(.pageReady(steps: [])).isEmpty, "a streaming lesson is ready with no steps yet")
+    check(plan.handle(.beatsAppended(makeBeatSteps(0..<1))) == [.prefetch(stepIndex: 0)], "the first beat arriving during the intro is prefetched")
+    let afterIntro = plan.handle(.stepSpeechFinished(token: introToken))
+    check(seekIndexes(in: afterIntro) == [0] && spokenStepIndexes(in: afterIntro) == [0], "beat 1 is spoken as soon as the intro ends")
+    check(prefetchIndexes(in: afterIntro).isEmpty, "nothing to prefetch while the next beat has not arrived")
+    var token = speakToken(in: afterIntro)!
+
+    // A beat arriving while the current one speaks is prefetched, then played with no waiting.
+    check(plan.handle(.beatsAppended(makeBeatSteps(1..<2))) == [.prefetch(stepIndex: 1)], "a beat arriving while another speaks is prefetched")
+    var commands = plan.handle(.stepSpeechFinished(token: token))
+    check(seekIndexes(in: commands) == [1] && spokenStepIndexes(in: commands) == [1], "the next beat starts right after the current one")
+    token = speakToken(in: commands)!
+
+    // Nothing queued: wait, then play the moment a beat arrives.
+    commands = plan.handle(.stepSpeechFinished(token: token))
+    check(commands == [.stopSpeech], "with no beat ready the plan waits (and clears the step's labels)")
+    check(plan.handle(.stepSpeechFinished(token: token)).isEmpty, "the finished line is not handled twice")
+    commands = plan.handle(.beatsAppended(makeBeatSteps(2..<3)))
+    check(seekIndexes(in: commands) == [2] && spokenStepIndexes(in: commands) == [2], "a beat that arrives while waiting is spoken at once")
+    token = speakToken(in: commands)!
+    check(plan.handle(.beatStreamEnded).isEmpty, "the stream ending while a beat speaks does nothing yet")
+    check(plan.handle(.stepSpeechFinished(token: token)) == [.finished], "after the stream ended the last beat finishes the lesson")
+}
+do {
+    var plan = LessonNarrationPlan(isStreamingLesson: true)
+    _ = plan.handle(.start(introText: nil))
+    _ = plan.handle(.pageReady(steps: []))
+    check(plan.handle(.beatsAppended(makeBeatSteps(0..<1))).contains(.seekStep(0)), "with no intro the first beat starts when it arrives")
+    var waiting = LessonNarrationPlan(isStreamingLesson: true)
+    _ = waiting.handle(.start(introText: nil))
+    _ = waiting.handle(.pageReady(steps: []))
+    check(waiting.handle(.beatStreamEnded) == [.finished], "a stream that ends with no beats finishes the lesson")
+    check(waiting.handle(.beatsAppended(makeBeatSteps(0..<1))).isEmpty, "beats after the end are ignored")
+}
+do {
+    // Beats can arrive before the page is ready.
+    var plan = LessonNarrationPlan(isStreamingLesson: true)
+    let startCommands = plan.handle(.start(introText: "Intro."))
+    let introToken = speakToken(in: startCommands)!
+    check(plan.handle(.beatsAppended(makeBeatSteps(0..<2))).isEmpty, "beats before the page is ready are held")
+    check(plan.handle(.pageReady(steps: [])) == [.prefetch(stepIndex: 0)], "when the page becomes ready the first held beat is prefetched")
+    let afterIntro = plan.handle(.stepSpeechFinished(token: introToken))
+    check(spokenStepIndexes(in: afterIntro) == [0] && prefetchIndexes(in: afterIntro) == [1], "held beats play in order and the next is prefetched")
+}
+do {
+    // Pause while waiting for a beat.
+    var plan = LessonNarrationPlan(isStreamingLesson: true)
+    _ = plan.handle(.start(introText: nil))
+    let firstCommands = plan.handle(.pageReady(steps: []))
+    check(firstCommands.isEmpty, "ready with no beats starts nothing")
+    let playing = plan.handle(.beatsAppended(makeBeatSteps(0..<1)))
+    let token = speakToken(in: playing)!
+    _ = plan.handle(.stepSpeechFinished(token: token))     // waiting for beat 1
+    check(plan.handle(.userPaused) == [.stopSpeech, .pausePage], "pausing while waiting stops and pauses the page")
+    check(plan.handle(.beatsAppended(makeBeatSteps(1..<2))).isEmpty, "a beat that arrives while paused waits")
+    let resumed = plan.handle(.userResumed)
+    check(seekIndexes(in: resumed) == [1] && spokenStepIndexes(in: resumed) == [1], "resume plays the beat that arrived meanwhile")
+}
+do {
+    var plan = LessonNarrationPlan()
+    _ = plan.handle(.start(introText: nil))
+    _ = plan.handle(.pageReady(steps: makeSteps(2)))
+    check(plan.handle(.beatsAppended(makeBeatSteps(2..<3))).isEmpty, "a static lesson ignores appended beats")
+    check(plan.handle(.beatStreamEnded).isEmpty, "a static lesson ignores the stream end")
+}
+
+// MARK: - Photo queries that arrive while a lesson streams
+
+print("== live photos")
+do {
+    var timeline = LessonStepImageTimeline(manifest: .empty)
+    check(timeline.handle(.queryAvailable(stepIndex: 2, query: "  bicycle chain  ")) == [.fetchImage(query: "bicycle chain", stepIndex: 2)], "a photo query from a streamed beat starts its search at once")
+    check(timeline.handle(.queryAvailable(stepIndex: 2, query: "bicycle chain")).isEmpty, "a step is searched once")
+    check(timeline.handle(.queryAvailable(stepIndex: 3, query: "  ")).isEmpty, "a blank query is ignored")
+    _ = timeline.handle(.imageReady(stepIndex: 2))
+    check(timeline.handle(.stepBegan(2)) == [.showImage(stepIndex: 2)], "the early-searched photo shows when its beat is spoken")
+}
+
+// MARK: - Live lesson intro
+
+print("== live intro")
+do {
+    check(LessonNarrationPlan.introSentence(forLiveTopic: "how a fridge works") == "Let's look at how a fridge works.", "a topic that already starts with 'how' is not given a second 'how'")
+    check(LessonNarrationPlan.introSentence(forLiveTopic: "  How Does Wi-Fi Work  ") == "Let's look at how does wi-fi work.", "a 'how' question is lower-cased and trimmed")
+    check(LessonNarrationPlan.introSentence(forLiveTopic: "black holes") == "Let's look at how black holes works.", "a plain topic uses the L1 wording")
+    check(LessonNarrationPlan.introSentence(forLiveTopic: "   ") == nil, "a blank topic has no intro")
+}
+
+// MARK: - Lesson deep links
+
+print("== lesson deep links")
+do {
+    func link(_ text: String) -> LessonDeepLink? { URL(string: text).flatMap { LessonDeepLink.parse($0) } }
+    check(link("deskbuddy://lesson/sample/turbofan") == .staticSample(LessonSampleCatalog.samples[0]), "a static sample link still opens the Visualize lesson")
+    if case .liveSample(let bicycle)? = link("deskbuddy://lesson/sample/bicycle") {
+        check(bicycle.slug == "bicycle" && bicycle.fixtureFileName == "bicycle.live" && bicycle.topic == "how a bicycle drivetrain works", "deskbuddy://lesson/sample/bicycle opens the bundled live fixture")
+    } else { check(false, "deskbuddy://lesson/sample/bicycle opens the bundled live fixture") }
+    check(link("deskbuddy://lesson/live?topic=how%20a%20fridge%20works") == .liveTopic("how a fridge works"), "deskbuddy://lesson/live?topic= starts a live lesson")
+    check(link("deskbuddy://lesson/live?topic=how+a+fridge+works") == .liveTopic("how a fridge works"), "a plus in the topic is a space")
+    check(link("deskbuddy://lesson/live?topic=%20%20") == nil, "a blank topic is not a lesson")
+    check(link("deskbuddy://lesson/live") == nil, "no topic is not a lesson")
+    check(link("deskbuddy://lesson/live?other=1&topic=gears") == .liveTopic("gears"), "the topic may follow other parameters")
+    if case .liveTopic(let longTopic)? = link("deskbuddy://lesson/live?topic=" + String(repeating: "a", count: 500)) {
+        check(longTopic.count == LessonDeepLink.maximumTopicLength, "a very long topic is capped")
+    } else { check(false, "a very long topic is capped") }
+    check(link("deskbuddy://lesson/sample/nope") == nil, "an unknown sample is not a lesson")
+    check(link("deskbuddy://settings/billing") == nil, "settings links are not lesson links")
+    check(link("https://lesson/live?topic=x") == nil, "other schemes are not lesson links")
+    check(link("deskbuddy://lesson/other/thing") == nil, "an unknown lesson path is not a lesson link")
+}
+
 print("")
 print("lessons: \(passedCheckCount) passed, \(failedCheckNames.count) failed")
 if !failedCheckNames.isEmpty {

@@ -36,3 +36,52 @@ enum LessonSampleCatalog {
         return samples.first { $0.slug == pathComponents[1] }
     }
 }
+
+/// A hand-written live lesson (NDJSON beats) bundled with the app. It is
+/// streamed through the same path as a model-authored lesson, so the whole
+/// live pipeline can be run with no API key.
+struct LiveLessonSample: Equatable {
+    /// The last path component of `deskbuddy://lesson/sample/<slug>`.
+    let slug: String
+    /// The bundled `<fixtureFileName>.ndjson`.
+    let fixtureFileName: String
+    let topic: String
+}
+
+/// Everything a `deskbuddy://lesson/...` link can open.
+enum LessonDeepLink: Equatable {
+    case staticSample(LessonSample)
+    case liveSample(LiveLessonSample)
+    case liveTopic(String)
+
+    static let maximumTopicLength = 200
+    static let liveSamples = [
+        LiveLessonSample(slug: "bicycle", fixtureFileName: "bicycle.live", topic: "how a bicycle drivetrain works"),
+    ]
+
+    /// `deskbuddy://lesson/sample/<slug>` (a Visualize sample or a live fixture)
+    /// or `deskbuddy://lesson/live?topic=<topic>`. Any other URL returns nil.
+    static func parse(_ deepLinkURL: URL) -> LessonDeepLink? {
+        guard deepLinkURL.scheme?.lowercased() == "deskbuddy", deepLinkURL.host?.lowercased() == "lesson" else { return nil }
+        let pathComponents = deepLinkURL.path.split(separator: "/").map { $0.lowercased() }
+
+        if pathComponents == ["live"] {
+            guard let queryItems = URLComponents(url: deepLinkURL, resolvingAgainstBaseURL: false)?.queryItems,
+                  let rawTopic = queryItems.first(where: { $0.name == "topic" })?.value else { return nil }
+            // "+" is a space in a query string; URLComponents leaves it as is.
+            let topic = rawTopic.replacingOccurrences(of: "+", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !topic.isEmpty else { return nil }
+            return .liveTopic(String(topic.prefix(maximumTopicLength)))
+        }
+
+        guard pathComponents.count == 2, pathComponents[0] == "sample" else { return nil }
+        if let staticSample = LessonSampleCatalog.samples.first(where: { $0.slug == pathComponents[1] }) {
+            return .staticSample(staticSample)
+        }
+        if let liveSample = liveSamples.first(where: { $0.slug == pathComponents[1] }) {
+            return .liveSample(liveSample)
+        }
+        return nil
+    }
+}

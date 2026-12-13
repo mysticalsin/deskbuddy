@@ -12,6 +12,14 @@
 
 import Foundation
 
+/// A part label the director attaches to a step ("Rear power turbine").
+/// `target` is the director's part key (`rear_turbine`); `label` is the text
+/// shown on the pill.
+struct LessonCallout: Equatable {
+    let target: String
+    let label: String
+}
+
 /// One step of a lesson, with the narration already resolved for the
 /// variant the page is showing.
 struct LessonStep: Equatable {
@@ -19,6 +27,8 @@ struct LessonStep: Equatable {
     let title: String
     /// The line spoken (or shown as a subtitle) for this step.
     let narration: String
+    /// The part labels for this step (the director allows at most two).
+    var callouts: [LessonCallout] = []
 
     /// Decodes the `window.__studio.steps` array the page reports.
     /// Visualize keeps an optional per-variant line in `narrationByVariant`;
@@ -44,7 +54,13 @@ struct LessonStep: Equatable {
             // The director numbers steps itself, but fall back to the array
             // position so a page that leaves `step` out still works.
             let reportedIndex = (stepFields["step"] as? NSNumber)?.intValue
-            return LessonStep(index: reportedIndex ?? arrayPosition, title: stepTitle, narration: chosenNarration)
+            let stepCallouts: [LessonCallout] = ((stepFields["callouts"] as? [Any]) ?? []).compactMap { rawCallout in
+                guard let calloutFields = rawCallout as? [String: Any],
+                      let calloutLabel = calloutFields["label"] as? String,
+                      !calloutLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                return LessonCallout(target: (calloutFields["target"] as? String) ?? "", label: calloutLabel)
+            }
+            return LessonStep(index: reportedIndex ?? arrayPosition, title: stepTitle, narration: chosenNarration, callouts: stepCallouts)
         }
     }
 }
