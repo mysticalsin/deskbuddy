@@ -85,6 +85,8 @@ nonisolated enum DrawingMarkKind: String, Codable, Equatable, Sendable {
     case number
     /// A sticky card showing `label`, with `anchor` as its top-left corner.
     case note
+    /// A polaroid-style card at `frame` showing the first image found for `query`, with `label` as its caption.
+    case photo
     /// Not drawn: removes every mark revealed before it.
     case clear
 }
@@ -125,6 +127,8 @@ nonisolated struct DrawingMark: Codable, Equatable, Sendable {
     var anchor: DrawingPoint?
     var frame: DrawingRect?
     var label: String?
+    /// Photo only: the image search query. The JS engine sends null for every other mark.
+    var query: String?
     var labelPosition: DrawingPoint?
     var labelAlignment: DrawingLabelAlignment?
     var style: DrawingMarkStyle

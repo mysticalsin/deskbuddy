@@ -243,6 +243,41 @@ do {
     check(everyPrefixIsClean, "no streaming prefix ever shows tag markup")
 }
 
+print("Photo marks")
+do {
+    let photoJSON = """
+    {"text":"look","marks":[{"kind":"photo","strokes":[],"anchor":[220,290],"frame":[100,200,240,180],"label":"San Francisco","query":"golden gate bridge","labelPosition":null,"labelAlignment":null,"style":{"tone":"photo","opacity":1,"lineWidth":3.5,"bandHeight":null,"tiltDegrees":-1.5},"screenIndex":null}]}
+    """
+    let photoBeat = try? JSONDecoder().decode(DrawingBeat.self, from: Data(photoJSON.utf8))
+    let photoMark = photoBeat?.marks.first
+    check(photoMark?.kind == .photo, "photo kind decodes")
+    check(photoMark?.query == "golden gate bridge" && photoMark?.label == "San Francisco", "photo query and caption decode")
+    check(photoMark?.frame == DrawingRect(x: 100, y: 200, width: 240, height: 180), "photo frame decodes")
+    check(photoMark?.isScreenPointingMark == true, "a photo is tied to what is on screen")
+    let markWithoutQueryJSON = """
+    {"text":"","marks":[{"kind":"box","strokes":[],"anchor":null,"frame":null,"label":null,"labelPosition":null,"labelAlignment":null,"style":{"tone":"ink","opacity":1,"lineWidth":3.5,"bandHeight":null,"tiltDegrees":null},"screenIndex":null}]}
+    """
+    let boxBeat = try? JSONDecoder().decode(DrawingBeat.self, from: Data(markWithoutQueryJSON.utf8))
+    check(boxBeat?.marks.first?.query == nil, "marks without a query still decode")
+}
+
+print("ImageSearchResponse")
+do {
+    let responseJSON = """
+    {"images":[{"url":"https://a.example/full.jpg","thumbnailUrl":"https://a.example/thumb.jpg","width":2000,"height":1200,"title":"Bridge","sourceDomain":"a.example"},{"url":"https://b.example/x.jpg","thumbnailUrl":"https://b.example/x-t.jpg","width":0,"height":0,"title":"","sourceDomain":"b.example"}]}
+    """
+    let decodedResponse = try? JSONDecoder().decode(ImageSearchResponse.self, from: Data(responseJSON.utf8))
+    check(decodedResponse?.images.count == 2, "images decode")
+    check(decodedResponse?.images.first?.thumbnailURL?.absoluteString == "https://a.example/thumb.jpg", "thumbnail url becomes a URL")
+    check(decodedResponse?.images.first?.fullImageURL?.absoluteString == "https://a.example/full.jpg", "full image url becomes a URL")
+    check(decodedResponse?.images.first?.sourceDomain == "a.example", "source domain decodes")
+    let unsafeSchemeImage = ImageSearchResultItem(url: "javascript:alert(1)", thumbnailUrl: "file:///etc/passwd", width: 1, height: 1, title: "", sourceDomain: "")
+    check(unsafeSchemeImage.fullImageURL == nil && unsafeSchemeImage.thumbnailURL == nil, "only http(s) urls are usable")
+    let requestBody = ImageSearchRequestBody(query: "cat", count: 6)
+    let encodedRequestBody = (try? JSONEncoder().encode(requestBody)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    check(encodedRequestBody?["query"] as? String == "cat" && encodedRequestBody?["count"] as? Int == 6, "request body encodes query and count")
+}
+
 print("\ndrawing logic tests: \(passedCheckCount)/\(passedCheckCount + failedCheckCount) passed")
 if failedCheckCount > 0 {
     exit(1)
