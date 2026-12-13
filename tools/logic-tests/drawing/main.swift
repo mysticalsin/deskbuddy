@@ -278,6 +278,36 @@ do {
     check(encodedRequestBody?["query"] as? String == "cat" && encodedRequestBody?["count"] as? Int == 6, "request body encodes query and count")
 }
 
+print("\nForegroundApplicationChangeFilter")
+do {
+    let deskbuddyProcessIdentifier: pid_t = 100
+    let terminalProcessIdentifier: pid_t = 200
+    let finderProcessIdentifier: pid_t = 300
+    var foregroundChangeFilter = ForegroundApplicationChangeFilter(
+        ownProcessIdentifier: deskbuddyProcessIdentifier,
+        initialForegroundProcessIdentifier: terminalProcessIdentifier
+    )
+    check(!foregroundChangeFilter.isScreenContentChange(activatedProcessIdentifier: deskbuddyProcessIdentifier),
+          "Deskbuddy coming forward (panel or notch) is not a screen change")
+    check(!foregroundChangeFilter.isScreenContentChange(activatedProcessIdentifier: terminalProcessIdentifier),
+          "focus handed back to the app that was already in front is not a screen change")
+    check(foregroundChangeFilter.isScreenContentChange(activatedProcessIdentifier: finderProcessIdentifier),
+          "a different app coming forward is a screen change")
+    check(!foregroundChangeFilter.isScreenContentChange(activatedProcessIdentifier: finderProcessIdentifier),
+          "the new front app activating again is not another change")
+    check(foregroundChangeFilter.isScreenContentChange(activatedProcessIdentifier: terminalProcessIdentifier),
+          "switching back to the earlier app is a screen change")
+    check(foregroundChangeFilter.isScreenContentChange(activatedProcessIdentifier: nil),
+          "a Space change (no app) is always a screen change")
+
+    var filterWithUnknownStart = ForegroundApplicationChangeFilter(
+        ownProcessIdentifier: deskbuddyProcessIdentifier,
+        initialForegroundProcessIdentifier: nil
+    )
+    check(filterWithUnknownStart.isScreenContentChange(activatedProcessIdentifier: terminalProcessIdentifier),
+          "with no known front app, the first foreign activation is a screen change")
+}
+
 print("\ndrawing logic tests: \(passedCheckCount)/\(passedCheckCount + failedCheckCount) passed")
 if failedCheckCount > 0 {
     exit(1)

@@ -3,3 +3,4 @@ leanring-buddy/Drawing/DrawingProgramExtractor.swift
 leanring-buddy/Drawing/DrawingSpeechPacer.swift
 leanring-buddy/ResponseCard/ImageCardTagParser.swift
 leanring-buddy/ResponseCard/ImageSearchModels.swift
+leanring-buddy/Drawing/ForegroundApplicationChangeFilter.swift

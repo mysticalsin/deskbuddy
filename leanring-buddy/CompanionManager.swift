@@ -1105,14 +1105,22 @@ final class CompanionManager: ObservableObject {
         // Marks pointed at what was on screen; once another app or Space comes
         // forward they no longer line up, so the drawing tidies itself up.
         let workspaceNotificationCenter = NSWorkspace.shared.notificationCenter
+        var foregroundApplicationChangeFilter = ForegroundApplicationChangeFilter(
+            ownProcessIdentifier: ProcessInfo.processInfo.processIdentifier,
+            initialForegroundProcessIdentifier: NSWorkspace.shared.frontmostApplication?.processIdentifier
+        )
         Publishers.Merge(
             workspaceNotificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification),
             workspaceNotificationCenter.publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
         )
         .sink { [weak self] notification in
             let activatedApplication = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            // Deskbuddy activating itself (the notch composer) doesn't change what is under the drawing.
-            guard activatedApplication?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+            // Deskbuddy coming forward (panel, notch composer), or handing focus back to the
+            // app that was already in front, doesn't change what is under the drawing.
+            let activatedProcessIdentifier = notification.name == NSWorkspace.activeSpaceDidChangeNotification
+                ? nil
+                : activatedApplication?.processIdentifier
+            guard foregroundApplicationChangeFilter.isScreenContentChange(activatedProcessIdentifier: activatedProcessIdentifier) else { return }
             self?.screenDrawingController.screenContentDidChange()
         }
         .store(in: &notchAndRealtimeCancellables)
