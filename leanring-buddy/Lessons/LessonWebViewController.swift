@@ -15,7 +15,10 @@
 //      `ready`, `stepChanged` and `error` (see `LessonPageMessage`).
 //
 //  The user script injected at document end also makes Deskbuddy the only
-//  voice: see `injectedBridgeScriptSource`.
+//  voice: see `injectedBridgeScriptSource`. Presentation is always "hologram
+//  mode": the web view draws no background and `lesson-hologram.js` (injected
+//  at document start) hides all page chrome and text and makes the page and its
+//  WebGL canvas transparent, so only the object floats over the user's screen.
 //
 
 import AppKit
@@ -31,15 +34,26 @@ final class LessonWebViewController: NSObject {
     /// Called for every message from the page, and for `error` when loading or the ready timeout fails.
     var onPageMessage: ((LessonPageMessage) -> Void)?
 
+    private let isHologramScriptAvailable: Bool
     private var lessonFileURL: URL?
     private var readyTimeoutTask: Task<Void, Never>?
     private var hasReceivedReady = false
     private var hasReportedLoadFailure = false
 
-    override init() {
+    /// `hologramScriptSource` is `lesson-hologram.js`; nil reads it from the app bundle.
+    /// A missing script makes `load` report an error rather than show an opaque page.
+    init(hologramScriptSource: String? = nil) {
         let webViewConfiguration = WKWebViewConfiguration()
         webViewConfiguration.websiteDataStore = .nonPersistent()
         webViewConfiguration.preferences.javaScriptCanOpenWindowsAutomatically = false
+
+        let resolvedHologramScriptSource = hologramScriptSource ?? Self.hologramScriptSourceFromBundle()
+        if let resolvedHologramScriptSource {
+            webViewConfiguration.userContentController.addUserScript(
+                WKUserScript(source: resolvedHologramScriptSource, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+            )
+        }
+        isHologramScriptAvailable = resolvedHologramScriptSource != nil
 
         let bridgeScript = WKUserScript(
             source: Self.injectedBridgeScriptSource,
@@ -50,6 +64,12 @@ final class LessonWebViewController: NSObject {
 
         webView = WKWebView(frame: .zero, configuration: webViewConfiguration)
         super.init()
+
+        // No box: the page background must not be painted by the web view either.
+        // `drawsBackground` is the long-standing switch; `underPageBackgroundColor`
+        // covers the area behind and past the page (rubber-banding).
+        webView.setValue(false, forKey: "drawsBackground")
+        webView.underPageBackgroundColor = .clear
 
         // The user content controller keeps its handler alive, so it gets a weak
         // proxy; otherwise this controller (and the web view) could never be freed.
@@ -68,6 +88,10 @@ final class LessonWebViewController: NSObject {
     /// block list cannot be installed.
     func load(lessonFileURL: URL) async {
         self.lessonFileURL = lessonFileURL
+        guard isHologramScriptAvailable else {
+            reportLoadFailure("The lesson presentation script is missing from the app.")
+            return
+        }
         do {
             let networkBlockingRuleList = try await Self.compileNetworkBlockingRuleList()
             webView.configuration.userContentController.add(networkBlockingRuleList)
@@ -78,6 +102,11 @@ final class LessonWebViewController: NSObject {
 
         startReadyTimeout()
         webView.loadFileURL(lessonFileURL, allowingReadAccessTo: lessonFileURL.deletingLastPathComponent())
+    }
+
+    private static func hologramScriptSourceFromBundle() -> String? {
+        guard let scriptURL = Bundle.main.url(forResource: "lesson-hologram", withExtension: "js") else { return nil }
+        return try? String(contentsOf: scriptURL, encoding: .utf8)
     }
 
     private static func compileNetworkBlockingRuleList() async throws -> WKContentRuleList {
@@ -156,11 +185,12 @@ final class LessonWebViewController: NSObject {
     /// synthesis; its only audio is pre-baked clips played through
     /// `new Audio(...)` when its own Play button is pressed while sound is on.
     /// So the script (1) calls `__studio.pause()`, (2) presses the page's Sound
-    /// button once so the director's `soundOn` is false, (3) hides the page's
-    /// Play and Sound buttons so they cannot be turned back on, (4) replaces
+    /// button once so the director's `soundOn` is false, and (3) replaces
     /// `HTMLMediaElement.prototype.play` and `speechSynthesis.speak` with
-    /// no-ops, and (5) swallows the Space shortcut that would start the
-    /// director's own playback (which would advance steps by itself).
+    /// no-ops. `lesson-hologram.js` hides the page's Play and Sound buttons and
+    /// swallows its keyboard shortcuts, so playback cannot be turned back on.
+    ///
+    /// Before `ready` it runs `__deskbuddyHolographicTweaks()` (transparent scene).
     ///
     /// Reporting. It waits for `window.__studio`, then posts `ready` with the
     /// steps (only title, narration and narrationByVariant, not the heavy
@@ -187,17 +217,8 @@ final class LessonWebViewController: NSObject {
       try {
         if (window.speechSynthesis) { window.speechSynthesis.speak = function () {}; }
       } catch (ignored) {}
-      var hidePageVoiceControls = document.createElement("style");
-      hidePageVoiceControls.textContent = "#sd-play, #sd-sound-btn { display: none !important; }";
-      (document.head || document.documentElement).appendChild(hidePageVoiceControls);
-      window.addEventListener("keydown", function (event) {
-        var tagName = event.target && event.target.tagName;
-        var isTypingOrButton = tagName === "INPUT" || tagName === "TEXTAREA" || tagName === "SELECT" || tagName === "BUTTON";
-        if (event.key === " " && !isTypingOrButton) {
-          event.stopImmediatePropagation();
-          event.preventDefault();
-        }
-      }, true);
+      // The page's Play and Sound buttons and its keyboard shortcuts are removed
+      // by lesson-hologram.js (hologram mode hides all chrome and swallows keys).
 
       // Errors, at most a few so a broken animation loop cannot flood the bridge.
       var postedErrorCount = 0;
@@ -215,6 +236,7 @@ final class LessonWebViewController: NSObject {
         var studio = window.__studio;
         if (!studio || !studio.steps) { return false; }
 
+        if (window.__deskbuddyHolographicTweaks) { window.__deskbuddyHolographicTweaks(); }
         studio.pause();
         var soundButton = document.getElementById("sd-sound-btn");
         if (soundButton && soundButton.getAttribute("aria-pressed") === "true") { soundButton.click(); }
