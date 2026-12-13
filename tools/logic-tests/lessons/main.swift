@@ -406,6 +406,80 @@ do {
     check(didThrow, "a failed fetch surfaces to the caller so it can fall back to the system voice")
 }
 
+// MARK: - Step image manifest and timeline
+
+print("== step images")
+do {
+    let manifestJSON = """
+    {"steps": {"0": "turbofan engine cutaway", "2": " jet engine combustion chamber ", "5": "turbine blades",
+               "x": "not a number", "3": "   ", "-1": "negative"}}
+    """
+    let manifest = LessonImageManifest.decode(from: Data(manifestJSON.utf8))
+    check(manifest?.query(forStep: 0) == "turbofan engine cutaway", "manifest maps a step to its query")
+    check(manifest?.query(forStep: 2) == "jet engine combustion chamber", "manifest trims the query")
+    check(manifest?.query(forStep: 5) == "turbine blades", "manifest keeps every valid step")
+    check(manifest?.query(forStep: 1) == nil, "a step with no entry has no image")
+    check(manifest?.query(forStep: 3) == nil, "a blank query is dropped")
+    check(manifest?.query(forStep: -1) == nil, "a negative step is dropped")
+    check(manifest?.queriesByStepIndex.count == 3, "non-numeric keys are dropped")
+    check(LessonImageManifest.decode(from: Data("not json".utf8)) == nil, "invalid JSON gives no manifest")
+    check(LessonImageManifest.decode(from: Data("{\"steps\": []}".utf8)) == nil, "wrong shape gives no manifest")
+    check(LessonImageManifest.decode(from: Data("{}".utf8)) == nil, "missing steps gives no manifest")
+    check(LessonImageManifest.empty.query(forStep: 0) == nil, "the empty manifest has no queries")
+}
+do {
+    let manifest = LessonImageManifest(queriesByStepIndex: [0: "engine", 2: "combustor"])
+    var timeline = LessonStepImageTimeline(manifest: manifest)
+
+    // Step 0 begins: nothing shown yet, the search starts, and the photo appears when it is ready.
+    var commands = timeline.handle(.stepBegan(0))
+    check(commands == [.fetchImage(query: "engine", stepIndex: 0)], "a step with a query starts its search")
+    commands = timeline.handle(.imageReady(stepIndex: 0))
+    check(commands == [.showImage(stepIndex: 0)], "the photo shows when it arrives during its step")
+
+    // Step 1 has no image: the photo from step 0 fades out.
+    commands = timeline.handle(.stepBegan(1))
+    check(commands == [.hideImage], "the photo hides when the step ends")
+
+    // Prefetch ahead of step 2: searched once, not again on its step.
+    commands = timeline.handle(.prefetchStep(2))
+    check(commands == [.fetchImage(query: "combustor", stepIndex: 2)], "the next step's search starts early")
+    check(timeline.handle(.prefetchStep(2)).isEmpty, "a step is never searched twice")
+    check(timeline.handle(.prefetchStep(1)).isEmpty, "prefetching a step without a query does nothing")
+    commands = timeline.handle(.imageReady(stepIndex: 2))
+    check(commands.isEmpty, "an image that arrives before its step shows nothing yet")
+    commands = timeline.handle(.stepBegan(2))
+    check(commands == [.showImage(stepIndex: 2)], "a prefetched image shows the moment its step begins")
+    check(timeline.handle(.stepBegan(2)).isEmpty == false, "re-entering a step (resume) shows its photo again")
+
+    // Stopping (pause, finish, close) hides, and a late arrival after that does not pop up.
+    commands = timeline.handle(.speechStopped)
+    check(commands == [.hideImage], "stopping speech hides the photo")
+    check(timeline.handle(.speechStopped).isEmpty, "stopping twice hides once")
+}
+do {
+    let manifest = LessonImageManifest(queriesByStepIndex: [0: "engine", 1: "blades"])
+    var timeline = LessonStepImageTimeline(manifest: manifest)
+    _ = timeline.handle(.stepBegan(0))
+    _ = timeline.handle(.stepBegan(1))
+    check(timeline.handle(.imageReady(stepIndex: 0)).isEmpty, "a late image from an earlier step never shows")
+    check(timeline.handle(.imageReady(stepIndex: 1)) == [.showImage(stepIndex: 1)], "the current step's image still shows")
+
+    var failingTimeline = LessonStepImageTimeline(manifest: manifest)
+    _ = failingTimeline.handle(.stepBegan(0))
+    check(failingTimeline.handle(.imageFailed(stepIndex: 0)).isEmpty, "a failed search shows nothing")
+    check(failingTimeline.handle(.stepBegan(0)).isEmpty, "a failed search is not retried on the same lesson")
+
+    var selectingTimeline = LessonStepImageTimeline(manifest: manifest)
+    _ = selectingTimeline.handle(.stepBegan(0))
+    _ = selectingTimeline.handle(.imageReady(stepIndex: 0))
+    _ = selectingTimeline.handle(.speechStopped)
+    check(selectingTimeline.handle(.imageReady(stepIndex: 0)).isEmpty, "an image after speech stopped does not pop up")
+
+    var emptyTimeline = LessonStepImageTimeline(manifest: .empty)
+    check(emptyTimeline.handle(.stepBegan(0)).isEmpty, "a lesson without a manifest never shows images")
+}
+
 print("")
 print("lessons: \(passedCheckCount) passed, \(failedCheckNames.count) failed")
 if !failedCheckNames.isEmpty {
