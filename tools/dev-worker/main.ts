@@ -94,7 +94,9 @@ function claudeCLIResponse(body: any, label: string): Response {
   const stream = new ReadableStream({
     async start(controller) {
       let firstTextLogged = false;
-      for await (const line of cliLines(spawnClaudeCLI(body))) {
+      const cliProcess = spawnClaudeCLI(body);
+      try {
+      for await (const line of cliLines(cliProcess)) {
         if (line.type === "stream_event" && line.event?.type) {
           if (!firstTextLogged && line.event.type === "content_block_delta") {
             firstTextLogged = true;
@@ -106,8 +108,13 @@ function claudeCLIResponse(body: any, label: string): Response {
           controller.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "api_error", message: String(line.result ?? "claude CLI failed") } })}\n\n`));
         }
       }
-      console.log(`   ${label} CLI done in ${Date.now() - startedAt} ms`);
-      controller.close();
+      } catch (error) {
+        console.log(`   ${label} stream failed after ${Date.now() - startedAt} ms: ${error}`);
+      }
+      const exitCode = await cliProcess.exited;
+      const stderrTail = (await new Response(cliProcess.stderr).text()).trim().slice(-300);
+      console.log(`   ${label} CLI done in ${Date.now() - startedAt} ms, exit ${exitCode}${stderrTail ? `, stderr: ${stderrTail}` : ""}`);
+      try { controller.close(); } catch { /* client already gone */ }
     },
   });
   return new Response(stream, { headers: { "content-type": "text/event-stream" } });
