@@ -144,6 +144,9 @@
     cutawayMilliseconds: function () { return cutawayMilliseconds.slice(); },
     // Parts that stick out of the housing they sit in (the page's own check, so the harness and the tests agree).
     // Transparent (glass or ghosted) housings with parts inside, and how long each sculpt() took to build (ms).
+    // Moving parts: take a snapshot, wait for real frames, then pass both to motionChanged (the preview does it with 0.4 s between).
+    motionSnapshot: function () { return window.LessonParts.snapshotMotion(parts()); },
+    motionChanged: function (before) { return window.LessonParts.changedParts(before, window.LessonParts.snapshotMotion(parts())); },
     glassEnclosures: function () { return window.LessonParts.glassEnclosures(parts()).map(function (part) { return part.userData.kind; }); },
     sculptMilliseconds: function () { return window.LessonParts.sculptLog.map(function (entry) { return entry.ms; }); },
     escaping: function () { return window.LessonParts.escapingParts(parts()).map(function (part) { return part.userData.kind; }); },

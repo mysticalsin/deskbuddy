@@ -25,6 +25,7 @@ export interface HeadlessReport {
   floatingParts: string[];
   escapingParts: string[];
   glassEnclosures: string[];
+  motionParts: string[];
   sculptMs: number[];
   cutaways: number;
   fitsPanelAtAspects: Record<string, boolean>;
@@ -67,6 +68,7 @@ export function checkProgram(programText: string): HeadlessReport {
     parts: world.parts.length, triangles: Parts.triangleCount(world.parts), floatingParts: floating,
     escapingParts: Parts.escapingParts(world.parts).map((part: any) => part.userData.kind),
     glassEnclosures: Parts.glassEnclosures(world.parts).map((part: any) => part.userData.kind),
+    motionParts: Parts.motionParts(world),
     sculptMs: Parts.sculptLog.map((entry: any) => entry.ms),
     cutaways: Parts.cutawayLog.length, fitsPanelAtAspects, fillFractionAtAspects, sceneRadius: box.getSize(new THREE.Vector3()).length() / 2,
   };

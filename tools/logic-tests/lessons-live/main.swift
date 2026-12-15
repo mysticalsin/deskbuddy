@@ -145,7 +145,7 @@ do {
         "compressor", "motor", "pump", "chainDrive", "beltDrive", "wheel", "battery", "capacitor", "wire", "chip", "led",
         "magnet", "tank", "chamber", "nozzle", "duct", "cabinet", "cell", "planet", "wave", "heart",
         "box", "sphere", "cyl", "cone", "torus", "lathe", "extrude", "tube", "sweep", "surface", "group", "subtract",
-        "cutaway", "housing", "ghost", "animate", "flow", "label", "highlight", "view", "photo", "say", "pos", "attach", "remove", "sculpt",
+        "cutaway", "housing", "ghost", "animate", "flow", "label", "highlight", "view", "photo", "say", "pos", "attach", "remove", "sculpt", "inside",
     ]
     for helperName in helperNames {
         check(prompt.contains(helperName + "("), "system prompt documents \(helperName)()")

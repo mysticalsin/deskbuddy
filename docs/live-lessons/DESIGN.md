@@ -76,6 +76,10 @@ Any topic, authored by a model while Deskbuddy talks, in hologram style. The fir
 
 Rounded natural forms (organs, food, animals) are built with `sculpt()`: a smooth-union signed distance field of spheres, ellipsoids, capsules and rounded boxes, meshed with surface nets (own code, smooth SDF normals, adaptive cell size, 36k triangle cap, about 12 to 25 ms). Appliances and machines get one opaque hollow shell (`chamber()`), opened by the automatic cutaway, instead of a glass box; anatomy gets no box. Glass is kept only when the real object is glass, and the `glassEnclosures` metric (budget 0) flags the diagram look.
 
+### Reliability and motion
+
+Mistakes that make a lesson look wrong are made hard to write: `inside()` places and shrinks a part into a housing, so it cannot escape; the prompt shows it as the only way to put a part in a housing. Moving things move: library mechanisms and organs animate by themselves, the prompt asks for `animate()` on anything sculpted that really moves, and the `motionParts` metric (a fixture budget of at least one for engine, fridge, heart, lungs, bicycle) checks it. A frame spike was a single CSG cut of one big sculpt, so sculpts are built coarse enough to cut in about 15 ms. The preview records the ten slowest frames split into update, render and `renderer.info` counts to prove where a spike comes from.
+
 ## Verified tier (phase L3)
 
 `[JOB:visualize <topic>]` runs the full Visualize skill in the agent harness (sources, Evidence panel, two blind reviewers). When the job finishes, the notch offers "Your lesson on X is ready", which opens it in the same panel with the same narrator. Requirements: Node 24+ (this Mac has 22) and Chrome (present).

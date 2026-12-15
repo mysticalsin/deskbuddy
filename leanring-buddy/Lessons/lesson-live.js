@@ -697,6 +697,34 @@
     return wrapMesh(new THREE.Mesh(geometry, makeMaterial(ROLES[role] ? role : "body")), "extrude", role);
   }
 
+  // Cheap repeated detail (bolts, fins, rivets): many transformed copies of one small geometry merged into ONE
+  // geometry, so they cost a single draw call. Copies are translated only (so normals are copied as they are); the
+  // bundled three build has no InstancedMesh or Matrix3.
+  function mergeCopies(baseGeometry, matrices, material) {
+    var source = baseGeometry.index ? baseGeometry : baseGeometry.toNonIndexed();
+    var vertexCount = source.attributes.position.count, indexCount = source.index ? source.index.count : vertexCount;
+    var positions = new Float32Array(vertexCount * matrices.length * 3), normals = new Float32Array(vertexCount * matrices.length * 3);
+    var indices = new Uint32Array(indexCount * matrices.length);
+    var point = new THREE.Vector3();
+    matrices.forEach(function (matrix, copy) {
+      for (var vertex = 0; vertex < vertexCount; vertex++) {
+        point.fromBufferAttribute(source.attributes.position, vertex).applyMatrix4(matrix);
+        var target = (copy * vertexCount + vertex) * 3;
+        positions[target] = point.x; positions[target + 1] = point.y; positions[target + 2] = point.z;
+        normals[target] = source.attributes.normal.getX(vertex); normals[target + 1] = source.attributes.normal.getY(vertex); normals[target + 2] = source.attributes.normal.getZ(vertex);
+      }
+      for (var index = 0; index < indexCount; index++) { indices[copy * indexCount + index] = copy * vertexCount + (source.index ? source.index.getX(index) : index); }
+    });
+    var merged = new THREE.BufferGeometry();
+    merged.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    merged.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+    merged.setAttribute("uv", new THREE.Float32BufferAttribute(new Float32Array(vertexCount * matrices.length * 2), 2));
+    merged.setIndex(Array.from(indices));
+    var mesh = new THREE.Mesh(merged, material);
+    mesh.userData.copies = matrices.length;
+    return mesh;
+  }
+
   // ---- sculpt: one smooth mesh from blended primitives ---------------------------------
   // A list of spheres, ellipsoids, capsules and rounded boxes is combined with a smooth union (and smooth
   // subtraction for dents and cavities) into one signed distance field, then meshed with surface nets: a closed,
@@ -705,7 +733,9 @@
   // thinnest feature, and the triangle count is capped.
 
   var SCULPT_MAX_PRIMITIVES = 24;
-  var SCULPT_MAX_SAMPLES = 60000;
+  // Cell size is chosen so the chord sag is far under a pixel (normals come from the field, not the facets): fewer cells
+  // means a cheaper build and a much cheaper cutaway, which keeps every frame short.
+  var SCULPT_MAX_SAMPLES = 24000;
   var SCULPT_MAX_TRIANGLES = 36000;
   // One entry per sculpt: how long it took to build, the cell size and the triangles. Read by the preview and the tests.
   var sculptLog = [];
@@ -889,18 +919,18 @@
     var volumeEstimate = Math.max((maximum[0] - minimum[0] + 2 * padding) * (maximum[1] - minimum[1] + 2 * padding) * (maximum[2] - minimum[2] + 2 * padding), 1e-6);
     var detail = clampNumber(typeof settings.detail === "number" && isFinite(settings.detail) ? settings.detail : 1, 0.4, 2.5);
     // Fine enough for the thinnest primitive and for a smooth outline, never more samples than the budget allows.
-    var wantedCell = typeof settings.cellSize === "number" && isFinite(settings.cellSize) && settings.cellSize > 0 ? settings.cellSize : Math.min(thinnest / 2.5, longest / 48);
+    var wantedCell = typeof settings.cellSize === "number" && isFinite(settings.cellSize) && settings.cellSize > 0 ? settings.cellSize : Math.min(thinnest / 2.5, longest / 30);
     var cellSize = Math.max(wantedCell, Math.cbrt(volumeEstimate / (SCULPT_MAX_SAMPLES * detail * detail * detail)), 0.004) / detail;
     var field = createSculptField(primitives);
+    // Coarsen until the grid fits the sample budget and the mesh fits the triangle cap; always ends with a mesh.
     var mesh = null, attempts = 0;
-    while (attempts < 4) {
+    while (!mesh || (mesh.indices.length / 3 > SCULPT_MAX_TRIANGLES && attempts < 40)) {
+      attempts += 1;
       var origin = [minimum[0] - padding - cellSize, minimum[1] - padding - cellSize, minimum[2] - padding - cellSize];
       var cells = [0, 1, 2].map(function (axis) { return Math.ceil((maximum[axis] - minimum[axis] + 2 * padding + 2 * cellSize) / cellSize) + 1; });
-      if (cells[0] * cells[1] * cells[2] > SCULPT_MAX_SAMPLES * 1.6) { cellSize *= 1.15; attempts += 1; continue; }
+      if (cells[0] * cells[1] * cells[2] > SCULPT_MAX_SAMPLES * 1.6 && attempts < 40) { cellSize *= 1.15; mesh = null; continue; }
       mesh = surfaceNets(field, origin, cellSize, cells[0], cells[1], cells[2]);
-      if (mesh.indices.length / 3 <= SCULPT_MAX_TRIANGLES) { break; }
-      cellSize *= Math.sqrt(mesh.indices.length / 3 / SCULPT_MAX_TRIANGLES) * 1.05;
-      attempts += 1;
+      if (mesh.indices.length / 3 > SCULPT_MAX_TRIANGLES) { cellSize *= Math.sqrt(mesh.indices.length / 3 / SCULPT_MAX_TRIANGLES) * 1.05; }
     }
     var vertexCount = mesh.positions.length / 3;
     var positionArray = new Float32Array(mesh.positions);
@@ -1381,6 +1411,38 @@
     return part;
   }
 
+  // inside(housing, part, where): put a part INSIDE a housing by construction. `where` is [x, y, z], each -1..1 (default
+  // the middle): -1 is the floor / left wall / back, 1 the top / right wall / front. The part is shrunk if it is bigger
+  // than the housing's interior and never placed through a wall, so it cannot stick out. Bad input is ignored.
+  var HOUSING_WALL_ALLOWANCE = 0.14; // of the housing's size on each side: wall thickness plus a little air
+  function inside(housing, part, where) {
+    if (!housing || !housing.isObject3D || !part || !part.isObject3D || housing === part) { return part; }
+    var weights = Array.isArray(where) ? [0, 1, 2].map(function (axis) { var value = Number(where[axis]); return isFinite(value) ? clampNumber(value, -1, 1) : 0; }) : [0, 0, 0];
+    housing.updateMatrixWorld(true); part.updateMatrixWorld(true);
+    var housingBox = new THREE.Box3().setFromObject(housing);
+    var partBox = new THREE.Box3().setFromObject(part);
+    if (housingBox.isEmpty() || partBox.isEmpty()) { return part; }
+    var housingSize = housingBox.getSize(new THREE.Vector3()), partSize = partBox.getSize(new THREE.Vector3());
+    var interiorHalf = housingSize.clone().multiplyScalar(0.5 - HOUSING_WALL_ALLOWANCE);
+    var shrink = Math.min(1, interiorHalf.x * 2 / Math.max(partSize.x, 1e-6), interiorHalf.y * 2 / Math.max(partSize.y, 1e-6), interiorHalf.z * 2 / Math.max(partSize.z, 1e-6));
+    if (shrink < 1) {
+      part.scale.multiplyScalar(shrink);
+      if (part.userData.baseScale) { part.userData.baseScale.multiplyScalar(shrink); }
+      part.updateMatrixWorld(true);
+      partBox = new THREE.Box3().setFromObject(part);
+      partSize = partBox.getSize(new THREE.Vector3());
+    }
+    var room = interiorHalf.clone().sub(partSize.clone().multiplyScalar(0.5)).max(new THREE.Vector3(0, 0, 0));
+    var target = housingBox.getCenter(new THREE.Vector3()).add(new THREE.Vector3(weights[0] * room.x, weights[1] * room.y, weights[2] * room.z));
+    var delta = target.sub(partBox.getCenter(new THREE.Vector3()));
+    var worldPosition = new THREE.Vector3().setFromMatrixPosition(part.matrixWorld).add(delta);
+    part.position.copy(part.parent ? part.parent.worldToLocal(worldPosition) : worldPosition);
+    part.updateMatrixWorld(true);
+    if (part.userData.baseScale) { part.userData.baseScale = part.scale.clone(); }
+    part.userData.attachedTo = owningPart(housing);
+    return part;
+  }
+
   // Parts that stick out of the housing they are meant to sit in. A part belongs to a see-through housing (chamber,
   // cabinet) when it was attach()ed to one of its anchors or its middle lies inside it. It escapes when its box leaves
   // the housing's box by more than `ratio` of the housing's size on any axis. Pipes, wires and ducts (they route out
@@ -1422,6 +1484,24 @@
       var box = boxes.get(part);
       return !box.isEmpty() && parts.some(function (other) { return other !== part && !boxes.get(other).isEmpty() && box.containsPoint(boxes.get(other).getCenter(new THREE.Vector3())); });
     });
+  }
+
+  // Which parts are moving: a snapshot of every node's local matrix per part, taken twice with time between them.
+  // snapshotMotion(parts) -> [{ kind, key }]; changedParts(before, after) -> kinds whose key differs.
+  function snapshotMotion(parts) {
+    return parts.map(function (part) {
+      var numbers = [];
+      part.traverse(function (node) {
+        node.updateMatrix();
+        node.matrix.elements.forEach(function (value) { numbers.push(Math.round(value * 10000)); });
+      });
+      return { kind: part.userData.kind, key: numbers.join(",") };
+    });
+  }
+  function changedParts(before, after) {
+    var kinds = [];
+    before.forEach(function (entry, index) { if (after[index] && after[index].key !== entry.key) { kinds.push(entry.kind); } });
+    return kinds;
   }
 
   function triangleCount(parts) {
@@ -2143,6 +2223,121 @@
     }
   });
 
+  // An in-line piston engine drawn as a section view: the front half of the block, head and valve cover is carved
+  // away (inside the signed distance field, so it costs no boolean) to show the crankcase, the bores, the pistons on
+  // their connecting rods and the crankshaft. Bolts and fins are merged copies (one draw call each). The crank throws,
+  // pistons, rods and valves are driven by one updater, so neighbouring cylinders are really out of phase.
+  define("engine", {
+    defaultMotion: "spin", anchors: ["block", "head", "crankshaft", "piston", "spark_plug", "valve", "intake", "exhaust"],
+    params: { cylinders: integer(4, 1, 8), bore: number(0.4, 0.25, 0.7), stroke: number(0.8, 0.4, 1.4) },
+    build: function (c, p) {
+      var N = p.cylinders, bore = p.bore, stroke = p.stroke, crankRadius = stroke / 2;
+      var pitch = bore * 2.6, length = N * pitch + 0.7, depth = bore * 3.8;
+      var rodLength = stroke * 1.8, pistonHeight = bore * 1.4;
+      var wall = Math.max(0.2, bore * 0.5);
+      var bottom = -(crankRadius + 0.45), blockTop = rodLength + crankRadius + pistonHeight / 2 + 0.16;
+      var headHeight = 0.5, coverHeight = 0.26, headTop = blockTop + headHeight, coverTop = headTop + coverHeight;
+      var cylinderX = function (index) { return (index - (N - 1) / 2) * pitch; };
+      // A box covering everything in front of the section plane (z > 0): subtracted from every shell.
+      var frontHalf = { shape: "box", at: [0, (bottom + coverTop) / 2, 3], size: [length + 4, coverTop - bottom + 4, 6], round: 0, blend: 0, op: "subtract" };
+
+      var blockShapes = [
+        { shape: "box", at: [0, (bottom + blockTop) / 2, 0], size: [length, blockTop - bottom, depth], round: 0.12, blend: 0 },
+        { shape: "box", at: [0, (bottom + wall + 0.55) / 2, 0], size: [length - 2 * wall, 0.55 - (bottom + wall), depth - 2 * wall], round: 0.08, blend: 0.02, op: "subtract" }
+      ];
+      for (var index = 0; index < N; index++) {
+        blockShapes.push({ shape: "capsule", from: [cylinderX(index), 0.5, 0], to: [cylinderX(index), blockTop + 0.2, 0], radius: bore * 1.04, blend: 0.02, op: "subtract" });
+      }
+      blockShapes.push(frontHalf);
+      var block = sculptGeometry(blockShapes, { cellSize: Math.max(0.15, bore * 0.4) });
+      var blockMesh = new THREE.Mesh(block.geometry, c.main("metal"));
+      blockMesh.userData.engineBlock = true;
+      c.body.add(blockMesh);
+
+      var headShapes = [{ shape: "box", at: [0, blockTop + headHeight / 2, 0], size: [length, headHeight, depth], round: 0.1, blend: 0 }];
+      for (var domeIndex = 0; domeIndex < N; domeIndex++) { headShapes.push({ shape: "sphere", at: [cylinderX(domeIndex), blockTop + 0.02, 0], radius: bore * 0.9, blend: 0.05, op: "subtract" }); }
+      headShapes.push(frontHalf);
+      c.body.add(new THREE.Mesh(sculptGeometry(headShapes, { cellSize: 0.14 }).geometry, c.m("body")));
+      var coverShapes = [{ shape: "box", at: [0, headTop + coverHeight / 2, 0], size: [length - 0.5, coverHeight, depth - 0.5], round: 0.1, blend: 0 }, frontHalf];
+      c.body.add(new THREE.Mesh(sculptGeometry(coverShapes, { cellSize: 0.1 }).geometry, c.m("dark")));
+
+      // Repeated details, merged into one draw call each: head bolts along the back edge, and cooling fins on the right end.
+      var detail = new THREE.Object3D();
+      var boltCount = N + 1, boltMatrices = [];
+      for (var boltIndex = 0; boltIndex < boltCount; boltIndex++) {
+        detail.position.set(-length / 2 + 0.22 + boltIndex * (length - 0.44) / Math.max(1, boltCount - 1), headTop + 0.03, -depth / 2 + 0.16);
+        detail.updateMatrix(); boltMatrices.push(detail.matrix.clone());
+      }
+      c.body.add(mergeCopies(new THREE.CylinderGeometry(0.07, 0.07, 0.1, 6), boltMatrices, c.m("metal")));
+      var finMatrices = [];
+      for (var finIndex = 0; finIndex < 5; finIndex++) {
+        detail.position.set(length / 2 + 0.05, bottom + 0.35 + finIndex * 0.2, -depth * 0.25);
+        detail.updateMatrix(); finMatrices.push(detail.matrix.clone());
+      }
+      c.body.add(mergeCopies(new THREE.BoxGeometry(0.12, 0.07, depth * 0.45), finMatrices, c.m("metal")));
+
+      // Crankshaft: one main journal, and per cylinder a rotating throw (webs, pin, counterweight) and a rod.
+      var journal = cylinderMesh(0.12, 0.12, length - 0.5, c.m("metal"), 20); journal.rotation.z = HALF_PI; c.body.add(journal);
+      var throws = [], rods = [], pistons = [], valvesList = [];
+      var rodGeometry = new THREE.CylinderGeometry(0.05, 0.05, 1, 10);
+      for (var cylinderIndex = 0; cylinderIndex < N; cylinderIndex++) {
+        var x = cylinderX(cylinderIndex);
+        var throwGroup = new THREE.Group(); throwGroup.position.x = x; c.body.add(throwGroup);
+        [-1, 1].forEach(function (side) {
+          throwGroup.add(place(boxMesh(0.07, crankRadius + 0.2, 0.28, c.m("metal")), side * 0.15, crankRadius / 2, 0));
+          throwGroup.add(place(boxMesh(0.07, 0.3, 0.34, c.m("dark")), side * 0.15, -0.28, 0));
+        });
+        var pin = cylinderMesh(0.09, 0.09, 0.3, c.m("accent"), 16); pin.rotation.z = HALF_PI; pin.position.y = crankRadius; throwGroup.add(pin);
+        throws.push(throwGroup);
+        var rod = new THREE.Mesh(rodGeometry, c.m("dark")); c.body.add(rod); rods.push(rod);
+        var piston = new THREE.Group(); piston.position.x = x; c.body.add(piston);
+        piston.add(cylinderMesh(bore * 0.96, bore * 0.96, pistonHeight, c.m("metal"), 28));
+        [0.3, -0.3].forEach(function (offset) {
+          var ring = new THREE.Mesh(new THREE.TorusGeometry(bore * 0.96, 0.02, 8, 28), c.m("dark"));
+          ring.rotation.x = HALF_PI; ring.position.y = pistonHeight * offset; piston.add(ring);
+        });
+        pistons.push(piston);
+        [-1, 1].forEach(function (side) {
+          var valveGroup = new THREE.Group(); valveGroup.position.set(x + side * bore * 0.45, blockTop + 0.04, 0); c.body.add(valveGroup);
+          valveGroup.add(place(cylinderMesh(0.03, 0.03, 0.55, c.m("metal"), 8), 0, 0.27, 0));
+          valveGroup.add(cylinderMesh(bore * 0.32, bore * 0.32, 0.04, c.m("accent"), 16));
+          valvesList.push({ group: valveGroup, restY: blockTop + 0.04, side: side });
+        });
+        // Spark plug through the cover, on the section plane.
+        c.body.add(place(cylinderMesh(0.06, 0.06, coverTop - blockTop + 0.3, c.m("dark"), 10), x, (blockTop + coverTop + 0.3) / 2 - 0.0, 0));
+        c.body.add(place(cylinderMesh(0.09, 0.09, 0.2, c.m("accent"), 12), x, coverTop + 0.32, 0));
+      }
+      var rodDirection = new THREE.Vector3(), pinPoint = new THREE.Vector3(), pistonPoint = new THREE.Vector3();
+      c.updaters.push(function (phase) {
+        var crankAngle = phase * 2;
+        for (var each = 0; each < N; each++) {
+          var angle = crankAngle + (each % 2) * Math.PI;
+          var pinY = crankRadius * Math.cos(angle), pinZ = crankRadius * Math.sin(angle);
+          var pistonY = pinY + Math.sqrt(Math.max(0, rodLength * rodLength - pinZ * pinZ));
+          throws[each].rotation.x = angle;
+          pistons[each].position.y = pistonY;
+          pinPoint.set(cylinderX(each), pinY, pinZ); pistonPoint.set(cylinderX(each), pistonY, 0);
+          rodDirection.subVectors(pistonPoint, pinPoint);
+          var rodSpan = Math.max(rodDirection.length(), 0.01);
+          rods[each].position.copy(pinPoint).add(pistonPoint).multiplyScalar(0.5);
+          rods[each].scale.y = rodSpan;
+          rods[each].quaternion.setFromUnitVectors(yAxis, rodDirection.normalize());
+        }
+        // Valves: the cam turns at half crank speed; the two valves of a cylinder open in turn.
+        valvesList.forEach(function (valve, valveIndex) {
+          var lift = 0.12 * Math.max(0, Math.sin(crankAngle / 2 + (Math.floor(valveIndex / 2) % 2) * Math.PI + (valve.side > 0 ? 0 : Math.PI / 2)));
+          valve.group.position.y = valve.restY - lift;
+        });
+      });
+      c.updaters[0](0);
+      c.spinner(0); // the whole engine must not turn; only the updater above moves its parts
+      c.anchor("block", 0, (bottom + blockTop) / 2, 0); c.anchor("head", 0, blockTop + headHeight / 2, 0); c.anchor("crankshaft", 0, 0, 0);
+      c.anchor("piston", 0, 0, 0, pistons[0]); c.anchor("spark_plug", cylinderX(0), coverTop + 0.32, 0);
+      c.anchor("valve", valvesList[0].group.position.x, blockTop + 0.3, 0);
+      c.anchor("intake", -length / 2, blockTop + headHeight / 2, 0); c.anchor("exhaust", length / 2, blockTop + headHeight / 2, 0);
+    }
+  });
+
   // A machine or appliance body: a hollow, opaque, rounded shell with a wall thickness, opened by the automatic
   // cutaway when parts sit inside it. Glass only when the real object is glass (role: "glass"): the old glass box.
   define("chamber", {
@@ -2341,6 +2536,14 @@
 
   function easeOut(progress) { return 1 - Math.pow(1 - progress, 3); }
 
+  // Parts that move by themselves: let the grow-in finish, then compare two moments 0.4 s apart (headless and tests).
+  function motionParts(world) {
+    world.update(0); world.update(1000);
+    var before = snapshotMotion(world.parts);
+    world.update(1400);
+    return changedParts(before, snapshotMotion(world.parts));
+  }
+
   function createWorld(scene, options) {
     // With deferCuts, auto-opened housings are cut one mesh per frame inside a small time budget (see update).
     var deferCuts = !!(options && options.deferCuts);
@@ -2523,7 +2726,7 @@
     cutaway: cutaway, applyGhost: applyGhost, clearGhost: clearGhost, applyMotion: applyMotion, createFlow: createFlow, flowMedia: FLOW_MEDIA, createWorld: createWorld,
     ownMeshes: ownMeshes, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR,
     fitCamera: fitCamera, projectedBounds: projectedBounds, floatingParts: floatingParts, attach: attach, partBounds: partBounds, triangleCount: triangleCount,
-    frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, fillFraction: fillFraction, escapingParts: escapingParts, glassEnclosures: glassEnclosures, edgeSourceGeometry: edgeSourceGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
+    frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, fillFraction: fillFraction, escapingParts: escapingParts, inside: inside, snapshotMotion: snapshotMotion, changedParts: changedParts, motionParts: motionParts, glassEnclosures: glassEnclosures, edgeSourceGeometry: edgeSourceGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
   };
 })(typeof window !== "undefined" ? window : globalThis);
 
@@ -2650,6 +2853,8 @@
       },
       // attach(part, "ownAnchorName", other.anchor("name")): move part so that anchor lands exactly on the target.
       attach: function (part, ownAnchorName, target) { Parts.attach(part, String(ownAnchorName), target); return part; },
+      // inside(housing, part, [x, y, z]): put the part inside the housing, shrunk to fit, never through a wall.
+      inside: function (housing, part, where) { return Parts.inside(housing, part, where); },
       // World position of a part or an anchor as [x, y, z], so pipes and flows can start and end exactly on a part.
     pos: function (target) {
       if (!target || !target.isObject3D) { throw new Error("pos needs a part or an anchor"); }
@@ -3037,9 +3242,16 @@
     if (world.parts.length) { scheduleFraming(); }
   }
 
+  // The ten slowest frames' own cost split into world update (cuts, motion), flows/tweens, and renderer.render, with
+  // the renderer's geometry/texture/program counts before and after, so a spike can be traced to its cause.
+  var slowFrames = [];
   function frame(nowMilliseconds) {
+    var frameStartedAt = performance.now();
+    var infoBefore = renderer.info.memory.geometries + "/" + renderer.info.memory.textures + "/" + (renderer.info.programs ? renderer.info.programs.length : 0);
     resizeIfNeeded();
+    var cutsPendingBefore = world.pendingCuts();
     world.update(nowMilliseconds);
+    var updateFinishedAt = performance.now();
     built.updateFlows(nowMilliseconds);
     tweens = tweens.filter(function (tween) {
       var progress = Math.min(1, (nowMilliseconds - tween.startTime) / tween.duration);
@@ -3053,8 +3265,16 @@
       if (progress >= 1) { cameraTween = null; }
     }
     controls.update();
+    var renderStartedAt = performance.now();
     renderer.render(scene, camera);
+    var renderFinishedAt = performance.now();
     layoutLabels();
+    var frameMilliseconds = performance.now() - frameStartedAt;
+    if (frameMilliseconds > 12 && (slowFrames.length < 10 || frameMilliseconds > slowFrames[slowFrames.length - 1].totalMs)) {
+      slowFrames.push({ totalMs: Math.round(frameMilliseconds * 10) / 10, updateMs: Math.round((updateFinishedAt - frameStartedAt) * 10) / 10, cutsPendingBefore: cutsPendingBefore, renderMs: Math.round((renderFinishedAt - renderStartedAt) * 10) / 10, layoutMs: Math.round((performance.now() - renderFinishedAt) * 10) / 10, infoBefore: infoBefore, infoAfter: renderer.info.memory.geometries + "/" + renderer.info.memory.textures + "/" + (renderer.info.programs ? renderer.info.programs.length : 0), triangles: renderer.info.render.triangles });
+      slowFrames.sort(function (a, b) { return b.totalMs - a.totalMs; });
+      if (slowFrames.length > 10) { slowFrames.length = 10; }
+    }
     requestAnimationFrame(frame);
   }
   requestAnimationFrame(frame);
@@ -3062,6 +3282,7 @@
   // ---- What the app and the test harness see --------------------------------------------------------
 
   window.__live = {
+    slowFrames: function () { return slowFrames.slice(); },
     feed: feed,
     finish: finish,
     stats: function () {

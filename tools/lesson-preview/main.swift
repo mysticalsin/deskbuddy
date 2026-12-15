@@ -287,6 +287,27 @@ struct JobResult {
         beatPaths.append(url)
         _ = await evaluate(webView, "window.__metrics && window.__metrics.resume(); return 1;")
     }
+    // Motion strip: two snapshots of the finished lesson 0.35 s apart, side by side, so moving parts show as differences.
+    await pause(0.3)
+    let motionFirstURL = outputDirectory.appendingPathComponent("\(job.slug)-motion1.png"), motionSecondURL = outputDirectory.appendingPathComponent("\(job.slug)-motion2.png")
+    _ = await snapshot(webView, to: motionFirstURL)
+    await pause(0.35)
+    _ = await snapshot(webView, to: motionSecondURL)
+    if let firstImage = NSImage(contentsOf: motionFirstURL), let secondImage = NSImage(contentsOf: motionSecondURL) {
+        let stripSize = NSSize(width: firstImage.size.width * 2 + 8, height: firstImage.size.height)
+        let strip = NSImage(size: stripSize)
+        strip.lockFocus()
+        NSColor(white: 0.93, alpha: 1).setFill()
+        NSRect(origin: .zero, size: stripSize).fill()
+        firstImage.draw(in: NSRect(x: 0, y: 0, width: firstImage.size.width, height: firstImage.size.height))
+        secondImage.draw(in: NSRect(x: firstImage.size.width + 8, y: 0, width: secondImage.size.width, height: secondImage.size.height))
+        strip.unlockFocus()
+        if let tiff = strip.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff), let png = bitmap.representation(using: .png, properties: [:]) {
+            try? png.write(to: outputDirectory.appendingPathComponent("\(job.slug)-motion.png"))
+        }
+        try? FileManager.default.removeItem(at: motionFirstURL)
+        try? FileManager.default.removeItem(at: motionSecondURL)
+    }
     // Three seconds of the finished object spinning, for the frame-time statistics.
     await pause(1.0)
     // Self-test of the hidden-page handling: LESSON_PREVIEW_SELFTEST_HIDE_SECONDS=2.5 hides the window for that long.
@@ -313,10 +334,17 @@ struct JobResult {
     if (frameStatistics["count"] as? Int ?? 0) < 60 { print("WARNING: \(job.slug): fewer than 60 frames were delivered (display asleep or window hidden); frame metrics AND objectFitsPanel are not valid (the camera move is frame driven)") }
     let escapingText = await evaluate(webView, "return JSON.stringify(window.__metrics.escaping());")
     let escapingPartNames = (try? JSONSerialization.jsonObject(with: Data(escapingText.utf8))) as? [String] ?? []
+    // Motion: a snapshot of every part's transforms, 0.4 s of real frames later, which parts differ.
+    _ = await evaluate(webView, "window.__motionBefore = window.__metrics.motionSnapshot(); return 'ok';")
+    try? await Task.sleep(nanoseconds: 400_000_000)
+    let motionText = await evaluate(webView, "return JSON.stringify(window.__metrics.motionChanged(window.__motionBefore));")
+    let motionPartNames = (try? JSONSerialization.jsonObject(with: Data(motionText.utf8))) as? [String] ?? []
     let glassText = await evaluate(webView, "return JSON.stringify(window.__metrics.glassEnclosures());")
     let glassEnclosureNames = (try? JSONSerialization.jsonObject(with: Data(glassText.utf8))) as? [String] ?? []
     let sculptText = await evaluate(webView, "return JSON.stringify(window.__metrics.sculptMilliseconds());")
     let sculptMilliseconds = (try? JSONSerialization.jsonObject(with: Data(sculptText.utf8))) as? [Double] ?? []
+    let slowFramesText = await evaluate(webView, "return JSON.stringify(window.__live.slowFrames());")
+    let slowFrameBreakdown = (try? JSONSerialization.jsonObject(with: Data(slowFramesText.utf8))) as? [[String: Any]] ?? []
     // Fill: the larger of the object's projected width and height as a share of the panel's width and height.
     let fillPerBeat: [Double] = fitPerBeat.map { fit in
         let width = ((fit["maxX"] as? Double) ?? 0) - ((fit["minX"] as? Double) ?? 0)
@@ -359,6 +387,7 @@ struct JobResult {
         "visibility": visibility,
         "outlierFrames": outlierFrames,
         "renderCallMs": ["mean": (((renderStatistics["mean"] as? Double) ?? 0) * 100).rounded() / 100, "p95": (((renderStatistics["p95"] as? Double) ?? 0) * 10).rounded() / 10, "max": (((renderStatistics["max"] as? Double) ?? 0) * 10).rounded() / 10],
+        "slowFrameBreakdown": slowFrameBreakdown,
         "slowRenderFrames": renderStatistics["slowFrames"] ?? [],
         "frameHistogram": frameStatistics["histogram"] ?? [:],
         "cutawayMs": cutawayMilliseconds,
@@ -367,6 +396,8 @@ struct JobResult {
         "fitPerBeat": fitPerBeat,
         "fillFraction": fillPerBeat.last ?? 0,
         "fillPerBeat": fillPerBeat,
+        "motionParts": motionPartNames.count,
+        "motionPartNames": motionPartNames,
         "glassEnclosures": glassEnclosureNames.count,
         "glassEnclosureNames": glassEnclosureNames,
         "sculptMs": sculptMilliseconds,
