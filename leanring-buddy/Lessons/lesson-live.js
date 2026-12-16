@@ -3828,7 +3828,7 @@
       },
       diaphragm: function (at) {
         // A thin dome under the lungs; it flattens (moves down) as they fill, on the same beat.
-        var dome = api.sculpt([{ shape: "ellipsoid", at: at([0, -2.4, 0]), radii: [2.9, 0.55, 1.1], name: "muscle" }], { blend: 0.2, role: "body" });
+        var dome = api.sculpt([{ shape: "ellipsoid", at: at([0, -2.25, 0]), radii: [2.5, 0.55, 1.0], name: "muscle" }], { blend: 0.2, role: "body" });
         api.animate(dome, "oscillate", { speed: 0.5 });
         return dome;
       },
