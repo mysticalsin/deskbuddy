@@ -31,13 +31,18 @@ export interface HeadlessReport {
   fitsPanelAtAspects: Record<string, boolean>;
   fillFractionAtAspects: Record<string, number>;
   sceneRadius: number;
+  solidFillAtAspects: Record<string, { limiting: number; other: number; widthFraction: number; heightFraction: number }>;
+  flowSphereMarkers: number;
+  contrast: { ratio: number; lightest: number; darkest: number };
+  labelDots: { text: string; owned: boolean; hitKind: string | null; namedKind: string | null }[];
 }
 
 export function checkProgram(programText: string): HeadlessReport {
   const scene = new THREE.Scene();
   const world = Parts.createWorld(scene); // synchronous cuts: the result is what the deferred cuts converge to
   let beats = 0;
-  const hooks = { say() { beats += 1; }, photo() {}, label() {}, highlight() {}, view() {} };
+  const labelRequests: { object: any; text: string }[] = [];
+  const hooks = { say() { beats += 1; }, photo() {}, label(object: any, text: string) { labelRequests.push({ object, text }); }, highlight() {}, view() {} };
   const built = scope.LessonApi.create({ scene, world, hooks });
   const sandbox = scope.LessonSandbox.create({ api: built.api });
   const scanner = scope.LessonScanner.create();
@@ -55,12 +60,24 @@ export function checkProgram(programText: string): HeadlessReport {
   const box = world.frameBounds();
   const fitsPanelAtAspects: Record<string, boolean> = {};
   const fillFractionAtAspects: Record<string, number> = {};
+  const solidFillAtAspects: HeadlessReport["solidFillAtAspects"] = {};
+  let labelDots: HeadlessReport["labelDots"] = [];
   for (const aspect of [0.7, 1, 1.56, 2.4]) {
     const camera = new THREE.PerspectiveCamera(40, aspect, 0.1, 300);
     const fit = Parts.fitCamera(box, { fov: 40, aspect, direction: new THREE.Vector3(0.25, 0.35, 1) });
     camera.position.copy(fit.position); camera.lookAt(fit.target); camera.updateMatrixWorld(true); camera.updateProjectionMatrix();
     const projected = Parts.projectedBounds(world.parts, camera);
     fillFractionAtAspects[String(aspect)] = Math.round(Parts.fillFraction(world.parts, camera) * 100) / 100;
+    solidFillAtAspects[String(aspect)] = Parts.solidFill(world.parts, camera);
+    if (aspect === 1.56) {
+      const entries = labelRequests.map((request) => {
+        const projected = new THREE.Vector3();
+        request.object.getWorldPosition(projected);
+        projected.project(camera);
+        return { text: request.text, object: request.object, ndcX: projected.x, ndcY: projected.y };
+      });
+      labelDots = Parts.labelDotOwnership(entries, camera, world.parts);
+    }
     fitsPanelAtAspects[String(aspect)] = Math.abs(projected.minX) <= 0.9 && Math.abs(projected.maxX) <= 0.9 && Math.abs(projected.minY) <= 0.9 && Math.abs(projected.maxY) <= 0.9;
   }
   return {
@@ -70,7 +87,7 @@ export function checkProgram(programText: string): HeadlessReport {
     glassEnclosures: Parts.glassEnclosures(world.parts).map((part: any) => part.userData.kind),
     motionParts: Parts.motionParts(world),
     sculptMs: Parts.sculptLog.map((entry: any) => entry.ms),
-    cutaways: Parts.cutawayLog.length, fitsPanelAtAspects, fillFractionAtAspects, sceneRadius: box.getSize(new THREE.Vector3()).length() / 2,
+    cutaways: Parts.cutawayLog.length, fitsPanelAtAspects, fillFractionAtAspects, solidFillAtAspects, flowSphereMarkers: Parts.flowSphereMarkers(scene), contrast: Parts.contrastProbe(world.parts), labelDots, sceneRadius: box.getSize(new THREE.Vector3()).length() / 2,
   };
 }
 

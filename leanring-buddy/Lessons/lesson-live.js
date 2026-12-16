@@ -1349,6 +1349,109 @@
     return Math.max(projected.maxX - projected.minX, projected.maxY - projected.minY) / 2;
   }
 
+  // ---- Design metrics (round 5) --------------------------------------------------------------------
+  // Measured looks, used by the headless report and the WebKit preview, so "does it look like the reference" is a
+  // number and not an opinion. None of this runs in the lesson page itself.
+
+  // Volumes of moving air, fire and plume are not "the object": framing and fill are judged on the solids only, the
+  // way the reference studio frames its engine.
+  var NON_SOLID_KINDS = { airflow: true, jetPlume: true, flame: true };
+  function solidPartsOf(parts) {
+    return parts.filter(function (part) { return !NON_SOLID_KINDS[part.userData.kind]; });
+  }
+
+  // How much of the panel the solids cover: width and height as shares of the panel, and which one limits.
+  function solidFill(parts, camera) {
+    var projected = projectedBounds(solidPartsOf(parts), camera);
+    if (!isFinite(projected.minX)) { return { widthFraction: 0, heightFraction: 0, limiting: 0, other: 0 }; }
+    var widthFraction = (projected.maxX - projected.minX) / 2, heightFraction = (projected.maxY - projected.minY) / 2;
+    return { widthFraction: widthFraction, heightFraction: heightFraction, limiting: Math.max(widthFraction, heightFraction), other: Math.min(widthFraction, heightFraction) };
+  }
+
+  // Opaque sphere markers still riding flows (round 4 and earlier drew every flow as beads). Streaks are instanced.
+  function flowSphereMarkers(root) {
+    var count = 0;
+    root.traverse(function (node) {
+      if (node.userData && node.userData.isFlowMarker && node.isMesh && !node.isInstancedMesh && node.geometry && node.geometry.type === "SphereGeometry") { count += 1; }
+    });
+    return count;
+  }
+
+  // Lightest large material against the darkest material with real surface, as (L1 + 0.05) / (L2 + 0.05) on linear
+  // luminance. "Large" = at least 5% of the scene's surface; "real surface" = at least 2%. Pre-lighting colours, so it
+  // reads the palette and its use, not the render.
+  function contrastProbe(parts) {
+    var entries = [], total = 0;
+    parts.forEach(function (part) {
+      part.updateMatrixWorld(true);
+      ownMeshes(part).forEach(function (mesh) {
+        var material = mesh.material;
+        if (!material || !material.color || material.userData && material.userData.isShader || material.transparent && material.opacity < 0.5) { return; }
+        var size = new THREE.Box3().setFromObject(mesh).getSize(new THREE.Vector3());
+        var area = 2 * (size.x * size.y + size.y * size.z + size.z * size.x);
+        var color = material.color;
+        entries.push({ area: area, luminance: 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b });
+        total += area;
+      });
+    });
+    var lightest = 0, darkest = Infinity;
+    entries.forEach(function (entry) {
+      var share = total > 0 ? entry.area / total : 0;
+      if (share >= 0.05) { lightest = Math.max(lightest, entry.luminance); }
+      if (share >= 0.02) { darkest = Math.min(darkest, entry.luminance); }
+    });
+    if (!isFinite(darkest) || lightest === 0) { return { ratio: 1, lightest: lightest, darkest: isFinite(darkest) ? darkest : 0 }; }
+    return { ratio: Math.max(1, (lightest + 0.05) / (darkest + 0.05)), lightest: lightest, darkest: darkest };
+  }
+
+  // Share of opaque pixels (alpha >= 128) whose luma is below 0.2. Pixels are RGBA bytes as read from a canvas, so
+  // colour is premultiplied and display-encoded; luma is Rec. 709 on the un-premultiplied value.
+  function darkPixelShare(rgbaBytes) {
+    var opaque = 0, dark = 0;
+    for (var offset = 0; offset + 3 < rgbaBytes.length; offset += 4) {
+      var alpha = rgbaBytes[offset + 3];
+      if (alpha < 128) { continue; }
+      opaque += 1;
+      var luma = (0.2126 * rgbaBytes[offset] + 0.7152 * rgbaBytes[offset + 1] + 0.0722 * rgbaBytes[offset + 2]) / alpha;
+      if (luma < 0.2) { dark += 1; }
+    }
+    return opaque ? dark / opaque : 0;
+  }
+
+  // For each label ({text, object, ndcX, ndcY}): what the camera ray through the dot hits first, and whether that is
+  // the part the label names. Glass, ghosted and shader volumes do not block the ray (you see through them).
+  var labelRaycaster = null;
+  function owningPart(node) {
+    for (var current = node; current; current = current.parent) { if (current.userData && current.userData.kind) { return current; } }
+    return null;
+  }
+  function labelDotOwnership(entries, camera, parts) {
+    labelRaycaster = labelRaycaster || new THREE.Raycaster();
+    var blockers = [];
+    parts.forEach(function (part) {
+      part.updateMatrixWorld(true);
+      ownMeshes(part).forEach(function (mesh) {
+        var material = mesh.material;
+        if (material && (material.isShaderMaterial || material.transparent && material.opacity < 0.5)) { return; }
+        blockers.push(mesh);
+      });
+    });
+    camera.updateMatrixWorld(true);
+    return entries.map(function (entry) {
+      labelRaycaster.setFromCamera({ x: entry.ndcX, y: entry.ndcY }, camera);
+      var namedPart = owningPart(entry.object);
+      // A label on a volume of air, fire or plume sits on it when the ray passes through that volume.
+      if (namedPart && NON_SOLID_KINDS[namedPart.userData.kind]) {
+        namedPart.updateMatrixWorld(true);
+        var throughVolume = labelRaycaster.intersectObjects(ownMeshes(namedPart), false).length > 0;
+        return { text: entry.text, owned: throughVolume, hitKind: throughVolume ? namedPart.userData.kind : null, namedKind: namedPart.userData.kind };
+      }
+      var hit = labelRaycaster.intersectObjects(blockers, false)[0];
+      var hitPart = hit ? owningPart(hit.object) : null;
+      return { text: entry.text, owned: !!hitPart && hitPart === namedPart, hitKind: hitPart ? hitPart.userData.kind : null, namedKind: namedPart ? namedPart.userData.kind : null };
+    });
+  }
+
   // Normalized (-1..1) screen box of every mesh of the given parts, as the camera sees them now.
   function projectedBounds(parts, camera) {
     camera.updateMatrixWorld(true);
@@ -1598,6 +1701,7 @@
     var particles = [];
     for (var index = 0; index < particleCount; index += 1) {
       var particle = new THREE.Mesh(sharedGeometry, material);
+      particle.userData.isFlowMarker = true;
       group.add(particle);
       particles.push(particle);
     }
@@ -3169,7 +3273,7 @@
     cutaway: cutaway, applyGhost: applyGhost, clearGhost: clearGhost, applyMotion: applyMotion, createFlow: createFlow, flowMedia: FLOW_MEDIA, createWorld: createWorld,
     ownMeshes: ownMeshes, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR,
     fitCamera: fitCamera, projectedBounds: projectedBounds, floatingParts: floatingParts, attach: attach, partBounds: partBounds, triangleCount: triangleCount,
-    frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, fillFraction: fillFraction, escapingParts: escapingParts, inside: inside, snapshotMotion: snapshotMotion, changedParts: changedParts, motionParts: motionParts, glassEnclosures: glassEnclosures, edgeSourceGeometry: edgeSourceGeometry, openShell: openShell, airfoilBladeGeometry: airfoilBladeGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
+    frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, fillFraction: fillFraction, solidFill: solidFill, solidPartsOf: solidPartsOf, flowSphereMarkers: flowSphereMarkers, contrastProbe: contrastProbe, darkPixelShare: darkPixelShare, labelDotOwnership: labelDotOwnership, escapingParts: escapingParts, inside: inside, snapshotMotion: snapshotMotion, changedParts: changedParts, motionParts: motionParts, glassEnclosures: glassEnclosures, edgeSourceGeometry: edgeSourceGeometry, openShell: openShell, airfoilBladeGeometry: airfoilBladeGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
   };
 })(typeof window !== "undefined" ? window : globalThis);
 
@@ -3756,6 +3860,29 @@
     },
     partCount: function () { return world.parts.length; },
     labelCount: function () { return labels.length; },
+    // For the harness: for every label showing now, whether the camera ray through its dot hits the part it names.
+    labelOwnership: function () {
+      var entries = [];
+      labels.forEach(function (label) {
+        var anchor = projectToScreen(label.object);
+        var width = canvas.clientWidth || window.innerWidth, height = canvas.clientHeight || window.innerHeight;
+        if (!anchor.inFront || anchor.x < 0 || anchor.x > width || anchor.y < 0 || anchor.y > height) { return; }
+        entries.push({ text: label.chip.textContent, object: label.object, ndcX: (anchor.x / width) * 2 - 1, ndcY: 1 - (anchor.y / height) * 2 });
+      });
+      return Parts.labelDotOwnership(entries, camera, world.parts);
+    },
+    // For the harness: the dark-pixel share of what the canvas shows right now (rendered and read in the same task, so
+    // the drawing buffer is still valid).
+    darkPixelShare: function () {
+      renderer.render(scene, camera);
+      var gl = renderer.getContext(), pixelWidth = gl.drawingBufferWidth, pixelHeight = gl.drawingBufferHeight;
+      var bytes = new Uint8Array(pixelWidth * pixelHeight * 4);
+      gl.readPixels(0, 0, pixelWidth, pixelHeight, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+      return Parts.darkPixelShare(bytes);
+    },
+    contrastProbe: function () { return Parts.contrastProbe(world.parts); },
+    solidFill: function () { return Parts.solidFill(world.parts, camera); },
+    flowSphereMarkers: function () { return Parts.flowSphereMarkers(scene); },
     // For tests and the harness: where a label's anchor is on screen right now.
     screenPositionOfLabel: function (index) { return labels[index] ? projectToScreen(labels[index].object) : null; }
   };

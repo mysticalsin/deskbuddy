@@ -251,6 +251,7 @@ struct JobResult {
     var floatingPerBeat: [Int] = []
     var finalFloatingNames: [String] = []
     var fitSamples: [[String: Any]] = []
+    var designPerBeat: [[String: Any]] = []
     for beatIndex in 0..<log.beatCount {
         controller.seekStep(beatIndex)
         if options.pacedSeconds > 0 {
@@ -279,6 +280,8 @@ struct JobResult {
         let fitText = await evaluate(webView, "return JSON.stringify(window.__metrics.fit());")
         let fit = (try? JSONSerialization.jsonObject(with: Data(fitText.utf8))) as? [String: Any] ?? [:]
         fitPerBeat.append(fit)
+        let designText = await evaluate(webView, "return JSON.stringify(window.__metrics.design());")
+        designPerBeat.append((try? JSONSerialization.jsonObject(with: Data(designText.utf8))) as? [String: Any] ?? [:])
         let floatingText = await evaluate(webView, "return JSON.stringify(window.__metrics.floating());")
         finalFloatingNames = (try? JSONSerialization.jsonObject(with: Data(floatingText.utf8))) as? [String] ?? []
         floatingPerBeat.append(finalFloatingNames.count)
@@ -351,6 +354,14 @@ struct JobResult {
         let height = ((fit["maxY"] as? Double) ?? 0) - ((fit["minY"] as? Double) ?? 0)
         return (max(width, height) / 2 * 1000).rounded() / 1000
     }
+    // Round 5 measures per beat (solid fill on both axes, dark-pixel share, label dots on their own part).
+    let solidFillPerBeat: [[String: Double]] = designPerBeat.map { design in
+        let solid = design["solidFill"] as? [String: Any] ?? [:]
+        return ["limiting": (((solid["limiting"] as? Double) ?? 0) * 1000).rounded() / 1000, "other": (((solid["other"] as? Double) ?? 0) * 1000).rounded() / 1000]
+    }
+    let lastDesign = designPerBeat.last ?? [:]
+    let labelDotsOnLastBeat = lastDesign["labelDots"] as? [[String: Any]] ?? []
+    let labelDotsOffTheirPart = designPerBeat.flatMap { ($0["labelDots"] as? [[String: Any]] ?? []).filter { ($0["owned"] as? Bool) != true } }.map { "\($0["text"] ?? "?") -> \($0["hitKind"] ?? "nothing")" }
     let objectFitsPanel = !fitPerBeat.isEmpty && fitPerBeat.allSatisfy { ($0["fits"] as? Bool) == true }
 
     let statsText = await evaluate(webView, "return JSON.stringify(window.__live.stats());")
@@ -396,6 +407,13 @@ struct JobResult {
         "fitPerBeat": fitPerBeat,
         "fillFraction": fillPerBeat.last ?? 0,
         "fillPerBeat": fillPerBeat,
+        "solidFillPerBeat": solidFillPerBeat,
+        "flowSphereMarkers": lastDesign["flowSphereMarkers"] ?? -1,
+        "contrast": lastDesign["contrast"] ?? [:],
+        "darkPixelShare": lastDesign["darkPixelShare"] ?? -1,
+        "darkPixelSharePerBeat": designPerBeat.map { $0["darkPixelShare"] ?? -1 },
+        "labelDotsOnLastBeat": labelDotsOnLastBeat.count,
+        "labelDotsOffTheirPart": labelDotsOffTheirPart,
         "motionParts": motionPartNames.count,
         "motionPartNames": motionPartNames,
         "glassEnclosures": glassEnclosureNames.count,

@@ -199,6 +199,13 @@
       });
       return floating;
     },
+    // Round 5 design measures, taken from the page itself (see LessonParts.solidFill and friends): solid fill on both
+    // axes, opaque sphere flow markers, palette contrast, the dark-pixel share of the canvas, and whether each label
+    // dot sits on the part it names.
+    design: function () {
+      var live = window.__live;
+      return { solidFill: live.solidFill(), flowSphereMarkers: live.flowSphereMarkers(), contrast: live.contrastProbe(), darkPixelShare: live.darkPixelShare(), labelDots: live.labelOwnership() };
+    },
     triangles: function () {
       var total = 0;
       parts().forEach(function (part) { meshesOf(part).forEach(function (mesh) { total += (mesh.geometry.index ? mesh.geometry.index.count : mesh.geometry.attributes.position.count) / 3; }); });

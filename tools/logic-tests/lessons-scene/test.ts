@@ -1574,3 +1574,97 @@ describe("attach accepts a plain point as the target (what pos() returns)", () =
     expect(() => LessonParts.attach(gear, "center", ["a", 2, 3])).toThrow();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Round 5 design metrics: measured looks, not opinions
+// ---------------------------------------------------------------------------
+
+describe("design metrics", () => {
+  function lookingAt(target: [number, number, number], from: [number, number, number], aspect = 1.56) {
+    const camera = new THREE.PerspectiveCamera(40, aspect, 0.1, 300);
+    camera.position.set(...from);
+    camera.lookAt(new THREE.Vector3(...target));
+    camera.updateMatrixWorld(true);
+    camera.updateProjectionMatrix();
+    return camera;
+  }
+  function paintPart(part: any, hex: number) {
+    part.traverse((node: any) => { if (node.isMesh) { node.material = node.material.clone(); node.material.color.setHex(hex); } });
+  }
+
+  test("solidFill measures solids only: airflow and plumes do not count, limiting axis is the larger one", () => {
+    const body = LessonParts.primitive("box", [2, 1, 1], null);
+    const air = LessonParts.build("airflow", { length: 12, radius: 1 }, null);
+    air.position.set(6, 0, 0);
+    const camera = lookingAt([0, 0, 0], [0, 0, 8]);
+    const solidOnly = LessonParts.solidFill([body, air], camera);
+    const everything = LessonParts.fillFraction([body, air], camera);
+    expect(solidOnly.limiting).toBeCloseTo(LessonParts.fillFraction([body], camera), 5);
+    expect(everything).toBeGreaterThan(solidOnly.limiting * 2);
+    expect(solidOnly.limiting).toBeGreaterThanOrEqual(solidOnly.other);
+    expect(solidOnly.widthFraction).toBeGreaterThan(solidOnly.heightFraction); // a 2 x 1 box seen face on
+  });
+
+  test("flowSphereMarkers counts opaque sphere markers on flows", () => {
+    const scene = new THREE.Scene();
+    const world = LessonParts.createWorld(scene);
+    const built = scope.LessonApi.create({ scene, world, hooks: { say() {}, photo() {}, label() {}, highlight() {}, view() {} } });
+    expect(LessonParts.flowSphereMarkers(scene)).toBe(0);
+    built.api.flow([[0, 0, 0], [3, 0, 0]], "liquid");
+    expect(LessonParts.flowSphereMarkers(scene)).toBeGreaterThanOrEqual(6);
+  });
+
+  test("contrastProbe is the ratio of the lightest large material to the darkest one with real surface", () => {
+    const shell = LessonParts.primitive("box", [3, 2, 2], null); paintPart(shell, 0xe6e4dc);
+    const shaft = LessonParts.primitive("box", [3, 0.8, 0.8], null); paintPart(shaft, 0x4b4e54);
+    shaft.position.set(0, 0, 3);
+    const contrasted = LessonParts.contrastProbe([shell, shaft]);
+    expect(contrasted.ratio).toBeGreaterThan(5);
+    expect(contrasted.ratio).toBeLessThan(12);
+    const flatShell = LessonParts.primitive("box", [3, 2, 2], null); paintPart(flatShell, 0xd8d6ce);
+    const flatSecond = LessonParts.primitive("box", [3, 2, 2], null); paintPart(flatSecond, 0xc4c2b8);
+    expect(LessonParts.contrastProbe([flatShell, flatSecond]).ratio).toBeLessThan(1.5);
+  });
+
+  test("darkPixelShare is the share of opaque pixels with luminance below 0.2", () => {
+    // 8 pixels: 4 dark opaque, 2 light opaque, 2 transparent. Premultiplied RGBA as read back from a canvas.
+    const pixels = new Uint8Array([
+      20, 20, 20, 255, 30, 30, 30, 255, 40, 40, 40, 255, 10, 10, 10, 255,
+      230, 230, 230, 255, 200, 200, 200, 255, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    expect(LessonParts.darkPixelShare(pixels)).toBeCloseTo(4 / 6, 5);
+    expect(LessonParts.darkPixelShare(new Uint8Array([0, 0, 0, 0]))).toBe(0);
+  });
+
+  test("labelDotOwnership: the dot must land on the part the label names, not on something in front of it", () => {
+    const front = LessonParts.primitive("box", [2, 2, 2], null); front.position.set(0, 0, 3);
+    const behind = LessonParts.primitive("box", [2, 2, 2], null); behind.position.set(0, 0, -3);
+    const camera = lookingAt([0, 0, 0], [0, 0, 12]);
+    const entries = [
+      { text: "front", object: front, ndcX: 0, ndcY: 0 },
+      { text: "behind (hidden by front)", object: behind, ndcX: 0, ndcY: 0 },
+      { text: "empty space", object: behind, ndcX: 0.95, ndcY: 0.9 },
+    ];
+    const result = LessonParts.labelDotOwnership(entries, camera, [front, behind]);
+    expect(result.map((entry: any) => entry.owned)).toEqual([true, false, false]);
+    expect(result[1].hitKind).toBe("primitive:box");
+    expect(result[2].hitKind).toBe(null);
+  });
+
+  test("labelDotOwnership: a label on a volume of air counts when the ray passes through the volume", () => {
+    const air = LessonParts.build("airflow", { length: 4, radius: 1 }, null);
+    const camera = lookingAt([0, 0, 0], [0, 0, 12]);
+    const through = LessonParts.labelDotOwnership([{ text: "air", object: air, ndcX: 0, ndcY: 0 }], camera, [air])[0];
+    expect(through.owned).toBe(true);
+    const missing = LessonParts.labelDotOwnership([{ text: "air", object: air, ndcX: 0.9, ndcY: 0.9 }], camera, [air])[0];
+    expect(missing.owned).toBe(false);
+  });
+
+  test("headless report carries the new measures", () => {
+    const report = checkProgram(readFileSync(join(import.meta.dir, "../../lesson-preview/fixtures/jetengine.js"), "utf8"));
+    expect(report.solidFillAtAspects["1.56"].limiting).toBeGreaterThan(0.3);
+    expect(typeof report.flowSphereMarkers).toBe("number");
+    expect(report.contrast.ratio).toBeGreaterThan(1);
+    expect(Array.isArray(report.labelDots)).toBe(true);
+  });
+});
