@@ -3550,6 +3550,10 @@
   renderer.toneMappingExposure = 1.06;
   // Soft shadows from the key light, as in the reference. The shadow map is drawn only when something changed (a part
   // arrived, a cut finished, framing moved) and on every second frame while parts move: see refreshShadows.
+  // A shader that fails to compile must show up as a page error (it otherwise just draws nothing).
+  renderer.debug.onShaderError = function (context, program, vertexShader, fragmentShader) {
+    postToApp({ type: "error", message: "shader compile failed: " + String(context.getProgramInfoLog(program) || "").slice(0, 300) + " " + String(context.getShaderInfoLog(fragmentShader) || "").slice(0, 300) });
+  };
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.shadowMap.autoUpdate = false;
@@ -3588,23 +3592,31 @@
   var fillLight = new THREE.DirectionalLight(0xdce8ff, 0.75); fillLight.position.set(-9, 5.5, 6); scene.add(fillLight);
   var rimLight = new THREE.DirectionalLight(0xfff2e2, 0.52); rimLight.position.set(-4, 7.5, -10.5); scene.add(rimLight);
 
-  // A soft contact shadow under the object, drawn from a gradient made in code. It sits on the lowest
-  // point of the parts and is resized whenever the framing changes.
-  var shadowTexture = (function () {
-    var shadowCanvas = document.createElement("canvas");
-    shadowCanvas.width = shadowCanvas.height = 256;
-    var context = shadowCanvas.getContext("2d");
-    var gradient = context.createRadialGradient(128, 128, 0, 128, 128, 128);
-    // Many eased stops, so the edge fades smoothly instead of stepping.
-    for (var stop = 0; stop <= 10; stop += 1) { var fraction = stop / 10; gradient.addColorStop(fraction, "rgba(0,0,0," + (0.2 * Math.pow(1 - fraction, 2.2)).toFixed(4) + ")"); }
-    context.fillStyle = gradient; context.fillRect(0, 0, 256, 256);
-    return new THREE.CanvasTexture(shadowCanvas);
-  })();
-  var contactShadow = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: shadowTexture, transparent: true, depthWrite: false }));
-  contactShadow.rotation.x = -Math.PI / 2;
-  contactShadow.renderOrder = -1;
-  contactShadow.visible = false;
-  scene.add(contactShadow);
+  // The base mount, as in the reference studio: a transparent catcher that shows the key light's cast shadow, and a soft
+  // contact shadow shader under it (alpha exp(-3.8 r^2) fading to nothing at the rim, so it has no edge). Both sit a
+  // little below the lowest solid, so the object floats just above its own shadow. Placed by placeBaseMount.
+  var BASE_CONTACT_VERTEX = "varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }";
+  var BASE_CONTACT_FRAGMENT = "uniform vec3 uColor; uniform float uOpacity; varying vec2 vUv;" +
+    "void main() { float r = length((vUv - 0.5) * 2.0); float alpha = uOpacity * exp(-r * r * 3.8) * (1.0 - smoothstep(0.15, 1.0, r)); gl_FragColor = vec4(uColor, alpha); }";
+  var baseMount = new THREE.Group();
+  var baseShadowCatcher = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShadowMaterial({ color: 0x1a1c20, opacity: 0.1, transparent: true, depthWrite: false }));
+  // The catcher fades out toward its rim, so a long cast shadow never ends in a hard edge or slab at the panel's side.
+  baseShadowCatcher.material.onBeforeCompile = function (shader) {
+    shader.vertexShader = shader.vertexShader.replace("void main() {", "varying vec2 vCatcherUv;\nvoid main() {\n  vCatcherUv = uv;");
+    shader.fragmentShader = shader.fragmentShader.replace("void main() {", "varying vec2 vCatcherUv;\nvoid main() {")
+      .replace("gl_FragColor = vec4( color, opacity * ( 1.0 - getShadowMask() ) );", "float catcherRadius = length((vCatcherUv - 0.5) * 2.0);\n  gl_FragColor = vec4( color, opacity * ( 1.0 - getShadowMask() ) * (1.0 - smoothstep(0.0, 0.42, catcherRadius)) );");
+  };
+  baseShadowCatcher.rotation.x = -Math.PI / 2; baseShadowCatcher.receiveShadow = true; baseShadowCatcher.renderOrder = -2;
+  var baseContactShadow = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShaderMaterial({
+    uniforms: { uColor: { value: new THREE.Color(0x181a1f) }, uOpacity: { value: 0.2 } },
+    vertexShader: BASE_CONTACT_VERTEX, fragmentShader: BASE_CONTACT_FRAGMENT, transparent: true, depthWrite: false
+  }));
+  baseContactShadow.rotation.x = -Math.PI / 2; baseContactShadow.position.y = 0.001; baseContactShadow.renderOrder = -1;
+  baseMount.add(baseShadowCatcher); baseMount.add(baseContactShadow);
+  baseMount.visible = false;
+  baseMount.userData.isStudioFloor = true;
+  scene.add(baseMount);
+  var baseGroundY = 0;
 
   // Compile every shader the lesson can need now, while nothing is on screen, so no part's first
   // appearance stalls a frame.
@@ -3760,6 +3772,20 @@
   // The key light sits the same way round the object whatever its size, and its shadow box hugs the object so the
   // 1024 px map is spent on the object, not on empty space around it.
   var shadowsNeedRefresh = true;
+
+  // The base sits 0.4 below the lowest solid (for an object 3.2 in radius, scaled with the object), and is 1.1 times its
+  // footprint; the catcher is far wider so the cast shadow ends inside it, never at its edge.
+  function placeBaseMount(framePoints, center, radius) {
+    var box = new THREE.Box3().setFromPoints(framePoints), size = box.getSize(new THREE.Vector3());
+    baseGroundY = box.min.y - 0.4 * (radius / 3.2);
+    var footprintWidth = Math.max(size.x * 1.1, 0.8), footprintDepth = Math.max(size.z * 1.1, footprintWidth * 0.5);
+    baseMount.position.set(center.x, baseGroundY, center.z);
+    baseContactShadow.scale.set(footprintWidth, footprintDepth, 1);
+    var catcherSize = Math.max(footprintWidth, footprintDepth) + radius * 5;
+    baseShadowCatcher.scale.set(catcherSize, catcherSize, 1);
+    baseMount.visible = true;
+  }
+
   function placeKeyLight(framePoints) {
     if (!framePoints.length) { return; }
     var center = new THREE.Box3().setFromPoints(framePoints).getCenter(new THREE.Vector3());
@@ -3771,7 +3797,10 @@
     keyLight.target.updateMatrixWorld(true);
     var shadowCamera = keyLight.shadow.camera, reach = radius * 1.4;
     shadowCamera.left = -reach; shadowCamera.right = reach; shadowCamera.top = reach; shadowCamera.bottom = -reach;
-    shadowCamera.near = Math.max(distance - reach * 1.2, 0.1); shadowCamera.far = distance + reach * 1.2;
+    placeBaseMount(framePoints, center, radius);
+    // The far plane must reach the ground the shadow falls on.
+    var reachToGround = (center.y - baseGroundY + radius) / KEY_LIGHT_DIRECTION.y;
+    shadowCamera.near = Math.max(distance - reach * 1.2, 0.1); shadowCamera.far = distance + Math.max(reach * 1.2, reachToGround);
     shadowCamera.updateProjectionMatrix();
     // The reference uses a 0.02 normal bias on an object about 3.2 in radius.
     keyLight.shadow.normalBias = 0.02 * radius / 3.2;
@@ -3813,18 +3842,6 @@
     var fit = Parts.fitOrthographic(framePoints, { aspect: (camera.right - camera.left) / (camera.top - camera.bottom), direction: direction, fill: 0.8 });
     placeKeyLight(framePoints);
     moveCamera(fit.position, fit.target, fit.zoom);
-    placeContactShadow();
-  }
-
-  // The shadow lies on the lowest point the parts rest at, a little wider than the object's footprint.
-  function placeContactShadow() {
-    var box = world.bounds();
-    if (box.isEmpty()) { return; }
-    var size = box.getSize(new THREE.Vector3());
-    var diameter = Math.max(Math.max(size.x, size.z) * 0.9, 1);
-    contactShadow.scale.set(diameter, Math.min(diameter * 0.6, Math.max(size.z * 1.3, 1.2)), 1);
-    contactShadow.position.set((box.min.x + box.max.x) / 2, box.min.y - 0.02, (box.min.z + box.max.z) / 2);
-    contactShadow.visible = true;
   }
 
   function scheduleFraming() {
@@ -4044,6 +4061,30 @@
       var bytes = new Uint8Array(pixelWidth * pixelHeight * 4);
       gl.readPixels(0, 0, pixelWidth, pixelHeight, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
       return Parts.darkPixelShare(bytes);
+    },
+    // For the harness: draw only the base mount (everything else hidden) and read its alpha: the value at the middle of
+    // the base, and the biggest jump between neighbouring pixels along rows and columns (0..255 levels).
+    baseMountProbe: function () {
+      var hidden = [];
+      scene.children.forEach(function (node) { if (node.visible && !node.isLight && !(node.userData && node.userData.isStudioFloor)) { node.visible = false; hidden.push(node); } });
+      renderer.shadowMap.needsUpdate = true; // the map is redrawn without the parts, so the catcher shows no cast shadow
+      renderer.render(scene, camera);
+      var gl = renderer.getContext(), pixelWidth = gl.drawingBufferWidth, pixelHeight = gl.drawingBufferHeight;
+      var bytes = new Uint8Array(pixelWidth * pixelHeight * 4);
+      gl.readPixels(0, 0, pixelWidth, pixelHeight, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+      hidden.forEach(function (node) { node.visible = true; });
+      renderer.shadowMap.needsUpdate = true;
+      var centre = baseMount.position.clone().project(camera);
+      var centreX = Math.round((centre.x * 0.5 + 0.5) * (pixelWidth - 1)), centreY = Math.round((centre.y * 0.5 + 0.5) * (pixelHeight - 1));
+      var centreAlpha = bytes[(centreY * pixelWidth + centreX) * 4 + 3] / 255, maxStep = 0, maxStepAt = [0, 0, 0, 0];
+      for (var row = 0; row < pixelHeight; row += 1) {
+        for (var column = 0; column < pixelWidth; column += 1) {
+          var here = bytes[(row * pixelWidth + column) * 4 + 3];
+          if (column + 1 < pixelWidth) { var stepRight = Math.abs(here - bytes[(row * pixelWidth + column + 1) * 4 + 3]); if (stepRight > maxStep) { maxStep = stepRight; maxStepAt = [column, row, here, bytes[(row * pixelWidth + column + 1) * 4 + 3]]; } }
+          if (row + 1 < pixelHeight) { var stepDown = Math.abs(here - bytes[((row + 1) * pixelWidth + column) * 4 + 3]); if (stepDown > maxStep) { maxStep = stepDown; maxStepAt = [column, row, here, bytes[((row + 1) * pixelWidth + column) * 4 + 3]]; } }
+        }
+      }
+      return { centreAlpha: centreAlpha, maxStepLevels: maxStep, maxStepAt: maxStepAt };
     },
     // For the harness (call it last: it recompiles shaders): the share of opaque pixels that the key light's shadows darken
     // by at least 15%, found by drawing the canvas with and without them. Also the darkest ratio seen.

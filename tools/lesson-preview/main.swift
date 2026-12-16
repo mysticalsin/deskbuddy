@@ -347,6 +347,8 @@ struct JobResult {
     let sculptText = await evaluate(webView, "return JSON.stringify(window.__metrics.sculptMilliseconds());")
     let sculptMilliseconds = (try? JSONSerialization.jsonObject(with: Data(sculptText.utf8))) as? [Double] ?? []
     // Last, because it recompiles shaders: how much of the object the key light's shadows darken by 15% or more.
+    let baseMountText = await evaluate(webView, "return JSON.stringify(window.__live.baseMountProbe());")
+    let baseMountProbe = (try? JSONSerialization.jsonObject(with: Data(baseMountText.utf8))) as? [String: Any] ?? [:]
     let shadowProbeText = await evaluate(webView, "return JSON.stringify(window.__live.shadowProbe());")
     let shadowProbe = (try? JSONSerialization.jsonObject(with: Data(shadowProbeText.utf8))) as? [String: Any] ?? [:]
     let slowFramesText = await evaluate(webView, "return JSON.stringify(window.__live.slowFrames());")
@@ -414,6 +416,7 @@ struct JobResult {
         "flowSphereMarkers": lastDesign["flowSphereMarkers"] ?? -1,
         "contrast": lastDesign["contrast"] ?? [:],
         "shadowProbe": shadowProbe,
+        "baseMount": baseMountProbe,
         "darkPixelShare": lastDesign["darkPixelShare"] ?? -1,
         "darkPixelSharePerBeat": designPerBeat.map { $0["darkPixelShare"] ?? -1 },
         "labelDotsOnLastBeat": labelDotsOnLastBeat.count,
