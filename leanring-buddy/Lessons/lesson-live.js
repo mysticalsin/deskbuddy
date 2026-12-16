@@ -4692,7 +4692,7 @@
         // The tail cone: a long ogive (rounded shoulder, slim tip) rather than a plain cone, with a rolled metal lip on the nozzle.
         api.lathe([[0.3, -0.55], [0.295, -0.4], [0.27, -0.15], [0.21, 0.15], [0.12, 0.4], [0.05, 0.54], [0.0, 0.6]], { role: "dark", segments: 28, rot: [0, 0, -Math.PI / 2], at: at([2.45, 0, 0]) });
         api.torus(0.5, 0.03, { role: "metal", rot: [0, Math.PI / 2, 0], at: at([2.97, 0, 0]) });
-        return api.jetPlume({ axis: "x", length: 2.8, radius: 0.5, at: at([3.5, 0, 0]) });
+        return api.jetPlume({ axis: "x", length: 3.4, radius: 0.52, at: at([3.78, 0, 0]) });
       }
     });
     api.turbofan = function (options) { return startRecipe("turbofan", options); };
