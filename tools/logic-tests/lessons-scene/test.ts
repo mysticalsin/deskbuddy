@@ -273,7 +273,7 @@ describe("parts library", () => {
   });
 
   test("the palette is the small locked set of roles", () => {
-    expect([...LessonParts.roles].sort()).toEqual(["accent", "body", "cold", "cut", "dark", "fluid", "glass", "hot", "metal", "organic", "shell"]);
+    expect([...LessonParts.roles].sort()).toEqual(["accent", "artery", "body", "cold", "cut", "dark", "fluid", "glass", "hot", "metal", "organic", "shell", "tissue", "vein"]);
   });
 
   for (const kindName of requiredHelpers) {
@@ -1878,5 +1878,57 @@ describe("flow streaks and plume sparks", () => {
     expect(sparks[0].count).toBe(44);
     expect(sparks[0].material.opacity).toBeCloseTo(0.68, 2);
     plume.userData.applyPhase ? plume.userData.applyPhase(1) : null;
+  });
+});
+
+describe("sculpt finish (round 5 item 7)", () => {
+  function edgeSegmentCount(root: any) {
+    let segments = 0;
+    root.traverse((node: any) => { if (node.isLineSegments && node.userData.isEdges) segments += node.geometry.attributes.position.count / 2; });
+    return segments;
+  }
+  const organShape = [{ shape: "ellipsoid", at: [0, 0, 0], radii: [1.2, 1.8, 0.9] }];
+
+  test("a sculpted mesh has no contour lines: its surface is smooth, lines on it read as wireframe noise", () => {
+    expect(edgeSegmentCount(LessonParts.sculpt(organShape, {}, "organic"))).toBe(0);
+    // a hard-edged primitive keeps its lines
+    expect(edgeSegmentCount(LessonParts.primitive("box", [1, 1, 1], null))).toBeGreaterThan(0);
+  });
+
+  test("a cut sculpt still has no contour lines, and its cap is a darker tissue colour than the skin", () => {
+    const part = LessonParts.sculpt(organShape, {}, "organic");
+    part.updateMatrixWorld(true);
+    LessonParts.cutaway(part, { wedge: true });
+    expect(edgeSegmentCount(part)).toBe(0);
+    let capColor = -1, skinColor = -1;
+    part.traverse((node: any) => {
+      if (!node.isMesh) return;
+      [].concat(node.material).forEach((material: any) => {
+        if (material.userData && material.userData.isCap) capColor = material.color.getHex();
+        else skinColor = material.color.getHex();
+      });
+    });
+    const luma = (hex: number) => ((hex >> 16) & 255) * 0.2126 + ((hex >> 8) & 255) * 0.7152 + (hex & 255) * 0.0722;
+    expect(capColor).toBeGreaterThanOrEqual(0);
+    expect(luma(capColor)).toBeLessThan(luma(skinColor) * 0.85);
+  });
+
+  test("a non-organic sculpt (a bone) keeps the neutral cut colour", () => {
+    const part = LessonParts.sculpt(organShape, {}, "shell");
+    part.updateMatrixWorld(true);
+    LessonParts.cutaway(part, { wedge: true });
+    let capRole = "";
+    part.traverse((node: any) => { if (node.isMesh) [].concat(node.material).forEach((material: any) => { if (material.userData && material.userData.isCap) capRole = material.userData.role; }); });
+    expect(capRole).toBe("cut");
+  });
+
+  test("artery and vein are palette roles with the reference's red and blue", () => {
+    expect(LessonParts.roles).toContain("artery");
+    expect(LessonParts.roles).toContain("vein");
+    const artery = LessonParts.primitive("sphere", [0.5], "artery"), vein = LessonParts.primitive("sphere", [0.5], "vein");
+    const colorOf = (part: any) => { let hex = -1; part.traverse((node: any) => { if (node.isMesh && hex < 0) hex = node.material.color.getHex(); }); return hex; };
+    expect(colorOf(artery)).toBe(0xef4444);
+    expect(colorOf(vein)).toBe(0x2563eb);
+    expect(LessonParts.isPaletteMaterial(artery.userData.mesh.material)).toBe(true);
   });
 });

@@ -364,7 +364,11 @@
     accent: { color: 0xd69624, roughness: 0.5, metalness: 0.3 },
     organic: { color: 0xd8665c, roughness: 0.62, metalness: 0.02 },
     glass: { color: 0xdce8ff, roughness: 0.08, metalness: 0.0, opacity: 0.22, transparent: true, depthWrite: false },
-    cut: { color: 0xc4c2b8, roughness: 0.74, metalness: 0.05 }
+    cut: { color: 0xc4c2b8, roughness: 0.74, metalness: 0.05 },
+    // Vessels: the reference's arterial red and venous blue. tissue is the darker flesh colour of a cut organ's cap.
+    artery: { color: 0xef4444, roughness: 0.5, metalness: 0.04, emissive: 0xef4444, emissiveIntensity: 0.1 },
+    vein: { color: 0x2563eb, roughness: 0.5, metalness: 0.04, emissive: 0x2563eb, emissiveIntensity: 0.1 },
+    tissue: { color: 0x9a403a, roughness: 0.7, metalness: 0.02 }
   };
   var ROLE_NAMES = Object.keys(ROLES);
   var EDGE_COLOR = 0x2d3036;
@@ -587,6 +591,9 @@
   // Thin contour lines on every opaque mesh, as Visualize does.
   function addEdges(mesh) {
     if (mesh.userData.edges) { mesh.remove(mesh.userData.edges); mesh.userData.edges.geometry.dispose(); mesh.userData.edges = null; }
+    // A sculpt is one smooth blended surface: contour lines on it only trace the marching-cubes facets, and
+    // finding them is the most expensive part of building it. Skip them before any EdgesGeometry work.
+    if (mesh.userData.isSculptSurface) { return; }
     var materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
     if (materials.some(function (material) { return material.userData.role === "glass" || material.isShaderMaterial; })) { return; }
     var geometry = edgeSourceGeometry(mesh);
@@ -984,6 +991,9 @@
     var startedAt = performance.now();
     var built = sculptGeometry(rawPrimitives, options);
     var mesh = new THREE.Mesh(built.geometry, makeMaterial(ROLES[role] ? role : "organic"));
+    mesh.userData.isSculptSurface = true;
+    // Flesh cut open shows darker tissue; every other sculpt (a bone, a shell, fruit) keeps the neutral cut colour.
+    if (!ROLES[role] || role === "organic") { mesh.userData.capRole = "tissue"; }
     var root = wrapMesh(mesh, "sculpt", role, true);
     if (options && typeof options.slice === "number" && options.slice > 0.03) { root.userData.isCutAway = true; root.userData.cutMethod = "open"; }
     Object.keys(built.anchors).forEach(function (name) {

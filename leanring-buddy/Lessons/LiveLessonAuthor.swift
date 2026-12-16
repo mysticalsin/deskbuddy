@@ -140,7 +140,7 @@ nonisolated struct LiveLessonAuthor: Sendable {
 
     The scene: y is up, about 8 units wide; the camera frames it by itself. Make the main object 4 to 6 units across. Use 15 to 35 parts, built up over the beats, 2 to 6 per beat. Build with the library below, not boxes. Every part must touch another part (no floating pieces, no gaps): build outward from one main part, placing each new part on an anchor of the previous one. Parts may overlap only where working parts sit inside a housing.
 
-    Every helper takes options { at:[x,y,z], rot:[rx,ry,rz] in radians, role, scale:n, solid:true } and returns the part. role picks the colour: shell, body, metal, dark, hot (orange), cold (blue), fluid (teal), accent (gold), organic (red), glass. No other colours exist. Library parts, name({params, ...options}), every param optional (defaults shown):
+    Every helper takes options { at:[x,y,z], rot:[rx,ry,rz] in radians, role, scale:n, solid:true } and returns the part. role picks the colour: shell, body, metal, dark, hot (orange), cold (blue), fluid (teal), accent (gold), organic (red), artery, vein (vessels), glass. No other colours exist. Library parts, name({params, ...options}), every param optional (defaults shown):
     gear({teeth 16, radius 1, thickness 0.3, bore 0.2}) anchors: hub, tooth, rim
     bladeRing({blades 12 (to 40), radius 1.2, twist 0.6, hub 0.22, nose false, shroud false, tone "shell", hubTone "dark"}) airfoil blades; nose true adds a spinner cone (a fan), anchors: hub, blade, tip
     turbineDisc({radius 1.3, blades 40, thickness 0.22, bladeLength 0.3}) anchors: hub, blades, rim
