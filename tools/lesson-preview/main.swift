@@ -295,7 +295,7 @@ struct JobResult {
     // Three fixed camera poses of the finished lesson (--poses), for the quality metrics and the before/after sheets.
     if options.captureThreePoses {
         for poseIndex in 0..<3 {
-            _ = await evaluate(webView, "return window.__live.setPose(\(poseIndex));")
+            print("pose \(poseIndex + 1):", await evaluate(webView, "return window.__live.setPose(\(poseIndex));"))
             await pause(0.6)
             _ = await snapshot(webView, to: outputDirectory.appendingPathComponent("\(job.slug)-pose\(poseIndex + 1).png"))
         }

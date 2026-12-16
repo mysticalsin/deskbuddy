@@ -353,35 +353,92 @@
 
   // ---- Locked palette (Visualize Engine A: clay tones + accents) -----------------
 
+  // R8: every role is a MeshPhysicalMaterial (clearcoat for a wet or painted skin, sheen for soft tissue). `patch` asks
+  // for a shader patch (micro normal detail and a red terminator tint); it is not a material option.
+  var TISSUE_PATCH = { micro: 16, strength: 3.2, terminator: [0.78, 0.16, 0.1], terminatorStrength: 0.14 };
   var ROLES = {
-    shell: { color: 0xf1f0ea, roughness: 0.78, metalness: 0.06 },
-    body: { color: 0xd6d4cc, roughness: 0.78, metalness: 0.06 },
-    metal: { color: 0x9b9991, roughness: 0.46, metalness: 0.34 },
-    dark: { color: 0x4b4e54, roughness: 0.56, metalness: 0.22 },
-    hot: { color: 0xe05a1e, roughness: 0.58, metalness: 0.08, emissive: 0xe05a1e, emissiveIntensity: 0.22 },
-    cold: { color: 0x2563eb, roughness: 0.55, metalness: 0.08, emissive: 0x2563eb, emissiveIntensity: 0.12 },
-    fluid: { color: 0x0d9488, roughness: 0.4, metalness: 0.05, emissive: 0x0d9488, emissiveIntensity: 0.12 },
-    accent: { color: 0xd69624, roughness: 0.5, metalness: 0.3 },
-    organic: { color: 0xd8665c, roughness: 0.62, metalness: 0.02 },
+    shell: { color: 0xf1f0ea, roughness: 0.74, metalness: 0.06, clearcoat: 0.12, clearcoatRoughness: 0.5 },
+    body: { color: 0xd6d4cc, roughness: 0.74, metalness: 0.06, clearcoat: 0.1, clearcoatRoughness: 0.5 },
+    metal: { color: 0xa5a49d, roughness: 0.38, metalness: 0.55, clearcoat: 0.15, clearcoatRoughness: 0.4 },
+    dark: { color: 0x4b4e54, roughness: 0.5, metalness: 0.25, clearcoat: 0.3, clearcoatRoughness: 0.25 },
+    hot: { color: 0xe05a1e, roughness: 0.52, metalness: 0.08, emissive: 0xe05a1e, emissiveIntensity: 0.22, clearcoat: 0.2, clearcoatRoughness: 0.3 },
+    cold: { color: 0x2563eb, roughness: 0.5, metalness: 0.08, emissive: 0x2563eb, emissiveIntensity: 0.12, clearcoat: 0.2, clearcoatRoughness: 0.3 },
+    fluid: { color: 0x0d9488, roughness: 0.4, metalness: 0.05, emissive: 0x0d9488, emissiveIntensity: 0.12, clearcoat: 0.2, clearcoatRoughness: 0.3 },
+    accent: { color: 0xd69624, roughness: 0.4, metalness: 0.45, clearcoat: 0.5, clearcoatRoughness: 0.2 },
+    organic: { color: 0xc9655c, roughness: 0.42, metalness: 0.0, clearcoat: 0.6, clearcoatRoughness: 0.25, sheen: 0.4, sheenColor: 0xffb0a0, sheenRoughness: 0.5, patch: TISSUE_PATCH },
     glass: { color: 0xdce8ff, roughness: 0.08, metalness: 0.0, opacity: 0.22, transparent: true, depthWrite: false },
     cut: { color: 0xc4c2b8, roughness: 0.74, metalness: 0.05 },
-    // Vessels: the reference's arterial red and venous blue. tissue is the darker flesh colour of a cut organ's cap.
-    artery: { color: 0xef4444, roughness: 0.5, metalness: 0.04, emissive: 0xef4444, emissiveIntensity: 0.1 },
-    vein: { color: 0x2563eb, roughness: 0.5, metalness: 0.04, emissive: 0x2563eb, emissiveIntensity: 0.1 },
-    tissue: { color: 0x9a403a, roughness: 0.7, metalness: 0.02 }
+    // Vessels: arterial red and venous blue, wet (clearcoat) and with no emissive. tissue is the darker flesh colour of a cut organ's cap.
+    artery: { color: 0xc8323a, roughness: 0.35, metalness: 0.0, clearcoat: 0.7, clearcoatRoughness: 0.2, patch: { micro: 9, strength: 1.6, terminator: [0.6, 0.1, 0.1], terminatorStrength: 0.08 } },
+    vein: { color: 0x3b5aa8, roughness: 0.35, metalness: 0.0, clearcoat: 0.7, clearcoatRoughness: 0.2, patch: { micro: 9, strength: 1.6, terminator: [0.1, 0.12, 0.4], terminatorStrength: 0.08 } },
+    tissue: { color: 0x9a403a, roughness: 0.6, metalness: 0.02, clearcoat: 0.15, clearcoatRoughness: 0.4, sheen: 0.2, sheenColor: 0xffb0a0, sheenRoughness: 0.6, patch: TISSUE_PATCH },
+    // Internal presets used by the anatomy recipes (not offered to the model).
+    muscle: { color: 0x9e3a35, roughness: 0.5, metalness: 0.0, clearcoat: 0.35, clearcoatRoughness: 0.35, sheen: 0.3, sheenColor: 0xff9a8a, sheenRoughness: 0.5, patch: { micro: 20, strength: 4, terminator: [0.7, 0.12, 0.08], terminatorStrength: 0.12 } },
+    bone: { color: 0xe8e0cc, roughness: 0.7, metalness: 0.0, sheen: 0.2, sheenColor: 0xffffff, sheenRoughness: 0.6, patch: { micro: 30, strength: 2.5, terminator: [0.3, 0.25, 0.15], terminatorStrength: 0.05 } },
+    cartilage: { color: 0xdfe6ea, roughness: 0.3, metalness: 0.0, clearcoat: 1.0, clearcoatRoughness: 0.1 },
+    fat: { color: 0xe9c46a, roughness: 0.45, metalness: 0.0, clearcoat: 0.4, clearcoatRoughness: 0.3, patch: { micro: 8, strength: 3, terminator: [0.6, 0.4, 0.05], terminatorStrength: 0.08 } }
   };
   var ROLE_NAMES = Object.keys(ROLES);
   var EDGE_COLOR = 0x2d3036;
   var EDGE_OPACITY = 0.22;
   var EDGE_CREASE_DEGREES = 28; // only real creases get a line, not the facets of a smooth curve
 
+  // Micro surface detail without textures or UVs: a value-noise height in object space perturbs the normal per pixel
+  // (screen-space derivatives), and a thin red band along the light terminator suggests light passing through flesh.
+  function patchTissueShader(material, patch) {
+    material.onBeforeCompile = function (shader) {
+      shader.uniforms.uMicroFrequency = { value: patch.micro };
+      shader.uniforms.uMicroStrength = { value: patch.strength };
+      shader.uniforms.uTerminatorColor = { value: new THREE.Color(patch.terminator[0], patch.terminator[1], patch.terminator[2]) };
+      shader.uniforms.uTerminatorStrength = { value: patch.terminatorStrength };
+      shader.vertexShader = shader.vertexShader
+        .replace("#include <common>", "#include <common>\nvarying vec3 vObjectPosition;")
+        .replace("#include <begin_vertex>", "#include <begin_vertex>\nvObjectPosition = position;");
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <common>", [
+          "#include <common>",
+          "varying vec3 vObjectPosition; uniform float uMicroFrequency; uniform float uMicroStrength; uniform vec3 uTerminatorColor; uniform float uTerminatorStrength;",
+          "float hashThree(vec3 p) { p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }",
+          "float valueNoiseThree(vec3 p) {",
+          "  vec3 cell = floor(p), local = fract(p); local = local * local * (3.0 - 2.0 * local);",
+          "  float a = mix(mix(hashThree(cell), hashThree(cell + vec3(1,0,0)), local.x), mix(hashThree(cell + vec3(0,1,0)), hashThree(cell + vec3(1,1,0)), local.x), local.y);",
+          "  float b = mix(mix(hashThree(cell + vec3(0,0,1)), hashThree(cell + vec3(1,0,1)), local.x), mix(hashThree(cell + vec3(0,1,1)), hashThree(cell + vec3(1,1,1)), local.x), local.y);",
+          "  return mix(a, b, local.z);",
+          "}",
+          "float microBumpHeight(vec3 p) { return valueNoiseThree(p * uMicroFrequency) * 0.6 + valueNoiseThree(p * uMicroFrequency * 2.3) * 0.4; }"
+        ].join("\n"))
+        .replace("#include <normal_fragment_maps>", [
+          "#include <normal_fragment_maps>",
+          "{",
+          "  float heightHere = microBumpHeight(vObjectPosition);",
+          "  vec2 heightSlope = vec2(dFdx(heightHere), dFdy(heightHere)) * uMicroStrength;",
+          "  vec3 sigmaX = normalize(dFdx(-vViewPosition)), sigmaY = normalize(dFdy(-vViewPosition));",
+          "  vec3 rotatedY = cross(sigmaY, normal), rotatedX = cross(normal, sigmaX);",
+          "  float determinant = dot(sigmaX, rotatedY);",
+          "  vec3 slopeVector = sign(determinant) * (heightSlope.x * rotatedY + heightSlope.y * rotatedX);",
+          "  normal = normalize(abs(determinant) * normal - slopeVector);",
+          "}"
+        ].join("\n"))
+        .replace("#include <opaque_fragment>", [
+          "{",
+          "  float lightFacing = dot(normal, normalize(directionalLights[0].direction));",
+          "  float terminatorBand = smoothstep(-0.25, 0.15, lightFacing) * (1.0 - smoothstep(0.15, 0.6, lightFacing));",
+          "  outgoingLight += uTerminatorColor * terminatorBand * uTerminatorStrength * diffuseColor.rgb;",
+          "}",
+          "#include <opaque_fragment>"
+        ].join("\n"));
+    };
+    material.customProgramCacheKey = function () { return "tissue-patch-v1"; };
+  }
+
   function makeMaterial(role) {
     var spec = ROLES[role] || ROLES.metal;
     var options = {};
-    Object.keys(spec).forEach(function (key) { options[key] = spec[key]; });
+    Object.keys(spec).forEach(function (key) { if (key !== "patch") { options[key] = spec[key]; } });
     options.polygonOffset = true; options.polygonOffsetFactor = 1; options.polygonOffsetUnits = 1;
-    var material = new THREE.MeshStandardMaterial(options);
+    var material = new THREE.MeshPhysicalMaterial(options);
     material.userData.role = ROLES[role] ? role : "metal";
+    if (spec.patch) { patchTissueShader(material, spec.patch); }
     return material;
   }
 
@@ -1431,6 +1488,31 @@
       if (node.userData && node.userData.isFlowMarker && node.isMesh && !node.isInstancedMesh && node.geometry && node.geometry.type === "SphereGeometry") { count += 1; }
     });
     return count;
+  }
+
+  // A photographic studio in code, for PMREM: a dim grey dome and a warm floor bounce, and three bright soft boxes (a
+  // key at the upper right front, a cool vertical strip on the left, a top box) plus a thin rim strip behind. The boxes
+  // are brighter than white (HDR), so a wet curved surface picks up a clear, soft-edged highlight instead of the even
+  // wash a room environment gives. Built from planes and a sphere only: no image file, no network.
+  function softboxStudioScene() {
+    var studio = new THREE.Scene();
+    function addDome(radius, red, green, blue) {
+      var dome = new THREE.Mesh(new THREE.SphereGeometry(radius, 24, 12), new THREE.MeshBasicMaterial({ side: THREE.BackSide }));
+      dome.material.color.setRGB(red, green, blue); studio.add(dome); return dome;
+    }
+    addDome(60, 0.2, 0.2, 0.21);
+    function addSoftbox(name, width, height, position, red, green, blue) {
+      var box = new THREE.Mesh(new THREE.PlaneGeometry(width, height), new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
+      box.material.color.setRGB(red, green, blue);
+      box.position.set(position[0], position[1], position[2]); box.lookAt(0, 0, 0); box.name = name; studio.add(box); return box;
+    }
+    addSoftbox("key", 14, 10, [9, 10, 9], 8.6, 8.0, 7.2);
+    addSoftbox("strip", 3, 14, [-12, 3, 5], 2.6, 2.9, 3.4);
+    addSoftbox("top", 12, 12, [0, 16, 0], 3.2, 3.2, 3.2);
+    addSoftbox("rim", 10, 2, [-5, 7, -12], 3.4, 3.2, 3.0);
+    var floorBounce = new THREE.Mesh(new THREE.PlaneGeometry(80, 80), new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
+    floorBounce.material.color.setRGB(0.34, 0.32, 0.29); floorBounce.rotation.x = Math.PI / 2; floorBounce.position.y = -14; studio.add(floorBounce);
+    return studio;
   }
 
   // What a turbofan is made of, to hold against the reference studio engine (nacelle in 3 tapered segments at 84 or more
@@ -3517,7 +3599,7 @@
     cutaway: cutaway, applyGhost: applyGhost, clearGhost: clearGhost, applyMotion: applyMotion, createFlow: createFlow, flowMedia: FLOW_MEDIA, createWorld: createWorld,
     ownMeshes: ownMeshes, owningPart: outermostPartOf, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR,
     fitCamera: fitCamera, fitOrthographic: fitOrthographic, HERO_VIEW_DIRECTION: HERO_VIEW_DIRECTION, ORTHOGRAPHIC_FRUSTUM_HEIGHT: ORTHOGRAPHIC_FRUSTUM_HEIGHT, projectedBounds: projectedBounds, floatingParts: floatingParts, attach: attach, partBounds: partBounds, triangleCount: triangleCount,
-    jetDensity: jetDensity,
+    jetDensity: jetDensity, softboxStudioScene: softboxStudioScene,
     frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, pointerZoneAt: pointerZoneAt, surfaceAnchorNdc: surfaceAnchorNdc, labelReferencePoint: labelReferencePoint, fillFraction: fillFraction, solidFill: solidFill, solidPartsOf: solidPartsOf, flowSphereMarkers: flowSphereMarkers, contrastProbe: contrastProbe, darkPixelShare: darkPixelShare, labelDotOwnership: labelDotOwnership, escapingParts: escapingParts, inside: inside, snapshotMotion: snapshotMotion, changedParts: changedParts, motionParts: motionParts, glassEnclosures: glassEnclosures, edgeSourceGeometry: edgeSourceGeometry, openShell: openShell, airfoilBladeGeometry: airfoilBladeGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
   };
 })(typeof window !== "undefined" ? window : globalThis);
@@ -3894,8 +3976,9 @@
   var renderer = new THREE.WebGLRenderer({ canvas: canvas, antialias: true, alpha: true, premultipliedAlpha: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   renderer.setClearColor(0x000000, 0);
-  renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.06;
+  // Neutral keeps saturated reds red (ACES pushed them to orange and clipped the pale shell into the background).
+  renderer.toneMapping = THREE.NeutralToneMapping;
+  renderer.toneMappingExposure = 1.0;
   // A shader that fails to compile must show up as a page error (it otherwise just draws nothing).
   renderer.debug.onShaderError = function (context, program, vertexShader, fragmentShader) {
     postToApp({ type: "error", message: "shader compile failed: " + String(context.getProgramInfoLog(program) || "").slice(0, 300) + " " + String(context.getShaderInfoLog(fragmentShader) || "").slice(0, 300) });
@@ -3917,18 +4000,18 @@
   controls.enableRotate = true; // left-drag
   controls.update();
 
-  // Studio light: a generated "room" environment (no file, no network) for soft reflections and fill,
+  // Studio light: a generated soft-box studio (no file, no network) for soft reflections and fill,
   // plus a key and a rim light for form.
   var environmentGenerator = new THREE.PMREMGenerator(renderer);
-  scene.environment = environmentGenerator.fromScene(new THREE.RoomEnvironment(), 0.03).texture;
+  scene.environment = environmentGenerator.fromScene(Parts.softboxStudioScene(), 0.04).texture;
   scene.environmentIntensity = 0.72;
   environmentGenerator.dispose();
   // The reference studio's rig (Visualize Engine A): a warm key from the upper right, a cool
   // fill from the left, a rim from behind, and a hemisphere. There are no shadows at all (Tony's call): depth comes from
   // the lights, the tones and the contour lines, and the object floats free of any ground.
-  scene.add(new THREE.HemisphereLight(0xf8f7f2, 0xc8c5bc, 0.68));
+  scene.add(new THREE.HemisphereLight(0xf8f7f2, 0xc8c5bc, 0.25));
   var keyLight = new THREE.DirectionalLight(0xfff6ea, 1.85); keyLight.position.set(7.5, 11.5, 8.5); scene.add(keyLight);
-  var fillLight = new THREE.DirectionalLight(0xdce8ff, 0.75); fillLight.position.set(-9, 5.5, 6); scene.add(fillLight);
+  var fillLight = new THREE.DirectionalLight(0xdce8ff, 0.55); fillLight.position.set(-9, 5.5, 6); scene.add(fillLight);
   var rimLight = new THREE.DirectionalLight(0xfff2e2, 0.52); rimLight.position.set(-4, 7.5, -10.5); scene.add(rimLight);
 
    // Compile every shader the lesson can need now, while nothing is on screen, so no part's first
@@ -4336,9 +4419,12 @@
       var offset = Parts.HERO_VIEW_DIRECTION.clone().multiplyScalar(camera.position.distanceTo(controls.target));
       offset.applyAxisAngle(new THREE.Vector3(0, 1, 0), turnDegrees * Math.PI / 180);
       camera.position.copy(controls.target).add(offset);
+      camera.up.set(0, 1, 0);
       camera.lookAt(controls.target);
-      controls.update();
-      return turnDegrees;
+      // No damping while posing: a leftover orbit delta would carry the camera away from the pose after we set it.
+      controls.enableDamping = false; controls.update(); controls.enableDamping = true;
+      camera.updateMatrixWorld(true);
+      return JSON.stringify({ turnDegrees: turnDegrees, position: camera.position.toArray().map(function (value) { return Math.round(value * 100) / 100; }), zoom: camera.zoom });
     },
     partCount: function () { return world.parts.length; },
     labelCount: function () { return labels.length; },

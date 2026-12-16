@@ -273,7 +273,7 @@ describe("parts library", () => {
   });
 
   test("the palette is the small locked set of roles", () => {
-    expect([...LessonParts.roles].sort()).toEqual(["accent", "artery", "body", "cold", "cut", "dark", "fluid", "glass", "hot", "metal", "organic", "shell", "tissue", "vein"]);
+    expect([...LessonParts.roles].sort()).toEqual(["accent", "artery", "body", "bone", "cartilage", "cold", "cut", "dark", "fat", "fluid", "glass", "hot", "metal", "muscle", "organic", "shell", "tissue", "vein"]);
   });
 
   for (const kindName of requiredHelpers) {
@@ -869,6 +869,16 @@ const thinSolidFill: Record<string, number> = { "heart.js": 0.4, "kidney.js": 0.
   }
 });
 
+describe("soft-box studio environment", () => {
+  test("three HDR soft boxes plus a rim strip, a dome and a floor bounce, all planes and a sphere", () => {
+    const studio = LessonParts.softboxStudioScene();
+    const boxes = studio.children.filter((node: any) => ["key", "strip", "top", "rim"].includes(node.name));
+    expect(boxes.length).toBe(4);
+    for (const box of boxes) expect(Math.max(box.material.color.r, box.material.color.g, box.material.color.b), box.name).toBeGreaterThan(2);
+    expect(studio.children.length).toBe(6);
+  });
+});
+
 describe("studio look needs", () => {
   test("the bundle carries what the offline studio light uses", () => {
     for (const name of ["RoomEnvironment", "PMREMGenerator", "CanvasTexture", "PlaneGeometry", "Line", "MeshPhysicalMaterial", "Evaluator", "Brush"]) {
@@ -894,7 +904,9 @@ describe("studio look needs", () => {
 
   test("the page script builds its environment in code and loads nothing", () => {
     const pageScript = readFileSync(join(lessonsDirectory, "lesson-live.js"), "utf8");
-    expect(pageScript).toMatch(/new THREE\.RoomEnvironment\(\)/);
+    expect(pageScript).toMatch(/softboxStudioScene\(\)/);
+    expect(pageScript).not.toMatch(/new THREE\.RoomEnvironment\(\)/);
+    expect(pageScript).toMatch(/NeutralToneMapping/);
     expect(pageScript).toMatch(/PMREMGenerator/);
     expect(pageScript).not.toMatch(/TextureLoader|RGBELoader|\.hdr|\.exr/);
   });
@@ -1940,13 +1952,13 @@ describe("sculpt finish (round 5 item 7)", () => {
     expect(capRole).toBe("cut");
   });
 
-  test("artery and vein are palette roles with the reference's red and blue", () => {
+  test("artery and vein are palette roles (R8 presets: wet red and blue)", () => {
     expect(LessonParts.roles).toContain("artery");
     expect(LessonParts.roles).toContain("vein");
     const artery = LessonParts.primitive("sphere", [0.5], "artery"), vein = LessonParts.primitive("sphere", [0.5], "vein");
     const colorOf = (part: any) => { let hex = -1; part.traverse((node: any) => { if (node.isMesh && hex < 0) hex = node.material.color.getHex(); }); return hex; };
-    expect(colorOf(artery)).toBe(0xef4444);
-    expect(colorOf(vein)).toBe(0x2563eb);
+    expect(colorOf(artery)).toBe(0xc8323a);
+    expect(colorOf(vein)).toBe(0x3b5aa8);
     expect(LessonParts.isPaletteMaterial(artery.userData.mesh.material)).toBe(true);
   });
 });
@@ -2124,8 +2136,8 @@ describe("lungs recipe", () => {
     const lungs = api.lungs({});
     api.reveal(lungs, "alveoli");
     const colors = world.parts.map((part: any) => { let hex = -1; part.traverse((node: any) => { if (node.isMesh && hex < 0) hex = node.material.color.getHex(); }); return hex; });
-    expect(colors.filter((hex: number) => hex === 0xef4444).length).toBeGreaterThanOrEqual(1);
-    expect(colors.filter((hex: number) => hex === 0x2563eb).length).toBeGreaterThanOrEqual(1);
+    expect(colors.filter((hex: number) => hex === 0xc8323a).length).toBeGreaterThanOrEqual(1);
+    expect(colors.filter((hex: number) => hex === 0x3b5aa8).length).toBeGreaterThanOrEqual(1);
     expect(world.parts.filter((part: any) => part.userData.kind === "primitive:sphere").length).toBe(7);
   });
 });
@@ -2271,5 +2283,43 @@ describe("R8 jet density against the reference studio engine", () => {
   });
   test("the jet fills the frame (solid fill 0.6 or more on both axes)", () => {
     expect(report.solidFillAtAspects["1.56"].limiting).toBeGreaterThanOrEqual(0.6);
+  });
+});
+
+describe("R8 step 3: physical material presets", () => {
+  const roleNames: string[] = LessonParts.roles;
+  test("every role is a MeshPhysicalMaterial", () => {
+    for (const role of roleNames) expect(LessonParts.makeMaterial(role).isMeshPhysicalMaterial, role).toBe(true);
+  });
+  test("the new internal roles exist (muscle, bone, cartilage, fat)", () => {
+    for (const role of ["muscle", "bone", "cartilage", "fat"]) expect(roleNames, role).toContain(role);
+  });
+  test("vessels and tissue carry no emissive light", () => {
+    for (const role of ["artery", "vein", "organic", "tissue", "muscle", "bone", "cartilage", "fat"]) {
+      const material = LessonParts.makeMaterial(role);
+      expect(material.emissive.getHex(), `${role} emissive`).toBe(0);
+    }
+  });
+  test("wet tissue is glossy: clearcoat and sheen, rougher than a mirror", () => {
+    const tissue = LessonParts.makeMaterial("organic");
+    expect(tissue.clearcoat).toBeGreaterThanOrEqual(0.5);
+    expect(tissue.sheen).toBeGreaterThanOrEqual(0.3);
+    expect(tissue.roughness).toBeLessThan(0.5);
+    const artery = LessonParts.makeMaterial("artery");
+    expect(artery.clearcoat).toBeGreaterThanOrEqual(0.6);
+  });
+  test("tissue-like presets patch the shader (micro normal, terminator tint) and cache separately from plain ones", () => {
+    const tissue = LessonParts.makeMaterial("organic"), plain = LessonParts.makeMaterial("metal");
+    expect(typeof tissue.onBeforeCompile).toBe("function");
+    const shader = { uniforms: {} as any, vertexShader: "#include <common>\n#include <begin_vertex>", fragmentShader: "#include <common>\n#include <normal_fragment_maps>\n#include <opaque_fragment>" };
+    tissue.onBeforeCompile(shader, null);
+    expect(shader.fragmentShader).toContain("microBumpHeight");
+    expect(shader.fragmentShader).toContain("terminatorBand");
+    expect(shader.vertexShader).toContain("vObjectPosition");
+    expect(tissue.customProgramCacheKey()).not.toBe(plain.customProgramCacheKey());
+  });
+  test("each preset is distinct enough to tell apart (colour or finish)", () => {
+    const signatures = new Set(roleNames.map((role) => { const m = LessonParts.makeMaterial(role); return [m.color.getHex(), m.roughness, m.metalness, m.clearcoat].join("/"); }));
+    expect(signatures.size).toBe(roleNames.length);
   });
 });
