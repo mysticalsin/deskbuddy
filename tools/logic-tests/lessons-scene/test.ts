@@ -1562,3 +1562,15 @@ describe("shader flame, plume and airflow", () => {
     expect(world.checkHousings()).toEqual([]);
   });
 });
+
+describe("attach accepts a plain point as the target (what pos() returns)", () => {
+  test("the named anchor lands exactly on the point, and a bad target still throws", () => {
+    const gear = LessonParts.build("gear", { radius: 0.5 }, null);
+    LessonParts.attach(gear, "center", [2.3, -1.4, 0.5]);
+    gear.updateMatrixWorld(true);
+    const landed = new THREE.Vector3().setFromMatrixPosition(gear.anchor("center").matrixWorld);
+    expect(landed.distanceTo(new THREE.Vector3(2.3, -1.4, 0.5))).toBeLessThan(1e-6);
+    expect(() => LessonParts.attach(gear, "center", [1, 2])).toThrow();
+    expect(() => LessonParts.attach(gear, "center", ["a", 2, 3])).toThrow();
+  });
+});

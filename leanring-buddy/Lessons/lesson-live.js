@@ -1417,17 +1417,19 @@
   }
 
   function attach(part, ownAnchorName, target) {
-    if (!part || !part.isObject3D || !target || !target.isObject3D) { throw new Error("attach needs a part, one of its anchor names, and a target part or anchor"); }
+    // The target is a part or anchor, or a plain [x, y, z] point (what pos() returns).
+    var targetPoint = Array.isArray(target) && target.length === 3 && target.every(function (value) { return typeof value === "number" && isFinite(value); }) ? target : null;
+    if (!part || !part.isObject3D || !target || (!target.isObject3D && !targetPoint)) { throw new Error("attach needs a part, one of its anchor names, and a target part or anchor"); }
     var ownAnchor = part.anchor ? part.anchor(ownAnchorName) : null;
     if (!ownAnchor || ownAnchor === part) { throw new Error('attach: the part has no anchor named "' + ownAnchorName + '"'); }
-    part.updateMatrixWorld(true); target.updateMatrixWorld(true);
+    part.updateMatrixWorld(true); if (!targetPoint) { target.updateMatrixWorld(true); }
     var ownWorld = new THREE.Vector3().setFromMatrixPosition(ownAnchor.matrixWorld);
-    var targetWorld = new THREE.Vector3().setFromMatrixPosition(target.matrixWorld);
+    var targetWorld = targetPoint ? new THREE.Vector3(targetPoint[0], targetPoint[1], targetPoint[2]) : new THREE.Vector3().setFromMatrixPosition(target.matrixWorld);
     var partWorld = new THREE.Vector3().setFromMatrixPosition(part.matrixWorld).add(targetWorld).sub(ownWorld);
     part.position.copy(part.parent ? part.parent.worldToLocal(partWorld) : partWorld);
     part.updateMatrixWorld(true);
     if (part.userData.baseScale) { part.userData.baseScale = part.scale.clone(); }
-    part.userData.attachedTo = owningPart(target);
+    if (!targetPoint) { part.userData.attachedTo = owningPart(target); }
     return part;
   }
 
@@ -3382,11 +3384,12 @@
   // point of the parts and is resized whenever the framing changes.
   var shadowTexture = (function () {
     var shadowCanvas = document.createElement("canvas");
-    shadowCanvas.width = shadowCanvas.height = 128;
+    shadowCanvas.width = shadowCanvas.height = 256;
     var context = shadowCanvas.getContext("2d");
-    var gradient = context.createRadialGradient(64, 64, 0, 64, 64, 64);
-    gradient.addColorStop(0, "rgba(0,0,0,0.30)"); gradient.addColorStop(0.5, "rgba(0,0,0,0.12)"); gradient.addColorStop(1, "rgba(0,0,0,0)");
-    context.fillStyle = gradient; context.fillRect(0, 0, 128, 128);
+    var gradient = context.createRadialGradient(128, 128, 0, 128, 128, 128);
+    // Many eased stops, so the edge fades smoothly instead of stepping.
+    for (var stop = 0; stop <= 10; stop += 1) { var fraction = stop / 10; gradient.addColorStop(fraction, "rgba(0,0,0," + (0.2 * Math.pow(1 - fraction, 2.2)).toFixed(4) + ")"); }
+    context.fillStyle = gradient; context.fillRect(0, 0, 256, 256);
     return new THREE.CanvasTexture(shadowCanvas);
   })();
   var contactShadow = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: shadowTexture, transparent: true, depthWrite: false }));
@@ -3418,7 +3421,9 @@
     scene.add(warmGroup);
     renderer.compile(scene, camera);
     scene.remove(warmGroup);
-    warmGroup.traverse(function (node) { if (node.material && !node.material.isShaderMaterial) { node.material.dispose(); } });
+    // The warm-up materials are kept alive on purpose: disposing the last user of a program drops it, and the first real
+    // part would then pay the compile (hundreds of ms) in its first frame.
+    window.__warmMaterials = warmGroup;
     // The first boolean pays for setting up the CSG library (about 20 ms); do it now, on a throwaway box.
     Parts.cutaway(Parts.primitive("box", [1, 1, 1], null), { wedge: true });
     Parts.cutawayLog.length = 0;
@@ -3552,8 +3557,8 @@
     var box = world.bounds();
     if (box.isEmpty()) { return; }
     var size = box.getSize(new THREE.Vector3());
-    var diameter = Math.max(Math.max(size.x, size.z) * 1.15, 1);
-    contactShadow.scale.set(diameter, diameter * 0.8, 1);
+    var diameter = Math.max(Math.max(size.x, size.z) * 0.9, 1);
+    contactShadow.scale.set(diameter, Math.min(diameter * 0.6, Math.max(size.z * 1.3, 1.2)), 1);
     contactShadow.position.set((box.min.x + box.max.x) / 2, box.min.y - 0.02, (box.min.z + box.max.z) / 2);
     contactShadow.visible = true;
   }
