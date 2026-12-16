@@ -868,7 +868,7 @@ const thinSolidFill: Record<string, number> = { "heart.js": 0.4, "kidney.js": 0.
 });
 
 describe("studio look needs", () => {
-  test("the bundle carries what the offline studio light and the contact shadow use", () => {
+  test("the bundle carries what the offline studio light uses", () => {
     for (const name of ["RoomEnvironment", "PMREMGenerator", "CanvasTexture", "PlaneGeometry", "Line", "MeshPhysicalMaterial", "Evaluator", "Brush"]) {
       expect(typeof THREE[name], name).toBe("function");
     }

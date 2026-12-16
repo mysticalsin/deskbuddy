@@ -80,6 +80,15 @@ Rounded natural forms (organs, food, animals) are built with `sculpt()`: a smoot
 
 The look gap against Visualize's turbofan was the geometry kit, not the model. `lesson-live.js` now carries the Engine A kit: `openShell(profile, {openDeg, facing})` revolves any closed wall profile with an open sector (ear-clipped flat cut faces, per-edge crisp normals); `bladeRing` makes real twisted NACA-style airfoil blades (up to 40, merged into one mesh) with an optional spinner; `combustor` is a ring of burners with a flame shader; `flame`, `jetPlume` (two shells, Mach diamonds) and `airflow` (three layered fbm shells) are `ShaderMaterial` volumes whose time uniform follows the motion phase. The three bundle was rebuilt with `ShaderMaterial`, `InstancedMesh`, `BufferAttribute`, `Matrix3`, `Points`, `BackSide`, `AdditiveBlending`, `PCFSoftShadowMap`. Volumes are exempt from the escape check (they cross housings by design), and a part bigger than a housing is never "inside" it.
 
+### Round 5 look: orthographic hero view, light rig, recipes, no shadows
+
+- Camera: orthographic, 6.4 units tall at zoom 1, fixed hero direction; framing is a zoom fitted to the solid parts only (airflow, plume and flame volumes do not count), so the object fills 0.74 to 0.84 of the limiting axis.
+- Light: the Visualize rig (warm key, cool fill, rim, hemisphere, environment 0.72). **There are no shadows** (Tony's call): no shadow map, no cast or receive flags, no contact shadow, no ground or base. The object floats; depth comes from the rig, the tones and the contour lines. (The page's CSS drop shadow on the stage, for readability over a desktop, is separate and stays.)
+- Flows are instanced streaks (stretched spheres at 0.68 opacity, no guide line or cone), with `blood_red` and `blood_blue` media; a flow inside an airflow or plume is skipped; `jetPlume` carries 44 sparks.
+- Recipes: `turbofan({show})` and `reveal(recipe, stage)` build a whole machine stage by stage; `LiveLessonAuthor.userPrompt(forTopic:)` appends one short recipe card when a keyword matches. The system prompt stays under 13,000 characters.
+- Sculpts have no contour lines and a darker tissue cap; roles `artery` and `vein` exist.
+- Metrics (`design()` in the preview): solid fill, flow sphere markers, shaft/spinner contrast, dark-pixel share, label dots on their own part.
+
 ### Reliability and motion
 
 Mistakes that make a lesson look wrong are made hard to write: `inside()` places and shrinks a part into a housing, so it cannot escape; the prompt shows it as the only way to put a part in a housing. Moving things move: library mechanisms and organs animate by themselves, the prompt asks for `animate()` on anything sculpted that really moves, and the `motionParts` metric (a fixture budget of at least one for engine, fridge, heart, lungs, bicycle) checks it. A frame spike was a single CSG cut of one big sculpt, so sculpts are built coarse enough to cut in about 15 ms. The preview records the ten slowest frames split into update, render and `renderer.info` counts to prove where a spike comes from.
