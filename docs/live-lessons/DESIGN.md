@@ -87,6 +87,9 @@ The look gap against Visualize's turbofan was the geometry kit, not the model. `
 - Flows are instanced streaks (stretched spheres at 0.68 opacity, no guide line or cone), with `blood_red` and `blood_blue` media; a flow inside an airflow or plume is skipped; `jetPlume` carries 44 sparks.
 - Recipes: `turbofan({show})` and `reveal(recipe, stage)` build a whole machine stage by stage; `LiveLessonAuthor.userPrompt(forTopic:)` appends one short recipe card when a keyword matches. The system prompt stays under 13,000 characters.
 - Sculpts have no contour lines and a darker tissue cap; roles `artery` and `vein` exist.
+- More recipes: `fridge` (cabinet, shelves, evaporator, compressor, condenser, valve, closed colour-coded loop) and `lungs` (trachea with rings, three-lobe and two-lobe lungs, bronchial tree, diaphragm breathing with the lungs, alveoli inset). Toaster, coffee maker and the rebuilt heart are not done yet.
+- Labels: the dot sits on the first camera-ray hit of its own part (not hidden behind another), chip weight 500, a 1 px graphite leader on a white underlay, an orange dot with a white ring.
+- Moving the panel: a plain left-drag on the empty space around the object, or on the pill grab bar at the top centre, moves it (the page tells the app when the pointer is over the object, so a drag on the object still orbits it); Option + drag anywhere also moves, right-drag pans. At least 80 pt of the panel always stays on a display, and another display is allowed.
 - Metrics (`design()` in the preview): solid fill, flow sphere markers, shaft/spinner contrast, dark-pixel share, label dots on their own part.
 
 ### Reliability and motion
