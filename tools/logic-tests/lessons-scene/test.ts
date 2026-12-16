@@ -286,7 +286,8 @@ describe("parts library", () => {
         const size = new THREE.Box3().setFromObject(part).getSize(new THREE.Vector3());
         for (const axis of [size.x, size.y, size.z]) { expect(Number.isFinite(axis)).toBe(true); expect(axis).toBeGreaterThan(0.01); expect(axis).toBeLessThan(40); }
         expect(triangleCount(part)).toBeGreaterThan(8);
-        expect(triangleCount(part)).toBeLessThanOrEqual(MAXIMUM_TRIANGLES_AT_DEFAULT_PARAMS);
+        // The hero organ (the heart) may spend more: it is one object on screen, built draft-first.
+        expect(triangleCount(part)).toBeLessThanOrEqual(kindName === "heart" ? 45_000 : MAXIMUM_TRIANGLES_AT_DEFAULT_PARAMS);
         assertFiniteGeometry(part, `${kindName} default`);
       });
 
@@ -2519,11 +2520,11 @@ describe("R8 step 6: heart organ and parented flows", () => {
     LessonParts.finishSculptRefinements();
     const roles = new Set<string>(); let sculptMeshes = 0;
     heart.traverse((node: any) => { if (!node.isMesh) return; roles.add(node.material.userData.role); if (node.userData.isSculptSurface) sculptMeshes += 1; if (node.material.emissiveIntensity > 0 && node.material.emissive.getHex() !== 0) throw new Error("emissive on " + node.material.userData.role); });
-    expect(sculptMeshes, "one tissue organ").toBe(1);
+    expect(sculptMeshes, "one tissue organ plus its fat").toBe(2);
     expect(roles.has("artery") && roles.has("vein")).toBe(true);
     expect(roles.has("hot") || roles.has("cold"), "no flat blood discs").toBe(false);
-    const refined = LessonParts.sculptLog.filter((entry: any) => entry.refined).pop();
-    expect(refined.triangles, "dense organ").toBeGreaterThan(15000);
+    const refinedTriangles = Math.max(...LessonParts.sculptLog.filter((entry: any) => entry.refined).map((entry: any) => entry.triangles));
+    expect(refinedTriangles, "dense organ").toBeGreaterThan(15000);
     expect(Object.keys(heart.userData.centrelines)).toEqual(expect.arrayContaining(["aorta", "pulmonary_artery", "vena_cava", "left_ventricle", "right_ventricle", "left_atrium", "right_atrium"]));
     expect(world.parts.length).toBeGreaterThan(0);
   });
@@ -2627,5 +2628,51 @@ describe("R8 step 7: lungs", () => {
 describe("R8 step 7: unbaked meshes are white, not black", () => {
   test("every material gives a missing colour attribute the default value 1,1,1", () => {
     for (const role of LessonParts.roles) expect(LessonParts.makeMaterial(role).defaultAttributeValues, role).toEqual({ color: [1, 1, 1] });
+  });
+});
+
+describe("R8 heart passes: cardiac cycle, valves, blood colour", () => {
+  function makeWorldAndApi() {
+    const scene = new THREE.Scene();
+    const world = LessonParts.createWorld(scene);
+    const built = scope.LessonApi.create({ scene, world, hooks: { say() {}, photo() {}, label() {}, highlight() {}, view() {} } });
+    return { scene, world, built, api: built.api };
+  }
+  const phaseAtBeat = (beat: number) => beat * Math.PI * 2 / 4;
+
+  test("the atria contract first, then the ventricles, then both relax", () => {
+    const { api } = makeWorldAndApi();
+    const heart = api.heart({ size: 1 });
+    const cycle = heart.userData.cardiac;
+    cycle(phaseAtBeat(0.07)); const early = { atrial: cycle.state.x, ventricular: cycle.state.y };
+    cycle(phaseAtBeat(0.4)); const middle = { atrial: cycle.state.x, ventricular: cycle.state.y };
+    cycle(phaseAtBeat(0.85)); const late = { atrial: cycle.state.x, ventricular: cycle.state.y };
+    expect(early.atrial).toBeGreaterThan(0.9); expect(early.ventricular).toBeLessThan(0.2);
+    expect(middle.ventricular).toBeGreaterThan(0.9); expect(middle.atrial).toBe(0);
+    expect(late.atrial).toBe(0); expect(late.ventricular).toBe(0);
+  });
+
+  test("the mitral and tricuspid valves close and the aortic and pulmonary valves open while the ventricles squeeze", () => {
+    const { api } = makeWorldAndApi();
+    const heart = api.heart({ size: 1 });
+    const valves: any = {};
+    heart.traverse((node: any) => { /* valve groups are held on the build context; read them through the cycle */ });
+    const cycle = heart.userData.cardiac;
+    const scaleOf = (name: string) => heart.userData.valves[name].group.scale.y;
+    cycle(phaseAtBeat(0.85)); const resting = { mitral: scaleOf("mitral"), aortic: scaleOf("aortic") };
+    cycle(phaseAtBeat(0.4)); const squeezing = { mitral: scaleOf("mitral"), aortic: scaleOf("aortic") };
+    expect(squeezing.mitral, "AV valve hangs closed in systole").toBeGreaterThan(resting.mitral);
+    expect(squeezing.aortic, "semilunar valve opens (flattens) in systole").toBeLessThan(resting.aortic);
+    expect(Object.keys(heart.userData.valves).sort()).toEqual(["aortic", "mitral", "pulmonary", "tricuspid"]);
+  });
+
+  test("blood heading for the lungs starts blue and ends red", () => {
+    const flow = LessonParts.createFlow([[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]], "blood_blue", { colorStart: 0x2563eb, colorEnd: 0xef4444, rampFrom: 0.5 });
+    flow.update(0);
+    let streaks: any = null; flow.group.traverse((node: any) => { if (node.isInstancedMesh) streaks = node; });
+    expect(streaks.instanceColor).toBeTruthy();
+    const first = new THREE.Color().fromBufferAttribute(streaks.instanceColor, 0), last = new THREE.Color().fromBufferAttribute(streaks.instanceColor, streaks.count - 1);
+    expect(first.b).toBeGreaterThan(first.r);
+    expect(last.r).toBeGreaterThan(last.b);
   });
 });

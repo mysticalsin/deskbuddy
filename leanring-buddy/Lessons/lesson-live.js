@@ -355,7 +355,9 @@
 
   // R8: every role is a MeshPhysicalMaterial (clearcoat for a wet or painted skin, sheen for soft tissue). `patch` asks
   // for a shader patch (micro normal detail and a red terminator tint); it is not a material option.
-  var TISSUE_PATCH = { micro: 16, strength: 3.2, terminator: [0.78, 0.16, 0.1], terminatorStrength: 0.14 };
+  var TISSUE_PATCH = { micro: 16, strength: 3.2, terminator: [0.78, 0.16, 0.1], terminatorStrength: 0.26 };
+  // Muscle and organ skin: the same, with the bump stretched along a diagonal so it reads as fibres, not gravel.
+  var FIBRE_PATCH = { micro: 16, strength: 3.2, terminator: [0.78, 0.16, 0.1], terminatorStrength: 0.26, fibre: 1 };
   var ROLES = {
     shell: { color: 0xf1f0ea, roughness: 0.74, metalness: 0.06, clearcoat: 0.12, clearcoatRoughness: 0.5 },
     body: { color: 0xd6d4cc, roughness: 0.74, metalness: 0.06, clearcoat: 0.1, clearcoatRoughness: 0.5 },
@@ -365,7 +367,7 @@
     cold: { color: 0x2563eb, roughness: 0.5, metalness: 0.08, emissive: 0x2563eb, emissiveIntensity: 0.12, clearcoat: 0.2, clearcoatRoughness: 0.3 },
     fluid: { color: 0x0d9488, roughness: 0.4, metalness: 0.05, emissive: 0x0d9488, emissiveIntensity: 0.12, clearcoat: 0.2, clearcoatRoughness: 0.3 },
     accent: { color: 0xd69624, roughness: 0.4, metalness: 0.45, clearcoat: 0.5, clearcoatRoughness: 0.2 },
-    organic: { color: 0xc9655c, roughness: 0.42, metalness: 0.0, clearcoat: 0.6, clearcoatRoughness: 0.25, sheen: 0.4, sheenColor: 0xffb0a0, sheenRoughness: 0.5, patch: TISSUE_PATCH },
+    organic: { color: 0xc9655c, roughness: 0.42, metalness: 0.0, clearcoat: 0.6, clearcoatRoughness: 0.25, sheen: 0.7, sheenColor: 0xffb0a0, sheenRoughness: 0.45, patch: FIBRE_PATCH },
     glass: { color: 0xdce8ff, roughness: 0.08, metalness: 0.0, opacity: 0.22, transparent: true, depthWrite: false },
     cut: { color: 0xc4c2b8, roughness: 0.74, metalness: 0.05 },
     // Vessels: arterial red and venous blue, wet (clearcoat) and with no emissive. tissue is the darker flesh colour of a cut organ's cap.
@@ -376,7 +378,7 @@
     muscle: { color: 0x9e3a35, roughness: 0.5, metalness: 0.0, clearcoat: 0.35, clearcoatRoughness: 0.35, sheen: 0.3, sheenColor: 0xff9a8a, sheenRoughness: 0.5, patch: { micro: 20, strength: 4, terminator: [0.7, 0.12, 0.08], terminatorStrength: 0.12 } },
     bone: { color: 0xe8e0cc, roughness: 0.7, metalness: 0.0, sheen: 0.2, sheenColor: 0xffffff, sheenRoughness: 0.6, patch: { micro: 30, strength: 2.5, terminator: [0.3, 0.25, 0.15], terminatorStrength: 0.05 } },
     cartilage: { color: 0xdfe6ea, roughness: 0.3, metalness: 0.0, clearcoat: 1.0, clearcoatRoughness: 0.1 },
-    fat: { color: 0xe9c46a, roughness: 0.45, metalness: 0.0, clearcoat: 0.4, clearcoatRoughness: 0.3, patch: { micro: 8, strength: 3, terminator: [0.6, 0.4, 0.05], terminatorStrength: 0.08 } }
+    fat: { color: 0xe6d29a, roughness: 0.45, metalness: 0.0, clearcoat: 0.4, clearcoatRoughness: 0.3, patch: { micro: 8, strength: 3, terminator: [0.6, 0.4, 0.05], terminatorStrength: 0.08 } }
   };
   var ROLE_NAMES = Object.keys(ROLES);
   var EDGE_COLOR = 0x2d3036;
@@ -385,19 +387,38 @@
 
   // Micro surface detail without textures or UVs: a value-noise height in object space perturbs the normal per pixel
   // (screen-space derivatives), and a thin red band along the light terminator suggests light passing through flesh.
+  // The cardiac cycle as a vertex displacement (identity while the contraction uniform is 0): the ventricles squeeze toward their
+  // axis and twist a little, the atria shrink toward their middle. Heart coordinates; no other part ever sets the uniform.
+  var HEART_DISPLACEMENT_GLSL = [
+    "{",
+    "  float ventricularWeight = smoothstep(0.4, 0.05, transformed.y);",
+    "  vec3 axisPoint = vec3(0.3, -0.4, 0.0);",
+    "  vec3 fromAxis = transformed - axisPoint;",
+    "  float twist = uHeartContraction.y * 0.1 * clamp((0.1 - transformed.y) / 1.2, -0.3, 1.0) * ventricularWeight;",
+    "  fromAxis.xz = mat2(cos(twist), sin(twist), -sin(twist), cos(twist)) * fromAxis.xz;",
+    "  fromAxis *= vec3(1.0 - 0.06 * uHeartContraction.y * ventricularWeight, 1.0 - 0.05 * uHeartContraction.y * ventricularWeight, 1.0 - 0.06 * uHeartContraction.y * ventricularWeight);",
+    "  vec3 atrialCentre = vec3(0.0, 0.6, -0.1);",
+    "  vec3 fromAtria = transformed - atrialCentre;",
+    "  transformed = mix(axisPoint + fromAxis, atrialCentre + fromAtria * (1.0 - 0.1 * uHeartContraction.x), 1.0 - ventricularWeight);",
+    "}"
+  ].join("\n");
+
   function patchTissueShader(material, patch) {
     material.onBeforeCompile = function (shader) {
       shader.uniforms.uMicroFrequency = { value: patch.micro };
       shader.uniforms.uMicroStrength = { value: patch.strength * 0.003 };
+      shader.uniforms.uFibre = { value: patch.fibre || 0 };
+      // The heart's own contraction (atria, ventricles), 0 for everything else: with 0 the displacement below is the identity.
+      shader.uniforms.uHeartContraction = material.userData.heartContraction || { value: new THREE.Vector2(0, 0) };
       shader.uniforms.uTerminatorColor = { value: new THREE.Color(patch.terminator[0], patch.terminator[1], patch.terminator[2]) };
       shader.uniforms.uTerminatorStrength = { value: patch.terminatorStrength };
       shader.vertexShader = shader.vertexShader
-        .replace("#include <common>", "#include <common>\nvarying vec3 vObjectPosition; varying vec3 vObjectAxisX; varying vec3 vObjectAxisY; varying vec3 vObjectAxisZ;")
-        .replace("#include <begin_vertex>", "#include <begin_vertex>\nvObjectPosition = position;\nvObjectAxisX = mat3(modelViewMatrix) * vec3(1.0, 0.0, 0.0); vObjectAxisY = mat3(modelViewMatrix) * vec3(0.0, 1.0, 0.0); vObjectAxisZ = mat3(modelViewMatrix) * vec3(0.0, 0.0, 1.0);");
+        .replace("#include <common>", "#include <common>\nvarying vec3 vObjectPosition; varying vec3 vObjectAxisX; varying vec3 vObjectAxisY; varying vec3 vObjectAxisZ; uniform vec2 uHeartContraction;")
+        .replace("#include <begin_vertex>", "#include <begin_vertex>\n" + HEART_DISPLACEMENT_GLSL + "\nvObjectPosition = position;\nvObjectAxisX = mat3(modelViewMatrix) * vec3(1.0, 0.0, 0.0); vObjectAxisY = mat3(modelViewMatrix) * vec3(0.0, 1.0, 0.0); vObjectAxisZ = mat3(modelViewMatrix) * vec3(0.0, 0.0, 1.0);");
       shader.fragmentShader = shader.fragmentShader
         .replace("#include <common>", [
           "#include <common>",
-          "varying vec3 vObjectPosition; varying vec3 vObjectAxisX; varying vec3 vObjectAxisY; varying vec3 vObjectAxisZ; uniform float uMicroFrequency; uniform float uMicroStrength; uniform vec3 uTerminatorColor; uniform float uTerminatorStrength;",
+          "varying vec3 vObjectPosition; varying vec3 vObjectAxisX; varying vec3 vObjectAxisY; varying vec3 vObjectAxisZ; uniform float uMicroFrequency; uniform float uMicroStrength; uniform float uFibre; uniform vec3 uTerminatorColor; uniform float uTerminatorStrength;",
           "float hashThree(vec3 p) { p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }",
           "float valueNoiseThree(vec3 p) {",
           "  vec3 cell = floor(p), local = fract(p); local = local * local * (3.0 - 2.0 * local);",
@@ -405,7 +426,7 @@
           "  float b = mix(mix(hashThree(cell + vec3(0,0,1)), hashThree(cell + vec3(1,0,1)), local.x), mix(hashThree(cell + vec3(0,1,1)), hashThree(cell + vec3(1,1,1)), local.x), local.y);",
           "  return mix(a, b, local.z);",
           "}",
-          "float microBumpHeight(vec3 p) { return valueNoiseThree(p * uMicroFrequency) * 0.6 + valueNoiseThree(p * uMicroFrequency * 2.3) * 0.4; }"
+          "float microBumpHeight(vec3 p) { vec3 q = p * uMicroFrequency; if (uFibre > 0.5) { q = vec3(q.x * 0.62 - q.y * 0.78, (q.x * 0.78 + q.y * 0.62) * 0.26, q.z); } return valueNoiseThree(q) * 0.6 + valueNoiseThree(q * 2.3) * 0.4; }"
         ].join("\n"))
         .replace("#include <normal_fragment_maps>", [
           "#include <normal_fragment_maps>",
@@ -431,7 +452,7 @@
           "#include <opaque_fragment>"
         ].join("\n"));
     };
-    material.customProgramCacheKey = function () { return "tissue-patch-v2"; };
+    material.customProgramCacheKey = function () { return "tissue-patch-v4"; };
   }
 
   function makeMaterial(role) {
@@ -694,7 +715,7 @@
     var restPositions = {};
     if (context.mover) { restPositions.mover = context.mover.position.clone(); }
     context.root.userData = {
-      kind: kind, radialSegments: context.radialSegments, anchors: context.anchors, centrelines: context.centrelines, body: context.body, spinners: context.spinners, mover: context.mover,
+      kind: kind, radialSegments: context.radialSegments, anchors: context.anchors, centrelines: context.centrelines, cardiac: context.cardiac || null, valves: context.valves ? context.valves.reduce(function (byName, valve) { byName[valve.name] = valve; return byName; }, {}) : null, body: context.body, spinners: context.spinners, mover: context.mover,
       moverAmplitude: context.moverAmplitude, oscillateAxis: context.oscillateAxis, oscillateScale: context.oscillateScale,
       updaters: context.updaters, housingMeshes: context.housing.length ? context.housing : null, restPositions: restPositions,
       container: spec.container, enclosure: spec.enclosure, seeThrough: context.seeThrough !== undefined ? context.seeThrough : spec.seeThrough, glass: !!context.glass, defaultMotion: spec.defaultMotion
@@ -1207,6 +1228,8 @@
       if (mesh.indices.length / 3 > prepared.triangleBudget) { cellSize *= Math.sqrt(mesh.indices.length / 3 / prepared.triangleBudget) * 1.05; }
     }
     var vertexCount = mesh.positions.length / 3;
+    // The per-vertex passes below evaluate the whole field several times a vertex: yield by elapsed time, not by count.
+    var lastYieldAt = performance.now();
     var positionArray = new Float32Array(mesh.positions);
     var normalArray = new Float32Array(positionArray.length);
     var step = cellSize * 0.5;
@@ -1219,7 +1242,7 @@
       var pull = clampNumber(surfaceDistance, -cellSize * 0.5, cellSize * 0.5);
       positionArray[vertex * 3] = x - gradientX / gradientLength * pull; positionArray[vertex * 3 + 1] = y - gradientY / gradientLength * pull; positionArray[vertex * 3 + 2] = z - gradientZ / gradientLength * pull;
       normalArray[vertex * 3] = gradientX / gradientLength; normalArray[vertex * 3 + 1] = gradientY / gradientLength; normalArray[vertex * 3 + 2] = gradientZ / gradientLength;
-      if ((vertex & 2047) === 2047) { yield; }
+      if ((vertex & 31) === 31 && performance.now() - lastYieldAt > 1.5) { yield; lastYieldAt = performance.now(); }
     }
     // Contact darkening from the field itself: how much nearer the solid is than a free surface would be, at five steps
     // along the normal (near steps weigh most). 1 = open, lower = tucked into a crease or a cavity.
@@ -1234,7 +1257,7 @@
         tucked += tapWeights[tap] * clampNumber((tapDistance - field(px + nx * tapDistance, py + ny * tapDistance, pz + nz * tapDistance)) / tapDistance, 0, 1);
       }
       occlusionArray[occlusionVertex] = 1 - clampNumber(tucked / tapWeightSum * 1.6, 0, 1);
-      if ((occlusionVertex & 1023) === 1023) { yield; }
+      if ((occlusionVertex & 31) === 31 && performance.now() - lastYieldAt > 1.5) { yield; lastYieldAt = performance.now(); }
     }
     var finalPositions = positionArray, finalNormals = normalArray, finalIndices = mesh.indices, capVertexStart = vertexCount, finalOcclusion = occlusionArray;
     if (prepared.cutPlaneZ !== null) {
@@ -1294,7 +1317,7 @@
         var built = step.value;
         job.mesh.geometry.dispose();
         job.mesh.geometry = built.geometry;
-        finishSculptMesh(job.mesh, built, job.role);
+        finishSculptMesh(job.mesh, built, job.role, job.options);
         sculptLog.push({ ms: Math.round(job.spentMilliseconds * 10) / 10, cellSize: built.cellSize, triangles: built.triangles, refined: true });
       }
     }
@@ -1304,7 +1327,7 @@
   // Vertex colours of a sculpt. An organic one gets a soft lightness and hue drift (lumpy flesh is never one flat colour) and,
   // on the flat cap of a sliced organ, the darker cut-tissue colour. Every sculpt gets its baked occlusion; the flat and the
   // occluded colours are both kept for the LESSON_AO switch. The material colour multiplies these.
-  function finishSculptMesh(mesh, built, role) {
+  function finishSculptMesh(mesh, built, role, options) {
     var isOrganic = !ROLES[role] || role === "organic";
     var skinColor = new THREE.Color(ROLES.organic.color), tissueColor = new THREE.Color(ROLES.tissue.color);
     var positions = built.geometry.attributes.position, count = positions.count;
@@ -1325,6 +1348,11 @@
         var rotatedBlue = (0.213 - cosine * 0.213 - sine * 0.787) * baseRed + (0.715 - cosine * 0.715 + sine * 0.715) * baseGreen + (0.072 + cosine * 0.928 + sine * 0.072) * baseBlue;
         red = rotatedRed / skinColor.r; green = rotatedGreen / skinColor.g; blue = rotatedBlue / skinColor.b;
       }
+      // A caller's own colouring (the heart paints its cut walls and inner linings): multipliers on the material colour by position.
+      if (options && typeof options.colorizer === "function") {
+        var painted = options.colorizer(positions.getX(vertexIndex), positions.getY(vertexIndex), positions.getZ(vertexIndex));
+        if (painted) { red *= painted[0]; green *= painted[1]; blue *= painted[2]; }
+      }
       var occlusionFactor = 1 - OCCLUSION_STRENGTH_SDF * (1 - (built.occlusion ? built.occlusion[vertexIndex] : 1));
       flat[vertexIndex * 3] = red; flat[vertexIndex * 3 + 1] = green; flat[vertexIndex * 3 + 2] = blue;
       lit[vertexIndex * 3] = red * occlusionFactor; lit[vertexIndex * 3 + 1] = green * occlusionFactor; lit[vertexIndex * 3 + 2] = blue * occlusionFactor;
@@ -1339,7 +1367,7 @@
     var built = sculptGeometry(rawPrimitives, options);
     var mesh = new THREE.Mesh(built.geometry, makeMaterial(ROLES[role] ? role : "organic"));
     mesh.userData.isSculptSurface = true;
-    finishSculptMesh(mesh, built, role);
+    finishSculptMesh(mesh, built, role, options);
     // Flesh cut open shows darker tissue; every other sculpt (a bone, a shell, fruit) keeps the neutral cut colour.
     if (!ROLES[role] || role === "organic") { mesh.userData.capRole = "tissue"; }
     var root = wrapMesh(mesh, "sculpt", role, true);
@@ -1833,7 +1861,7 @@
       var positions = mesh.geometry.attributes.position, normals = mesh.geometry.attributes.normal, count = positions.count;
       var neighbours = meshes.filter(function (other) { return other !== mesh && expanded.get(other).intersectsBox(expanded.get(mesh)); });
       var normalMatrix = new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld);
-      var cache = new Map(), flat = new Float32Array(count * 3).fill(1), lit = new Float32Array(count * 3);
+      var cache = new Map(), flat = new Float32Array(count * 3).fill(1), lit = new Float32Array(count * 3), lastBakeYieldAt = performance.now();
       var existing = mesh.geometry.attributes.color;
       if (existing && existing.itemSize === 3 && existing.count === count) { flat.set(existing.array); }
       for (var vertex = 0; vertex < count; vertex += 1) {
@@ -1871,7 +1899,7 @@
         }
         var factor = 1 - OCCLUSION_STRENGTH_HARD * occlusion;
         lit[vertex * 3] = flat[vertex * 3] * factor; lit[vertex * 3 + 1] = flat[vertex * 3 + 1] * factor; lit[vertex * 3 + 2] = flat[vertex * 3 + 2] * factor;
-        if ((vertex & 255) === 255) { yield; }
+        if ((vertex & 15) === 15 && performance.now() - lastBakeYieldAt > 1.5) { yield; lastBakeYieldAt = performance.now(); }
       }
       attachOcclusionColors(mesh, flat, lit);
       yield;
@@ -2345,6 +2373,8 @@
       var offset = Math.sin(phase * 3) * data.moverAmplitude;
       if (rest) { target.position[axis] = rest[axis] + offset; } else { target.position[axis] = offset; }
     } else if (motion === "pulse") {
+      // A heart runs its own cardiac cycle (atria, then ventricles, valves in step); everything else swells and relaxes.
+      if (data.cardiac) { data.cardiac(phase); return; }
       data.body.scale.setScalar(1 + 0.07 * Math.sin(phase * 4));
     }
   }
@@ -2362,8 +2392,10 @@
     blood_blue: { color: 0x2563eb, radius: 0.05, speed: 0.9, opacity: 1, wobble: 0.02 }
   };
 
-  function createFlow(rawPath, medium) {
+  function createFlow(rawPath, medium, rampOptions) {
     var look = FLOW_LOOK[medium] || FLOW_LOOK.air;
+    // rampOptions { colorStart, colorEnd, rampFrom }: each marker's colour follows its place on the path (blue blood turning red in the lungs).
+    var ramp = rampOptions && rampOptions.colorEnd !== undefined ? { start: new THREE.Color(rampOptions.colorStart), end: new THREE.Color(rampOptions.colorEnd), from: rampOptions.rampFrom || 0.6, scratch: new THREE.Color() } : null;
     var vectors = vectorsFrom((Array.isArray(rawPath) ? rawPath : []).map(cleanPoint).filter(Boolean).slice(0, 12));
     var sampler = polylineSampler(vectors);
     var length = sampler.totalLength;
@@ -2373,7 +2405,7 @@
     var group = new THREE.Group();
     // The markers are streaks, as in the reference: one instanced, stretched sphere per particle, turned along the path.
     // (Opaque round beads, a guide line and an arrow cone read as a diagram, not as motion.)
-    var material = new THREE.MeshBasicMaterial({ color: look.color, transparent: true, opacity: look.opacity < 1 ? Math.min(look.opacity, 0.68) : 0.68, depthWrite: false });
+    var material = new THREE.MeshBasicMaterial({ color: ramp ? 0xffffff : look.color, transparent: true, opacity: look.opacity < 1 ? Math.min(look.opacity, 0.68) : 0.68, depthWrite: false });
     var streaks = new THREE.InstancedMesh(new THREE.SphereGeometry(look.radius, 10, 8), material, particleCount);
     streaks.frustumCulled = false; // the instances move; the base geometry's bounds would hide them
     streaks.userData.isFlowMarker = true;
@@ -2403,7 +2435,12 @@
         streakScale.copy(STREAK_STRETCH).multiplyScalar(sizeScale);
         streakMatrix.compose(scratch, streakQuaternion, streakScale);
         streaks.setMatrixAt(particleIndex, streakMatrix);
+        if (ramp) {
+          var along = ((fraction % 1) + 1) % 1, blend = clampNumber((along - ramp.from) / (1 - ramp.from), 0, 1);
+          streaks.setColorAt(particleIndex, ramp.scratch.copy(ramp.start).lerp(ramp.end, blend * blend * (3 - 2 * blend)));
+        }
       }
+      if (ramp && streaks.instanceColor) { streaks.instanceColor.needsUpdate = true; }
       streaks.instanceMatrix.needsUpdate = true;
     }
     update(0);
@@ -3746,82 +3783,307 @@
     }
   });
 
-  // The heart: ONE sculpted organ (about thirty blobs smooth-unioned: thick-walled ventricles with a septum, papillary muscles and
-  // an apex, two atria with their appendages, fat in the grooves), cut open on the front so the chambers show their walls, plus
-  // the great vessels as tapered sweeps in the artery / vein presets. Every vessel and chamber path is stored as a centreline
-  // (flow(heart, "aorta") rides it, parented, so it pulses with the heart instead of drifting off it).
+  // Valve leaflets, the three cusps of the aortic and pulmonary valves, and the chordae tendineae (thin strands from the papillary
+  // muscles to the free edges of the mitral and tricuspid leaflets). Returns the parts a cardiac cycle moves.
+  function heartInternals(c) {
+    var leafletMaterial = makeMaterial("tissue"); leafletMaterial.color.set(0xe9b9ae);
+    leafletMaterial.side = THREE.DoubleSide;
+    var valves = [];
+    function atrioventricularValve(name, annulus, leafletCount, papillaryTips) {
+      var group = new THREE.Group();
+      group.position.set(annulus[0], annulus[1], annulus[2]);
+      var tips = [];
+      for (var index = 0; index < leafletCount; index += 1) {
+        var span = leafletCount === 2 ? (index === 0 ? 2.5 : 1.8) : 1.9;
+        var startAngle = index * (Math.PI * 2 / leafletCount);
+        var geometry = new THREE.ConeGeometry(0.15, 0.2, 18, 1, true, startAngle, span);
+        geometry.rotateX(Math.PI); // apex down: the free edge hangs into the ventricle
+        geometry.translate(0, -0.12, 0);
+        var leaflet = new THREE.Mesh(geometry, leafletMaterial);
+        group.add(leaflet);
+        var middleAngle = startAngle + span / 2;
+        tips.push([annulus[0] + 0.04 * Math.sin(middleAngle), annulus[1] - 0.22, annulus[2] + 0.04 * Math.cos(middleAngle)]);
+      }
+      c.body.add(group);
+      // Chordae: three strands from each papillary tip fan out to the leaflet edges.
+      papillaryTips.forEach(function (tip, tipIndex) {
+        tips.forEach(function (edge, edgeIndex) {
+          if ((edgeIndex + tipIndex) % 2 === 1 && leafletCount === 2) { return; }
+          [0, 1].forEach(function (strand) {
+            var edgePoint = [edge[0] + (strand - 0.5) * 0.06, edge[1] + 0.02, edge[2] + (strand - 0.5) * 0.04];
+            var middle = [(tip[0] + edgePoint[0]) / 2 + (strand - 0.5) * 0.02, (tip[1] + edgePoint[1]) / 2, (tip[2] + edgePoint[2]) / 2];
+            c.body.add(sweepShape([tip, middle, edgePoint], [0.006, 0.005, 0.004], "tissue"));
+          });
+        });
+      });
+      valves.push({ name: name, group: group });
+    }
+    atrioventricularValve("mitral", [0.44, 0.2, -0.12], 2, [[0.3, -0.18, -0.02], [0.46, -0.18, 0.02]]);
+    atrioventricularValve("tricuspid", [-0.42, 0.14, 0.06], 3, [[-0.34, -0.25, 0.1], [-0.4, -0.4, 0.22]]);
+    // Semilunar valves: three bowl-shaped cusps in the root of the aorta and of the pulmonary trunk.
+    [["aortic", [0.14, 0.3, -0.02]], ["pulmonary", [-0.2, 0.3, 0.1]]].forEach(function (valve) {
+      var group = new THREE.Group();
+      group.position.set(valve[1][0], valve[1][1], valve[1][2]);
+      for (var cusp = 0; cusp < 3; cusp += 1) {
+        var angle = cusp * Math.PI * 2 / 3;
+        var bowl = new THREE.Mesh(new THREE.SphereGeometry(0.085, 14, 8, 0, Math.PI * 2, Math.PI / 2, Math.PI / 2 * 0.9), leafletMaterial);
+        bowl.position.set(Math.sin(angle) * 0.06, -0.02, Math.cos(angle) * 0.06);
+        bowl.scale.set(1, 1.1, 0.7);
+        bowl.rotation.y = angle;
+        group.add(bowl);
+      }
+      c.body.add(group);
+      valves.push({ name: valve[0], group: group });
+    });
+    c.valves = valves;
+  }
+
+  // One heartbeat (phase 0..1): the atria squeeze first, then the ventricles (with a slight twist), then everything relaxes; the
+  // mitral and tricuspid valves close as the ventricles squeeze and the aortic and pulmonary valves open. The chambers move by
+  // a vertex-shader displacement of the tissue mesh (one uniform), the valves by their own groups.
+  function heartCardiacCycle(c, tissue, baseScale) {
+    // The tissue shader (see patchTissueShader) already carries the displacement; the heart only owns its uniform, so no extra
+    // program is compiled when a heart appears.
+    var contraction = { value: new THREE.Vector2(0, 0) };
+    tissue.traverse(function (node) { if (node.isMesh && node.userData.isSculptSurface) { node.material.userData.heartContraction = contraction; } });
+    function bump(time, start, end) { return time > start && time < end ? Math.sin(Math.PI * (time - start) / (end - start)) : 0; }
+    var cycle = function (phase) {
+      // phase is the pulse clock (the generic pulse uses sin(phase * 4)): one beat per 2 pi / 4 of it.
+      var beat = ((phase * 4 / (Math.PI * 2)) % 1 + 1) % 1;
+      var atrial = bump(beat, 0.0, 0.14), ventricular = bump(beat, 0.12, 0.7);
+      contraction.value.set(atrial, ventricular);
+      c.body.scale.setScalar(baseScale * (1 - 0.03 * ventricular));
+      (c.valves || []).forEach(function (valve) {
+        var isAtrioventricular = valve.name === "mitral" || valve.name === "tricuspid";
+        // Atrioventricular valves hang closed while the ventricles squeeze and fall open against the wall as they fill.
+        var openness = isAtrioventricular ? 1 - clampNumber(ventricular * 3, 0, 1) : clampNumber(ventricular * 3, 0, 1);
+        if (isAtrioventricular) { valve.group.scale.set(1 + 0.3 * openness, 1 - 0.35 * openness, 1 + 0.3 * openness); }
+        else { valve.group.scale.set(1 + 0.25 * openness, 1 - 0.7 * openness, 1 + 0.25 * openness); }
+      });
+    };
+    cycle.state = contraction.value; // (atrial, ventricular) contraction, 0..1
+    return cycle;
+  }
+
+  // The great vessels, the coronary arteries and veins, and the chamber centrelines of the heart.
+  function heartVessels(c, groovePoints, surfacePoint) {
+    // Mottle a vessel: lightness drifts along it and a faint hue shift breaks the flat colour (arteries warmer, veins toward purple).
+    function mottleVessel(part, role, seed) {
+      part.traverse(function (node) {
+        if (!node.isMesh || !node.geometry.attributes.position) { return; }
+        var positions = node.geometry.attributes.position, colors = new Float32Array(positions.count * 3);
+        for (var vertex = 0; vertex < positions.count; vertex += 1) {
+          var x = positions.getX(vertex), y = positions.getY(vertex), z = positions.getZ(vertex);
+          var lightness = 0.84 + 0.12 * fractalNoise3(x * 4 + seed, y * 4, z * 4, 3);
+          var shift = 0.1 * fractalNoise3(x * 2.5 - seed, y * 2.5 + 3.1, z * 2.5, 2);
+          colors[vertex * 3] = lightness * (role === "vein" ? 1 - shift * 0.5 : 1 + shift * 0.6);
+          colors[vertex * 3 + 1] = lightness * (1 + shift * 0.4);
+          colors[vertex * 3 + 2] = lightness * (role === "vein" ? 1 + shift : 1 - shift * 0.5);
+        }
+        node.geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+      });
+    }
+    var vesselCounter = 0;
+    function vessel(name, path, radii, role, centrelineName) {
+      var part = sweepShape(path, radii, role);
+      mottleVessel(part, role, vesselCounter * 7.3);
+      vesselCounter += 1;
+      c.body.add(part);
+      // A vessel that leaves the frame ends in a clean cut: a dark lumen set slightly inside the open end, so it reads as a hollow tube.
+      var last = path[path.length - 1], before = path[path.length - 2], capRadius = radii[radii.length - 1];
+      var direction = new THREE.Vector3(last[0] - before[0], last[1] - before[1], last[2] - before[2]).normalize();
+      var lumenGeometry = new THREE.CircleGeometry(capRadius * 0.96, 20);
+      lumenGeometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(lumenGeometry.attributes.position.count * 3).fill(0.22), 3)); // the dark role, darkened
+      var lumenMaterial = makeMaterial("dark"); lumenMaterial.side = THREE.DoubleSide;
+      var lumen = new THREE.Mesh(lumenGeometry, lumenMaterial);
+      lumen.position.set(last[0] - direction.x * 0.03, last[1] - direction.y * 0.03, last[2] - direction.z * 0.03);
+      lumen.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), direction);
+      c.body.add(lumen);
+      c.centreline(centrelineName || name, path, radii[0]);
+      return part;
+    }
+    // Great vessels. The pulmonary arteries carry blood that still needs oxygen (blue), the pulmonary veins fresh blood (red).
+    vessel("aorta", [[0.14, 0.45, -0.02], [0.14, 0.98, -0.03], [-0.02, 1.3, -0.08], [-0.32, 1.22, -0.16], [-0.46, 0.8, -0.2], [-0.5, 0.25, -0.26]], [0.15, 0.145, 0.14, 0.13, 0.12, 0.105], "artery");
+    vessel("brachiocephalic", [[0.06, 1.25, -0.05], [0.09, 1.38, -0.04], [0.11, 1.52, -0.03]], [0.07, 0.065, 0.055], "artery");
+    vessel("left_carotid", [[-0.06, 1.28, -0.09], [-0.09, 1.4, -0.08], [-0.11, 1.52, -0.08]], [0.055, 0.05, 0.042], "artery");
+    vessel("left_subclavian", [[-0.2, 1.25, -0.13], [-0.34, 1.36, -0.13], [-0.52, 1.44, -0.13]], [0.06, 0.055, 0.045], "artery");
+    vessel("pulmonary_artery", [[-0.2, 0.45, 0.1], [-0.2, 0.88, 0.1], [-0.3, 1.14, 0.0], [-0.8, 1.2, -0.06], [-1.35, 1.1, -0.1]], [0.12, 0.115, 0.1, 0.085, 0.07], "vein");
+    vessel("left_pulmonary_artery", [[-0.28, 1.12, 0.0], [0.0, 1.26, -0.1], [0.55, 1.26, -0.2], [1.25, 1.1, -0.25]], [0.085, 0.075, 0.065, 0.055], "vein");
+    vessel("vena_cava", [[-0.62, 1.42, 0.0], [-0.62, 1.14, 0.02], [-0.6, 0.8, 0.05], [-0.55, 0.45, 0.08]], [0.12, 0.12, 0.12, 0.12], "vein");
+    vessel("inferior_vena_cava", [[-0.5, -0.8, -0.1], [-0.5, -0.5, -0.08], [-0.48, -0.1, -0.05]], [0.11, 0.11, 0.11], "vein");
+    vessel("pulmonary_veins", [[1.5, 0.85, -0.3], [1.0, 0.65, -0.24], [0.5, 0.45, -0.18]], [0.065, 0.07, 0.075], "artery");
+    vessel("pulmonary_veins_lower", [[1.5, 0.3, -0.36], [0.95, 0.42, -0.3], [0.52, 0.42, -0.2]], [0.058, 0.062, 0.068], "artery");
+    vessel("pulmonary_veins_upper_back", [[0.25, 1.05, -0.7], [0.3, 0.85, -0.5], [0.4, 0.68, -0.34]], [0.06, 0.065, 0.07], "artery");
+    vessel("pulmonary_veins_right_back", [[-0.35, 0.95, -0.7], [-0.1, 0.8, -0.52], [0.2, 0.62, -0.38]], [0.06, 0.065, 0.07], "artery");
+    // Coronary arteries (red) and veins (purple-blue) lying in the grooves, tapering as they branch.
+    vessel("coronary_lad", groovePoints.lad, [0.04, 0.034, 0.028, 0.022, 0.016], "artery");
+    vessel("diagonal_1", [groovePoints.lad[1], surfacePoint([0.42, 0.0, 0.58]), surfacePoint([0.62, -0.22, 0.5])], [0.024, 0.02, 0.014], "artery");
+    vessel("diagonal_2", [groovePoints.lad[2], surfacePoint([0.5, -0.5, 0.52]), surfacePoint([0.7, -0.72, 0.36])], [0.022, 0.018, 0.012], "artery");
+    vessel("coronary_circumflex", groovePoints.circumflex, [0.036, 0.03, 0.024, 0.018], "artery");
+    vessel("coronary_right", groovePoints.right_coronary, [0.04, 0.034, 0.028, 0.022, 0.016], "artery");
+    vessel("marginal_right", [groovePoints.right_coronary[2], surfacePoint([-0.58, -0.35, 0.5]), surfacePoint([-0.45, -0.7, 0.42])], [0.022, 0.018, 0.012], "artery");
+    vessel("great_cardiac_vein", groovePoints.cardiac_vein, [0.03, 0.028, 0.024, 0.018], "vein");
+    // Chamber paths for the flows: the blood's way through each chamber, one after the other.
+    c.centreline("right_atrium", [[-0.55, 0.45, 0.05], [-0.5, 0.15, 0.05], [-0.4, -0.05, 0.05]], 0.1);
+    c.centreline("right_ventricle", [[-0.4, -0.05, 0.05], [-0.38, -0.45, 0.08], [-0.25, -0.1, 0.1], [-0.2, 0.4, 0.1]], 0.1);
+    c.centreline("left_atrium", [[1.5, 0.85, -0.3], [1.0, 0.65, -0.24], [0.5, 0.45, -0.18]], 0.07);
+    c.centreline("left_ventricle", [[0.5, 0.45, -0.18], [0.46, -0.2, -0.05], [0.42, -0.6, 0.0], [0.25, -0.1, -0.03], [0.14, 0.45, -0.02]], 0.1);
+    c.anchor("left_ventricle", 0.38, -0.35, 0.0); c.anchor("right_ventricle", -0.33, -0.3, 0.1); c.anchor("left_atrium", 0.55, 0.55, -0.22); c.anchor("right_atrium", -0.5, 0.35, 0.05);
+    c.anchor("aorta", 0.14, 0.98, -0.03); c.anchor("pulmonary_artery", -0.2, 0.88, 0.1); c.anchor("vena_cava", -0.62, 1.14, 0.02);
+  }
+
+  // The heart: a medical-illustration build. One sculpted organ (thick-walled left ventricle, thin right ventricle wrapped over the
+  // front, septum, apex, two atria with frilly auricles) opened by two windows over the ventricles so the walls, trabeculae,
+  // papillary muscles and valves show, grooves carrying the coronary vessels, lumpy yellow epicardial fat, the great vessels as
+  // tapered sweeps with capped ends, and named centrelines that flow(heart, name) rides.
   var HEART_SCALE = 0.95;
+  function heartBodyBlobs() {
+    return [
+      // Ventricles: the left wall is thick (0.2), the right thin (0.08); the right one lies over the front of the left.
+      { shape: "ellipsoid", at: [0.3, -0.3, -0.05], radii: [0.55, 0.95, 0.55], rot: [0, 0, 0.5], wall: 0.2, name: "left_ventricle" },
+      { shape: "ellipsoid", at: [-0.3, -0.2, 0.18], radii: [0.52, 0.8, 0.42], rot: [0, 0, 0.3], wall: 0.08, name: "right_ventricle" },
+      { shape: "ellipsoid", at: [-0.03, -0.3, 0.08], radii: [0.1, 0.7, 0.34], rot: [0, 0, 0.4] },
+      { shape: "ellipsoid", at: [0.66, -1.08, 0.04], radii: [0.2, 0.26, 0.2], rot: [0, 0, 0.5] },
+      // Atria
+      { shape: "ellipsoid", at: [0.5, 0.6, -0.28], radii: [0.42, 0.3, 0.32], wall: 0.06, name: "left_atrium" },
+      { shape: "ellipsoid", at: [-0.55, 0.52, 0.08], radii: [0.34, 0.4, 0.32], wall: 0.06, name: "right_atrium" },
+      // Auricles: a lobe with scalloped bumps along its edge (the frilly look)
+      { shape: "capsule", from: [0.72, 0.62, 0.1], to: [0.5, 0.98, 0.3], radius: 0.1 },
+      { shape: "sphere", at: [0.78, 0.74, 0.16], radius: 0.07 }, { shape: "sphere", at: [0.66, 0.9, 0.26], radius: 0.065 }, { shape: "sphere", at: [0.54, 1.02, 0.32], radius: 0.06 }, { shape: "sphere", at: [0.62, 0.66, 0.24], radius: 0.06 },
+      { shape: "capsule", from: [-0.64, 0.8, 0.28], to: [-0.2, 0.92, 0.42], radius: 0.1 },
+      { shape: "sphere", at: [-0.5, 0.92, 0.38], radius: 0.07 }, { shape: "sphere", at: [-0.34, 0.99, 0.42], radius: 0.065 }, { shape: "sphere", at: [-0.2, 0.84, 0.46], radius: 0.06 }, { shape: "sphere", at: [-0.62, 0.7, 0.4], radius: 0.06 },
+      // Papillary muscles and the moderator band
+      { shape: "capsule", from: [0.35, -0.55, -0.12], to: [0.3, -0.18, -0.02], radius: 0.065 },
+      { shape: "capsule", from: [0.55, -0.55, -0.08], to: [0.46, -0.18, 0.02], radius: 0.055 },
+      { shape: "capsule", from: [-0.1, -0.62, 0.12], to: [-0.4, -0.4, 0.22], radius: 0.04 },
+      { shape: "capsule", from: [-0.3, -0.6, 0.0], to: [-0.34, -0.25, 0.1], radius: 0.05 },
+      // Trabeculae carneae: ridges and knobs on the inner walls (they live in the hollow chambers)
+      { shape: "capsule", from: [0.42, -0.75, -0.28], to: [0.52, -0.3, -0.3], radius: 0.03 },
+      { shape: "capsule", from: [0.15, -0.75, -0.3], to: [0.3, -0.4, -0.38], radius: 0.035 },
+      { shape: "capsule", from: [0.6, -0.35, -0.12], to: [0.66, -0.05, -0.1], radius: 0.03 },
+      { shape: "capsule", from: [-0.55, -0.7, 0.05], to: [-0.62, -0.3, 0.12], radius: 0.03 },
+      { shape: "capsule", from: [-0.45, -0.75, -0.08], to: [-0.2, -0.78, 0.02], radius: 0.03 },
+      // Roots of the great vessels
+      { shape: "capsule", from: [0.14, 0.2, -0.02], to: [0.13, 0.62, -0.03], radius: 0.17 },
+      { shape: "capsule", from: [-0.2, 0.2, 0.12], to: [-0.2, 0.66, 0.1], radius: 0.15 },
+      { shape: "capsule", from: [-0.6, 0.5, 0.05], to: [-0.62, 0.98, 0.02], radius: 0.14 },
+      { shape: "capsule", from: [-0.47, -0.25, -0.1], to: [-0.5, -0.05, -0.05], radius: 0.13 }
+    ];
+  }
+  // Openings: valves between chambers and through the vessel roots (always), and the two windows that open the ventricles.
+  function heartOpenings() {
+    return [
+      { shape: "sphere", at: [0.44, 0.2, -0.12], radius: 0.2, op: "subtract" },
+      { shape: "sphere", at: [-0.42, 0.14, 0.06], radius: 0.19, op: "subtract" },
+      { shape: "capsule", from: [0.14, 0.15, -0.02], to: [0.13, 0.66, -0.03], radius: 0.09, op: "subtract" },
+      { shape: "capsule", from: [-0.2, 0.15, 0.1], to: [-0.2, 0.68, 0.1], radius: 0.085, op: "subtract" }
+    ];
+  }
+  function heartWindows() {
+    return [
+      { shape: "ellipsoid", at: [-0.36, -0.28, 0.62], radii: [0.44, 0.6, 0.55], rot: [0, 0, 0.3], op: "subtract", blend: 0.05 },
+      { shape: "ellipsoid", at: [0.52, -0.32, 0.4], radii: [0.4, 0.62, 0.55], rot: [0, 0, 0.5], op: "subtract", blend: 0.05 }
+    ];
+  }
   define("heart", {
     defaultMotion: "pulse", container: false, anchors: ["left_ventricle", "right_ventricle", "left_atrium", "right_atrium", "aorta", "pulmonary_artery", "vena_cava"],
     params: { size: number(1, 0.4, 2.5) },
     build: function (c, p) {
-      var blobs = [
-        // Ventricles (hollow, the left wall thick), the septum between them and the apex.
-        { shape: "ellipsoid", at: [0.36, -0.25, -0.02], radii: [0.58, 0.86, 0.58], rot: [0, 0, -0.35], wall: 0.17, name: "left_ventricle" },
-        { shape: "ellipsoid", at: [-0.45, -0.2, 0.12], radii: [0.5, 0.8, 0.48], rot: [0, 0, 0.25], wall: 0.09, name: "right_ventricle" },
-        { shape: "ellipsoid", at: [-0.1, -0.25, 0.05], radii: [0.08, 0.7, 0.4], rot: [0, 0, -0.1] },
-        { shape: "ellipsoid", at: [0.48, -0.9, 0.0], radii: [0.28, 0.28, 0.26] },
-        // Atria and their appendages.
-        { shape: "ellipsoid", at: [0.55, 0.58, -0.25], radii: [0.4, 0.3, 0.32], wall: 0.07, name: "left_atrium" },
-        { shape: "ellipsoid", at: [-0.55, 0.55, 0.08], radii: [0.34, 0.4, 0.33], wall: 0.07, name: "right_atrium" },
-        { shape: "capsule", from: [0.68, 0.55, 0.1], to: [0.45, 0.92, 0.3], radius: 0.11 },
-        { shape: "capsule", from: [-0.62, 0.78, 0.3], to: [-0.2, 0.9, 0.42], radius: 0.1 },
-        // Papillary muscles and the moderator band inside the chambers.
-        { shape: "capsule", from: [0.35, -0.5, -0.1], to: [0.3, -0.2, 0.0], radius: 0.06 },
-        { shape: "capsule", from: [0.52, -0.55, -0.05], to: [0.46, -0.2, 0.05], radius: 0.05 },
-        { shape: "capsule", from: [-0.1, -0.6, 0.1], to: [-0.4, -0.4, 0.2], radius: 0.04 },
-        { shape: "capsule", from: [0.6, -0.3, -0.25], to: [0.55, -0.05, -0.2], radius: 0.05 },
-        // Vessel roots joining the chambers.
-        { shape: "capsule", from: [0.17, 0.2, -0.02], to: [0.16, 0.6, -0.03], radius: 0.17 },
-        { shape: "capsule", from: [-0.18, 0.2, 0.05], to: [-0.18, 0.62, 0.05], radius: 0.16 },
-        { shape: "capsule", from: [-0.6, 0.45, 0.05], to: [-0.62, 0.95, 0.02], radius: 0.14 },
-        { shape: "capsule", from: [-0.45, -0.25, -0.1], to: [-0.5, -0.05, -0.05], radius: 0.13 },
-        // Fat in the grooves between chambers, and low lumps in the walls (nothing on a heart is a clean ellipsoid).
-        { shape: "sphere", at: [0.25, 0.25, 0.1], radius: 0.1 },
-        { shape: "sphere", at: [-0.15, 0.2, 0.2], radius: 0.09 },
-        { shape: "sphere", at: [0.55, 0.15, 0.05], radius: 0.09 },
-        { shape: "sphere", at: [-0.5, 0.05, 0.25], radius: 0.08 },
-        { shape: "sphere", at: [0.7, -0.45, -0.1], radius: 0.14 },
-        { shape: "sphere", at: [-0.62, -0.35, 0.05], radius: 0.13 },
-        { shape: "sphere", at: [0.15, -0.8, 0.12], radius: 0.16 },
-        { shape: "sphere", at: [0.62, 0.05, -0.28], radius: 0.13 },
-        // Valves and outflow lumens: smooth openings between the chambers, and through the vessel roots.
-        { shape: "sphere", at: [0.45, 0.17, -0.12], radius: 0.2, op: "subtract" },
-        { shape: "sphere", at: [-0.42, 0.12, 0.06], radius: 0.19, op: "subtract" },
-        { shape: "capsule", from: [0.17, 0.15, -0.02], to: [0.16, 0.65, -0.03], radius: 0.09, op: "subtract" },
-        { shape: "capsule", from: [-0.18, 0.15, 0.05], to: [-0.18, 0.67, 0.05], radius: 0.09, op: "subtract" }
-      ];
-      var tissue = sculptShape(blobs, { blend: 0.12, slice: 0.4, noise: { amp: 0.018, freq: 3, octaves: 3 } }, "organic");
-      c.body.add(tissue);
-      function vessel(name, path, radii, role) {
-        var part = sweepShape(path, radii, role);
-        c.body.add(part);
-        c.centreline(name, path, radii[0]);
-        return part;
+      var bodyBlobs = heartBodyBlobs(), openings = heartOpenings();
+      var closedField = prepareSculpt(bodyBlobs.concat(openings), { blend: 0.12, noise: { amp: 0.018, freq: 3, octaves: 3 } }, "draft").field;
+      var heartCentre = new THREE.Vector3(0.05, -0.15, 0.0);
+      // Where the heart's outside surface is, from a guess near it: march toward the centre until the field turns negative.
+      function surfacePoint(guess) {
+        var start = new THREE.Vector3(guess[0], guess[1], guess[2]);
+        var toCentre = new THREE.Vector3().subVectors(heartCentre, start).normalize();
+        var from = start.clone().addScaledVector(toCentre, -0.8), step = 0.02, previous = from.clone();
+        for (var travelled = 0; travelled < 2.4; travelled += step) {
+          var point = from.clone().addScaledVector(toCentre, travelled);
+          if (closedField(point.x, point.y, point.z) < 0) {
+            var low = previous, high = point;
+            for (var bisection = 0; bisection < 8; bisection += 1) { var middle = low.clone().add(high).multiplyScalar(0.5); if (closedField(middle.x, middle.y, middle.z) < 0) { high = middle; } else { low = middle; } }
+            return high.toArray();
+          }
+          previous = point;
+        }
+        return guess;
       }
-      // Great vessels. The pulmonary artery carries blood that still needs oxygen (blue), the pulmonary veins the fresh blood (red).
-      vessel("aorta", [[0.17, 0.4, -0.02], [0.16, 0.95, -0.03], [0.0, 1.28, -0.08], [-0.3, 1.2, -0.15], [-0.45, 0.8, -0.2], [-0.48, 0.2, -0.25]], [0.15, 0.145, 0.14, 0.13, 0.12, 0.11], "artery");
-      vessel("brachiocephalic", [[0.08, 1.24, -0.05], [0.09, 1.34, -0.04], [0.1, 1.45, -0.03]], [0.07, 0.065, 0.06], "artery");
-      vessel("left_carotid", [[-0.04, 1.27, -0.09], [-0.08, 1.36, -0.08], [-0.12, 1.46, -0.08]], [0.055, 0.05, 0.045], "artery");
-      vessel("left_subclavian", [[-0.2, 1.24, -0.13], [-0.34, 1.34, -0.13], [-0.55, 1.42, -0.13]], [0.06, 0.055, 0.05], "artery");
-      vessel("pulmonary_artery", [[-0.18, 0.4, 0.05], [-0.18, 0.85, 0.05], [-0.3, 1.15, 0.0], [-1.15, 1.15, -0.05]], [0.12, 0.115, 0.1, 0.09], "vein");
-      vessel("left_pulmonary_artery", [[-0.3, 1.1, 0.0], [0.1, 1.2, -0.12], [1.15, 0.95, -0.2]], [0.08, 0.07, 0.06], "vein");
-      vessel("vena_cava", [[-0.62, 1.38, 0.0], [-0.62, 1.12, 0.02], [-0.6, 0.8, 0.05], [-0.55, 0.45, 0.08]], [0.12, 0.12, 0.12, 0.12], "vein");
-      vessel("inferior_vena_cava", [[-0.5, -0.8, -0.1], [-0.5, -0.5, -0.08], [-0.48, -0.1, -0.05]], [0.11, 0.11, 0.11], "vein");
-      vessel("pulmonary_veins", [[1.3, 0.85, -0.3], [0.9, 0.6, -0.22], [0.45, 0.3, -0.15]], [0.07, 0.075, 0.08], "artery");
-      vessel("pulmonary_veins_lower", [[1.25, 0.3, -0.35], [0.85, 0.4, -0.28], [0.5, 0.4, -0.2]], [0.06, 0.065, 0.07], "artery");
-      // Coronary arteries (red) and cardiac veins (blue), thin, on the flanks where the front cut leaves them.
-      vessel("coronary_left", [[0.3, 0.55, -0.1], [0.65, 0.15, -0.05], [0.85, -0.35, 0.0], [0.65, -0.85, 0.0]], [0.035, 0.032, 0.03, 0.025], "artery");
-      vessel("coronary_right", [[-0.1, 0.55, 0.0], [-0.55, 0.3, 0.05], [-0.8, -0.2, 0.05], [-0.65, -0.7, 0.05]], [0.035, 0.032, 0.03, 0.025], "artery");
-      vessel("cardiac_vein", [[0.5, 0.35, -0.15], [0.8, -0.1, -0.02], [0.72, -0.65, 0.0]], [0.03, 0.03, 0.025], "vein");
-      // Chamber paths for the flows: the blood's way through each chamber, one after the other.
-      c.centreline("right_atrium", [[-0.55, 0.45, 0.05], [-0.5, 0.15, 0.05], [-0.4, -0.05, 0.05]], 0.1);
-      c.centreline("right_ventricle", [[-0.4, -0.05, 0.05], [-0.38, -0.45, 0.08], [-0.25, -0.1, 0.08], [-0.18, 0.4, 0.05]], 0.1);
-      c.centreline("left_atrium", [[1.3, 0.85, -0.3], [0.9, 0.6, -0.22], [0.45, 0.3, -0.15]], 0.07);
-      c.centreline("left_ventricle", [[0.45, 0.3, -0.15], [0.42, -0.2, -0.05], [0.4, -0.6, 0.0], [0.25, -0.1, -0.03], [0.17, 0.4, -0.02]], 0.1);
-      c.body.scale.setScalar(p.size * HEART_SCALE);
-      c.anchor("left_ventricle", 0.35, -0.35, 0.0); c.anchor("right_ventricle", -0.35, -0.3, 0.08); c.anchor("left_atrium", 0.55, 0.45, -0.2); c.anchor("right_atrium", -0.5, 0.3, 0.05);
-      c.anchor("aorta", 0.16, 0.95, -0.03); c.anchor("pulmonary_artery", -0.18, 0.85, 0.05); c.anchor("vena_cava", -0.62, 1.2, 0.02);
+      // Guide paths for the surface vessels (guesses outside the surface), pulled onto it.
+      var grooveGuides = {
+        lad: [[0.05, 0.55, 0.5], [0.12, 0.1, 0.62], [0.25, -0.35, 0.58], [0.42, -0.75, 0.42], [0.62, -1.1, 0.2]],
+        cardiac_vein: [[0.1, 0.5, 0.45], [0.2, 0.05, 0.6], [0.34, -0.4, 0.55], [0.48, -0.8, 0.4]],
+        circumflex: [[0.3, 0.55, 0.05], [0.62, 0.35, 0.0], [0.9, 0.05, -0.15], [0.95, -0.35, -0.2]],
+        right_coronary: [[-0.05, 0.5, 0.35], [-0.4, 0.28, 0.45], [-0.72, 0.0, 0.4], [-0.82, -0.4, 0.3], [-0.65, -0.85, 0.2]]
+      };
+      var groovePoints = {};
+      Object.keys(grooveGuides).forEach(function (name) { groovePoints[name] = grooveGuides[name].map(surfacePoint); });
+      // The grooves themselves: slim subtractions along the vessel paths (the vessel then lies in them).
+      var grooves = [];
+      ["lad", "circumflex", "right_coronary"].forEach(function (name) {
+        for (var index = 0; index + 1 < groovePoints[name].length; index += 1) { grooves.push({ shape: "capsule", from: groovePoints[name][index], to: groovePoints[name][index + 1], radius: 0.034, op: "subtract", blend: 0.04 }); }
+      });
+      // Ventricular chambers for painting: a point inside one of these (and on the surface) is an inner wall.
+      var chambers = [{ at: [0.3, -0.3, -0.05], radii: [0.55 - 0.2, 0.95 - 0.2, 0.55 - 0.2], tilt: 0.5 }, { at: [-0.3, -0.2, 0.18], radii: [0.52 - 0.08, 0.8 - 0.08, 0.42 - 0.08], tilt: 0.3 }, { at: [0.5, 0.6, -0.28], radii: [0.36, 0.24, 0.26], tilt: 0 }, { at: [-0.55, 0.52, 0.08], radii: [0.28, 0.34, 0.26], tilt: 0 }];
+      function insideChamber(x, y, z) {
+        return chambers.some(function (chamber) {
+          var offsetX = x - chamber.at[0], offsetY = y - chamber.at[1];
+          // Undo the chamber's tilt about z (an ellipsoid rotated by +tilt), then test the scaled radius.
+          var localX = offsetX * Math.cos(chamber.tilt) + offsetY * Math.sin(chamber.tilt), localY = -offsetX * Math.sin(chamber.tilt) + offsetY * Math.cos(chamber.tilt);
+          var dx = localX / chamber.radii[0], dy = localY / chamber.radii[1], dz = (z - chamber.at[2]) / chamber.radii[2];
+          return dx * dx + dy * dy + dz * dz < 1.25;
+        });
+      }
+      // Paint: pale pink endocardium inside the chambers, dark muscle on the cut rims (deep below the closed surface), and a tint in the grooves' fat.
+      var windowShapes = heartWindows();
+      // How far (in model units) a point is from the surface of one of the two cutting windows.
+      function distanceToWindowSurface(x, y, z) {
+        var nearest = Infinity;
+        windowShapes.forEach(function (window) {
+          var tilt = window.rot[2], offsetX = x - window.at[0], offsetY = y - window.at[1];
+          var localX = offsetX * Math.cos(tilt) + offsetY * Math.sin(tilt), localY = -offsetX * Math.sin(tilt) + offsetY * Math.cos(tilt);
+          var dx = localX / window.radii[0], dy = localY / window.radii[1], dz = (z - window.at[2]) / window.radii[2];
+          nearest = Math.min(nearest, Math.abs(Math.sqrt(dx * dx + dy * dy + dz * dz) - 1) * Math.min(window.radii[0], window.radii[1], window.radii[2]));
+        });
+        return nearest;
+      }
+      function colorizer(x, y, z) {
+        // Where a window cut the wall: a band of dark red muscle, so the wall's thickness reads.
+        if (closedField(x, y, z) < 0.05 && distanceToWindowSurface(x, y, z) < 0.07) { return [0.55, 0.3, 0.28]; }
+        if (insideChamber(x, y, z)) { return [1.12, 1.45, 1.5]; } // the lining of a chamber: paler, pinker
+        return null;
+      }
+      var tissue = sculptShape(bodyBlobs.concat(openings, grooves, heartWindows()), { blend: 0.12, noise: { amp: 0.018, freq: 3, octaves: 3 }, colorizer: colorizer }, "organic");
+      c.body.add(tissue);
+      // Epicardial fat: lumpy yellow deposits along the grooves and the atrioventricular sulci.
+      var fatBlobs = [];
+      // Fat is not beads: many small lumps either side of the vessel, merged into flat ribbons that crowd the grooves.
+      function fatAlong(points, radius, every) {
+        for (var index = 0; index + 1 < points.length; index += 1) {
+          var tangent = new THREE.Vector3(points[index + 1][0] - points[index][0], points[index + 1][1] - points[index][1], points[index + 1][2] - points[index][2]);
+          for (var fraction = 0; fraction < 1; fraction += every) {
+            var along = new THREE.Vector3(points[index][0], points[index][1], points[index][2]).addScaledVector(tangent, fraction);
+            var outward = new THREE.Vector3().subVectors(along, heartCentre).normalize();
+            var sideways = new THREE.Vector3().crossVectors(outward, tangent).normalize();
+            [-1, 1].forEach(function (side) {
+              var jitter = hashUnit(index * 2 + (side > 0 ? 1 : 0), Math.round(fraction * 10), Math.round(radius * 1000));
+              var lump = radius * (0.55 + jitter * 0.7);
+              var position = along.clone().addScaledVector(outward, 0.012).addScaledVector(sideways, side * (0.05 + jitter * 0.04)).addScaledVector(tangent.clone().normalize(), (jitter - 0.5) * 0.06);
+              fatBlobs.push({ shape: "ellipsoid", at: position.toArray(), radii: [lump, lump, lump * 0.55], rot: [Math.atan2(outward.y, outward.z) * -1, Math.atan2(outward.x, outward.z), 0] });
+            });
+          }
+        }
+      }
+      fatAlong(groovePoints.lad, 0.05, 0.34); fatAlong(groovePoints.right_coronary, 0.055, 0.34);
+      fatAlong([surfacePoint([0.95, 0.6, 0.15]), surfacePoint([0.6, 1.0, 0.2])], 0.045, 0.4);
+      if (fatBlobs.length > 46) { fatBlobs.length = 46; }
+      c.body.add(sculptShape(fatBlobs, { blend: 0.07, noise: { amp: 0.02, freq: 9, octaves: 2 } }, "fat"));
+      heartInternals(c);
+      var baseScale = p.size * HEART_SCALE;
+      c.body.scale.setScalar(baseScale);
+      c.cardiac = heartCardiacCycle(c, tissue, baseScale);
+      c.cardiac(0);
+
+      heartVessels(c, groovePoints, surfacePoint);
     }
   });
 
@@ -4058,7 +4320,7 @@
 
   global.LessonParts = {
     kinds: kinds, roles: ROLE_NAMES, build: build, clampParams: clampParams, describe: describe, isPaletteMaterial: isPaletteMaterial,
-    primitive: primitive, sculpt: sculptShape, sculptGeometry: sculptGeometry, sculptBuildSlices: sculptBuildSlices, pendingSculptRefinements: pendingSculptRefinements, runSculptRefinements: runSculptRefinements, finishSculptRefinements: finishSculptRefinements, sculptLog: sculptLog, lathe: latheShape, extrude: extrudeShape, tube: tubeShape, sweep: sweepShape, surface: surfaceShape, subtract: subtract,
+    primitive: primitive, sculpt: sculptShape, sculptField: function (raw, options) { return prepareSculpt(raw, options, "draft").field; }, sculptGeometry: sculptGeometry, sculptBuildSlices: sculptBuildSlices, pendingSculptRefinements: pendingSculptRefinements, runSculptRefinements: runSculptRefinements, finishSculptRefinements: finishSculptRefinements, sculptLog: sculptLog, lathe: latheShape, extrude: extrudeShape, tube: tubeShape, sweep: sweepShape, surface: surfaceShape, subtract: subtract,
     cutaway: cutaway, applyGhost: applyGhost, clearGhost: clearGhost, applyMotion: applyMotion, createFlow: createFlow, flowMedia: FLOW_MEDIA, createWorld: createWorld,
     ownMeshes: ownMeshes, owningPart: outermostPartOf, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR,
     fitCamera: fitCamera, fitOrthographic: fitOrthographic, HERO_VIEW_DIRECTION: HERO_VIEW_DIRECTION, ORTHOGRAPHIC_FRUSTUM_HEIGHT: ORTHOGRAPHIC_FRUSTUM_HEIGHT, projectedBounds: projectedBounds, floatingParts: floatingParts, attach: attach, partBounds: partBounds, triangleCount: triangleCount,
@@ -4122,7 +4384,9 @@
         // The flow lives inside the body, in the body's own coordinates, so it grows, pulses and moves with the organ.
         // Its markers are kept at the scene's marker size by undoing the body's scale each frame (see updateFlows).
         var defaultMedium = /aorta|brachio|carotid|subclavian|left_|pulmonary_veins|coronary/.test(nameList[0]) && !/left_pulmonary_artery/.test(nameList[0]) ? "blood_red" : "blood_blue";
-        var created = Parts.createFlow(curve.getSpacedPoints(11).map(function (point) { return point.toArray(); }), Parts.flowMedia.indexOf(medium) >= 0 ? medium : defaultMedium);
+        // Blood that ends in the pulmonary artery is on its way to the lungs: it starts blue and turns red over the last third.
+        var turnsRed = nameList[nameList.length - 1] === "pulmonary_artery" && nameList.length > 1;
+        var created = Parts.createFlow(curve.getSpacedPoints(11).map(function (point) { return point.toArray(); }), Parts.flowMedia.indexOf(medium) >= 0 ? medium : defaultMedium, turnsRed ? { colorStart: 0x2563eb, colorEnd: 0xef4444, rampFrom: 0.62 } : null);
         body.add(created.group);
         flows.push({ flow: created, body: body });
         while (flows.length > 8) { var oldest = flows.shift(); (oldest.flow.group.parent || scene).remove(oldest.flow.group); oldest.flow.dispose(); }
@@ -4548,7 +4812,7 @@
   scene.add(new THREE.HemisphereLight(0xf8f7f2, 0xc8c5bc, 0.25));
   var keyLight = new THREE.DirectionalLight(0xfff6ea, 1.85); keyLight.position.set(7.5, 11.5, 8.5); scene.add(keyLight);
   var fillLight = new THREE.DirectionalLight(0xdce8ff, 0.55); fillLight.position.set(-9, 5.5, 6); scene.add(fillLight);
-  var rimLight = new THREE.DirectionalLight(0xfff2e2, 0.52); rimLight.position.set(-4, 7.5, -10.5); scene.add(rimLight);
+  var rimLight = new THREE.DirectionalLight(0xcfe0ff, 0.85); rimLight.position.set(-4, 7.5, -10.5); scene.add(rimLight);
 
    // Compile every shader the lesson can need now, while nothing is on screen, so no part's first
   // appearance stalls a frame.
