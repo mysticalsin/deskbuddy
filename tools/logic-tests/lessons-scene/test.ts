@@ -2500,3 +2500,60 @@ describe("R8 step 5: baked ambient occlusion", () => {
     LessonParts.setAmbientOcclusion(true);
   });
 });
+
+// ---------------------------------------------------------------------------
+// R8 step 6: the heart as one organ, with flows parented to stored centrelines
+// ---------------------------------------------------------------------------
+
+describe("R8 step 6: heart organ and parented flows", () => {
+  function makeWorldAndApi() {
+    const scene = new THREE.Scene();
+    const world = LessonParts.createWorld(scene);
+    const built = scope.LessonApi.create({ scene, world, hooks: { say() {}, photo() {}, label() {}, highlight() {}, view() {} } });
+    return { scene, world, built, api: built.api };
+  }
+
+  test("the heart is one sculpted organ of about thirty blobs, with great vessels in the artery and vein presets and no emissive", () => {
+    const { api, world } = makeWorldAndApi();
+    const heart = api.heart({ size: 3.5 });
+    LessonParts.finishSculptRefinements();
+    const roles = new Set<string>(); let sculptMeshes = 0;
+    heart.traverse((node: any) => { if (!node.isMesh) return; roles.add(node.material.userData.role); if (node.userData.isSculptSurface) sculptMeshes += 1; if (node.material.emissiveIntensity > 0 && node.material.emissive.getHex() !== 0) throw new Error("emissive on " + node.material.userData.role); });
+    expect(sculptMeshes, "one tissue organ").toBe(1);
+    expect(roles.has("artery") && roles.has("vein")).toBe(true);
+    expect(roles.has("hot") || roles.has("cold"), "no flat blood discs").toBe(false);
+    const refined = LessonParts.sculptLog.filter((entry: any) => entry.refined).pop();
+    expect(refined.triangles, "dense organ").toBeGreaterThan(15000);
+    expect(Object.keys(heart.userData.centrelines)).toEqual(expect.arrayContaining(["aorta", "pulmonary_artery", "vena_cava", "left_ventricle", "right_ventricle", "left_atrium", "right_atrium"]));
+    expect(world.parts.length).toBeGreaterThan(0);
+  });
+
+  test("flow(heart, name) rides the stored centreline, parented, over a full pulse cycle", () => {
+    const { api, built, scene, world } = makeWorldAndApi();
+    const heart = api.heart({ size: 2.5 });
+    for (const names of [["aorta"], ["vena_cava", "right_atrium", "right_ventricle", "pulmonary_artery"], ["left_ventricle"]]) {
+      const group = api.flow(heart, names.length === 1 ? names[0] : names, "blood_red");
+      expect(group.parent, "parented to the heart, not the scene").not.toBe(scene);
+      let ancestor = group.parent; let underHeart = false; while (ancestor) { if (ancestor === heart) underHeart = true; ancestor = ancestor.parent; }
+      expect(underHeart).toBe(true);
+    }
+    api.animate(heart, "pulse", { speed: 1 });
+    const body = heart.userData.body, centrelines = heart.userData.centrelines;
+    const curves: any = {};
+    for (const name of Object.keys(centrelines)) curves[name] = { curve: new THREE.CatmullRomCurve3(centrelines[name].points, false, "catmullrom", 0.5), radius: centrelines[name].radius };
+    const dense: any[] = [];
+    let worst = 0, checked = 0;
+    for (let timeMilliseconds = 0; timeMilliseconds <= 2000; timeMilliseconds += 125) {
+      world.update(timeMilliseconds); built.updateFlows(timeMilliseconds); heart.updateMatrixWorld(true);
+      const bodyScale = new THREE.Vector3().setFromMatrixScale(body.matrixWorld).x;
+      dense.length = 0;
+      for (const name of Object.keys(curves)) for (const point of curves[name].curve.getSpacedPoints(120)) dense.push({ point: point.clone().applyMatrix4(body.matrixWorld), radius: curves[name].radius * bodyScale });
+      heart.traverse((node: any) => { if (!node.isMesh || !node.userData.isFlowMarker) return; const matrix = new THREE.Matrix4(), position = new THREE.Vector3();
+        for (let index = 0; index < node.count; index += 1) { node.getMatrixAt(index, matrix); position.setFromMatrixPosition(matrix).applyMatrix4(node.matrixWorld);
+          let best = Infinity, bestRadius = 1; for (const sample of dense) { const distance = sample.point.distanceTo(position); if (distance < best) { best = distance; bestRadius = sample.radius; } }
+          worst = Math.max(worst, best / bestRadius); checked += 1; } });
+    }
+    expect(checked).toBeGreaterThan(100);
+    expect(worst, `worst marker distance in vessel radii: ${worst.toFixed(2)}`).toBeLessThanOrEqual(1);
+  });
+});

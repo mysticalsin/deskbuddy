@@ -594,13 +594,15 @@
     var materialCache = {};
     var context = {
       kind: kind, params: params, root: root, body: body,
-      anchors: {}, spinners: [], housing: [], updaters: [], role: roleOverride || null,
+      anchors: {}, centrelines: {}, spinners: [], housing: [], updaters: [], role: roleOverride || null,
       mover: null, moverAmplitude: 0.2, oscillateAxis: "y", oscillateScale: false,
       m: function (role) { if (!materialCache[role]) { materialCache[role] = makeMaterial(role); } return materialCache[role]; },
       // The part's main material: the caller's role, else the kind's default.
       main: function (defaultRole) { return context.m(roleOverride && ROLES[roleOverride] && roleOverride !== "cut" ? roleOverride : defaultRole); },
       spinner: function (ratio) { var group = new THREE.Group(); body.add(group); context.spinners.push({ object: group, ratio: ratio === undefined ? 1 : ratio }); return group; },
       anchor: function (name, x, y, z, parent) { var node = new THREE.Object3D(); node.name = name; node.position.set(x, y, z); (parent || body).add(node); context.anchors[name] = node; return node; },
+      // A named path through the part (body-local points) that flow(part, name) rides: a vessel's or a chamber's centreline.
+      centreline: function (name, points, radius) { context.centrelines[name] = { points: points.map(function (point) { return new THREE.Vector3(point[0], point[1], point[2]); }), radius: radius }; },
       housed: function (mesh) { context.housing.push(mesh); return mesh; },
       // A housing wall built open toward the camera (no boolean afterwards): see openShell.
       openShell: function (profile, material, segments) {
@@ -687,7 +689,7 @@
     var restPositions = {};
     if (context.mover) { restPositions.mover = context.mover.position.clone(); }
     context.root.userData = {
-      kind: kind, radialSegments: context.radialSegments, anchors: context.anchors, body: context.body, spinners: context.spinners, mover: context.mover,
+      kind: kind, radialSegments: context.radialSegments, anchors: context.anchors, centrelines: context.centrelines, body: context.body, spinners: context.spinners, mover: context.mover,
       moverAmplitude: context.moverAmplitude, oscillateAxis: context.oscillateAxis, oscillateScale: context.oscillateScale,
       updaters: context.updaters, housingMeshes: context.housing.length ? context.housing : null, restPositions: restPositions,
       container: spec.container, enclosure: spec.enclosure, seeThrough: context.seeThrough !== undefined ? context.seeThrough : spec.seeThrough, glass: !!context.glass, defaultMotion: spec.defaultMotion
@@ -3737,37 +3739,82 @@
     }
   });
 
+  // The heart: ONE sculpted organ (about thirty blobs smooth-unioned: thick-walled ventricles with a septum, papillary muscles and
+  // an apex, two atria with their appendages, fat in the grooves), cut open on the front so the chambers show their walls, plus
+  // the great vessels as tapered sweeps in the artery / vein presets. Every vessel and chamber path is stored as a centreline
+  // (flow(heart, "aorta") rides it, parented, so it pulses with the heart instead of drifting off it).
+  var HEART_SCALE = 0.95;
   define("heart", {
-    defaultMotion: "pulse", container: true, anchors: ["left_ventricle", "right_ventricle", "left_atrium", "right_atrium", "aorta", "pulmonary_artery", "vena_cava"],
+    defaultMotion: "pulse", container: false, anchors: ["left_ventricle", "right_ventricle", "left_atrium", "right_atrium", "aorta", "pulmonary_artery", "vena_cava"],
     params: { size: number(1, 0.4, 2.5) },
     build: function (c, p) {
-      var wallMaterial = c.main("organic");
-      function chamber(radius, scale, position, tiltZ, bloodRole) {
-        c.facingAngle = 0;
-        var wall = c.openShell(sphereShellProfile(radius, radius * 0.8), wallMaterial, 36);
-        wall.scale.set(scale[0], scale[1], scale[2]); wall.position.set(position[0], position[1], position[2]); wall.rotation.z = tiltZ;
-        var bloodProfile = [];
-        for (var step = 0; step <= 14; step += 1) { var angle = Math.PI * step / 14; bloodProfile.push([radius * 0.79 * Math.sin(angle), -radius * 0.79 * Math.cos(angle)]); }
-        var blood = c.openShell(bloodProfile, c.m(bloodRole), 28);
-        blood.scale.copy(wall.scale); blood.position.copy(wall.position); blood.rotation.copy(wall.rotation);
-        c.body.add(wall); c.body.add(blood);
-        return wall;
-      }
-      chamber(0.55, [0.9, 1.3, 0.9], [0.3, -0.25, 0], -0.3, "hot");
-      chamber(0.5, [0.85, 1.1, 0.85], [-0.42, -0.12, 0.2], 0.2, "cold");
-      chamber(0.3, [1, 0.9, 0.9], [0.42, 0.28, -0.18], 0, "hot");
-      chamber(0.32, [1, 0.9, 0.9], [-0.55, 0.22, 0.02], 0, "cold");
-      function vessel(path, radii, role) {
+      var blobs = [
+        // Ventricles (hollow, the left wall thick), the septum between them and the apex.
+        { shape: "ellipsoid", at: [0.36, -0.25, -0.02], radii: [0.58, 0.86, 0.58], rot: [0, 0, -0.35], wall: 0.17, name: "left_ventricle" },
+        { shape: "ellipsoid", at: [-0.45, -0.2, 0.12], radii: [0.5, 0.8, 0.48], rot: [0, 0, 0.25], wall: 0.09, name: "right_ventricle" },
+        { shape: "ellipsoid", at: [-0.1, -0.25, 0.05], radii: [0.08, 0.7, 0.4], rot: [0, 0, -0.1] },
+        { shape: "ellipsoid", at: [0.48, -0.9, 0.0], radii: [0.28, 0.28, 0.26] },
+        // Atria and their appendages.
+        { shape: "ellipsoid", at: [0.55, 0.58, -0.25], radii: [0.4, 0.3, 0.32], wall: 0.07, name: "left_atrium" },
+        { shape: "ellipsoid", at: [-0.55, 0.55, 0.08], radii: [0.34, 0.4, 0.33], wall: 0.07, name: "right_atrium" },
+        { shape: "capsule", from: [0.68, 0.55, 0.1], to: [0.45, 0.92, 0.3], radius: 0.11 },
+        { shape: "capsule", from: [-0.62, 0.78, 0.3], to: [-0.2, 0.9, 0.42], radius: 0.1 },
+        // Papillary muscles and the moderator band inside the chambers.
+        { shape: "capsule", from: [0.35, -0.5, -0.1], to: [0.3, -0.2, 0.0], radius: 0.06 },
+        { shape: "capsule", from: [0.52, -0.55, -0.05], to: [0.46, -0.2, 0.05], radius: 0.05 },
+        { shape: "capsule", from: [-0.1, -0.6, 0.1], to: [-0.4, -0.4, 0.2], radius: 0.04 },
+        { shape: "capsule", from: [0.6, -0.3, -0.25], to: [0.55, -0.05, -0.2], radius: 0.05 },
+        // Vessel roots joining the chambers.
+        { shape: "capsule", from: [0.17, 0.2, -0.02], to: [0.16, 0.6, -0.03], radius: 0.17 },
+        { shape: "capsule", from: [-0.18, 0.2, 0.05], to: [-0.18, 0.62, 0.05], radius: 0.16 },
+        { shape: "capsule", from: [-0.6, 0.45, 0.05], to: [-0.62, 0.95, 0.02], radius: 0.14 },
+        { shape: "capsule", from: [-0.45, -0.25, -0.1], to: [-0.5, -0.05, -0.05], radius: 0.13 },
+        // Fat in the grooves between chambers, and low lumps in the walls (nothing on a heart is a clean ellipsoid).
+        { shape: "sphere", at: [0.25, 0.25, 0.1], radius: 0.1 },
+        { shape: "sphere", at: [-0.15, 0.2, 0.2], radius: 0.09 },
+        { shape: "sphere", at: [0.55, 0.15, 0.05], radius: 0.09 },
+        { shape: "sphere", at: [-0.5, 0.05, 0.25], radius: 0.08 },
+        { shape: "sphere", at: [0.7, -0.45, -0.1], radius: 0.14 },
+        { shape: "sphere", at: [-0.62, -0.35, 0.05], radius: 0.13 },
+        { shape: "sphere", at: [0.15, -0.8, 0.12], radius: 0.16 },
+        { shape: "sphere", at: [0.62, 0.05, -0.28], radius: 0.13 },
+        // Valves and outflow lumens: smooth openings between the chambers, and through the vessel roots.
+        { shape: "sphere", at: [0.45, 0.17, -0.12], radius: 0.2, op: "subtract" },
+        { shape: "sphere", at: [-0.42, 0.12, 0.06], radius: 0.19, op: "subtract" },
+        { shape: "capsule", from: [0.17, 0.15, -0.02], to: [0.16, 0.65, -0.03], radius: 0.09, op: "subtract" },
+        { shape: "capsule", from: [-0.18, 0.15, 0.05], to: [-0.18, 0.67, 0.05], radius: 0.09, op: "subtract" }
+      ];
+      var tissue = sculptShape(blobs, { blend: 0.12, slice: 0.4, noise: { amp: 0.018, freq: 3, octaves: 3 } }, "organic");
+      c.body.add(tissue);
+      function vessel(name, path, radii, role) {
         var part = sweepShape(path, radii, role);
         c.body.add(part);
+        c.centreline(name, path, radii[0]);
         return part;
       }
-      vessel([[0.2, 0.35, 0], [0.2, 0.8, 0], [0.05, 1.1, 0], [-0.3, 1.0, 0], [-0.4, 0.62, 0]], [0.15, 0.14, 0.13, 0.12], "hot");
-      vessel([[-0.25, 0.28, 0.35], [-0.28, 0.62, 0.32], [-0.58, 0.88, 0.22]], [0.12, 0.11, 0.08], "cold");
-      vessel([[-0.62, 1.1, 0.02], [-0.6, 0.45, 0.02]], [0.1, 0.1], "cold");
-      c.body.scale.setScalar(p.size);
-      c.anchor("left_ventricle", 0.35, -0.3, 0.45); c.anchor("right_ventricle", -0.5, -0.1, 0.6); c.anchor("left_atrium", 0.45, 0.3, -0.1); c.anchor("right_atrium", -0.58, 0.25, 0.25);
-      c.anchor("aorta", 0.2, 0.9, 0); c.anchor("pulmonary_artery", -0.4, 0.75, 0.3); c.anchor("vena_cava", -0.62, 0.8, 0.02);
+      // Great vessels. The pulmonary artery carries blood that still needs oxygen (blue), the pulmonary veins the fresh blood (red).
+      vessel("aorta", [[0.17, 0.4, -0.02], [0.16, 0.95, -0.03], [0.0, 1.28, -0.08], [-0.3, 1.2, -0.15], [-0.45, 0.8, -0.2], [-0.48, 0.2, -0.25]], [0.15, 0.145, 0.14, 0.13, 0.12, 0.11], "artery");
+      vessel("brachiocephalic", [[0.08, 1.24, -0.05], [0.09, 1.34, -0.04], [0.1, 1.45, -0.03]], [0.07, 0.065, 0.06], "artery");
+      vessel("left_carotid", [[-0.04, 1.27, -0.09], [-0.08, 1.36, -0.08], [-0.12, 1.46, -0.08]], [0.055, 0.05, 0.045], "artery");
+      vessel("left_subclavian", [[-0.2, 1.24, -0.13], [-0.34, 1.34, -0.13], [-0.55, 1.42, -0.13]], [0.06, 0.055, 0.05], "artery");
+      vessel("pulmonary_artery", [[-0.18, 0.4, 0.05], [-0.18, 0.85, 0.05], [-0.3, 1.15, 0.0], [-1.15, 1.15, -0.05]], [0.12, 0.115, 0.1, 0.09], "vein");
+      vessel("left_pulmonary_artery", [[-0.3, 1.1, 0.0], [0.1, 1.2, -0.12], [1.15, 0.95, -0.2]], [0.08, 0.07, 0.06], "vein");
+      vessel("vena_cava", [[-0.62, 1.38, 0.0], [-0.62, 1.12, 0.02], [-0.6, 0.8, 0.05], [-0.55, 0.45, 0.08]], [0.12, 0.12, 0.12, 0.12], "vein");
+      vessel("inferior_vena_cava", [[-0.5, -0.8, -0.1], [-0.5, -0.5, -0.08], [-0.48, -0.1, -0.05]], [0.11, 0.11, 0.11], "vein");
+      vessel("pulmonary_veins", [[1.3, 0.85, -0.3], [0.9, 0.6, -0.22], [0.45, 0.3, -0.15]], [0.07, 0.075, 0.08], "artery");
+      vessel("pulmonary_veins_lower", [[1.25, 0.3, -0.35], [0.85, 0.4, -0.28], [0.5, 0.4, -0.2]], [0.06, 0.065, 0.07], "artery");
+      // Coronary arteries (red) and cardiac veins (blue), thin, on the flanks where the front cut leaves them.
+      vessel("coronary_left", [[0.3, 0.55, -0.1], [0.65, 0.15, -0.05], [0.85, -0.35, 0.0], [0.65, -0.85, 0.0]], [0.035, 0.032, 0.03, 0.025], "artery");
+      vessel("coronary_right", [[-0.1, 0.55, 0.0], [-0.55, 0.3, 0.05], [-0.8, -0.2, 0.05], [-0.65, -0.7, 0.05]], [0.035, 0.032, 0.03, 0.025], "artery");
+      vessel("cardiac_vein", [[0.5, 0.35, -0.15], [0.8, -0.1, -0.02], [0.72, -0.65, 0.0]], [0.03, 0.03, 0.025], "vein");
+      // Chamber paths for the flows: the blood's way through each chamber, one after the other.
+      c.centreline("right_atrium", [[-0.55, 0.45, 0.05], [-0.5, 0.15, 0.05], [-0.4, -0.05, 0.05]], 0.1);
+      c.centreline("right_ventricle", [[-0.4, -0.05, 0.05], [-0.38, -0.45, 0.08], [-0.25, -0.1, 0.08], [-0.18, 0.4, 0.05]], 0.1);
+      c.centreline("left_atrium", [[1.3, 0.85, -0.3], [0.9, 0.6, -0.22], [0.45, 0.3, -0.15]], 0.07);
+      c.centreline("left_ventricle", [[0.45, 0.3, -0.15], [0.42, -0.2, -0.05], [0.4, -0.6, 0.0], [0.25, -0.1, -0.03], [0.17, 0.4, -0.02]], 0.1);
+      c.body.scale.setScalar(p.size * HEART_SCALE);
+      c.anchor("left_ventricle", 0.35, -0.35, 0.0); c.anchor("right_ventricle", -0.35, -0.3, 0.08); c.anchor("left_atrium", 0.55, 0.45, -0.2); c.anchor("right_atrium", -0.5, 0.3, 0.05);
+      c.anchor("aorta", 0.16, 0.95, -0.03); c.anchor("pulmonary_artery", -0.18, 0.85, 0.05); c.anchor("vena_cava", -0.62, 1.2, 0.02);
     }
   });
 
@@ -4052,6 +4099,29 @@
 
       // ---- The helper API ----
 
+    // Joins the named centrelines of a part into one path (resampled smoothly to at most 12 points, the flow's limit).
+      function flowAlongCentrelines(part, names, medium) {
+        var centrelines = part.userData && part.userData.centrelines;
+        var nameList = (Array.isArray(names) ? names : [names]).map(String);
+        if (!centrelines || !nameList.length) { throw new Error("flow(part, name, medium): this part has no vessels to follow"); }
+        var points = [];
+        nameList.forEach(function (name) {
+          var line = centrelines[name];
+          if (!line) { throw new Error("flow: no vessel or chamber named \"" + name + "\"; try " + Object.keys(centrelines).join(", ")); }
+          line.points.forEach(function (point) { if (!points.length || points[points.length - 1].distanceTo(point) > 1e-4) { points.push(point); } });
+        });
+        var curve = new THREE.CatmullRomCurve3(points, false, "catmullrom", 0.5);
+        var body = part.userData.body;
+        // The flow lives inside the body, in the body's own coordinates, so it grows, pulses and moves with the organ.
+        // Its markers are kept at the scene's marker size by undoing the body's scale each frame (see updateFlows).
+        var defaultMedium = /aorta|brachio|carotid|subclavian|left_|pulmonary_veins|coronary/.test(nameList[0]) && !/left_pulmonary_artery/.test(nameList[0]) ? "blood_red" : "blood_blue";
+        var created = Parts.createFlow(curve.getSpacedPoints(11).map(function (point) { return point.toArray(); }), Parts.flowMedia.indexOf(medium) >= 0 ? medium : defaultMedium);
+        body.add(created.group);
+        flows.push({ flow: created, body: body });
+        while (flows.length > 8) { var oldest = flows.shift(); (oldest.flow.group.parent || scene).remove(oldest.flow.group); oldest.flow.dispose(); }
+        return created.group;
+      }
+
     var api = {
       PI: Math.PI,
       console: { log: function () {}, warn: function () {}, error: function () {} },
@@ -4119,6 +4189,9 @@
         return part;
       },
       flow: function (path, medium, options) {
+        // flow(part, "aorta" | ["vena_cava", "right_atrium", ...], medium): ride the part's stored centrelines. The flow is parented to
+        // the part's body, so it moves and pulses with it and can never leave the vessel.
+        if (path && path.isObject3D) { return flowAlongCentrelines(path, medium, options); }
         // A flow follows the parts: a point far from every part is pulled back next to them.
         var sceneBounds = world.bounds();
         var sceneRadius = sceneBounds.isEmpty() ? 3 : sceneBounds.getSize(new THREE.Vector3()).length() / 2;
@@ -4133,7 +4206,7 @@
         var created = Parts.createFlow(cleanedPath, Parts.flowMedia.indexOf(medium) >= 0 ? medium : "air");
         scene.add(created.group);
         flows.push({ flow: created });
-        while (flows.length > 8) { var oldest = flows.shift(); scene.remove(oldest.flow.group); oldest.flow.dispose(); }
+        while (flows.length > 8) { var oldest = flows.shift(); (oldest.flow.group.parent || scene).remove(oldest.flow.group); oldest.flow.dispose(); }
         return created.group;
       },
 
@@ -4360,7 +4433,10 @@
       if (!flows.length) { return; }
       var sceneBounds = world.bounds();
       var sizeScale = Parts.flowSizeScaleForRadius(sceneBounds.isEmpty() ? 3 : sceneBounds.getSize(new THREE.Vector3()).length() / 2);
-      flows.forEach(function (entry) { entry.flow.setSizeScale(sizeScale); entry.flow.update(nowMilliseconds); });
+      flows.forEach(function (entry) {
+        var bodyScale = entry.body ? Math.max(entry.body.scale.x, 1e-3) : 1;
+        entry.flow.setSizeScale(sizeScale / bodyScale); entry.flow.update(nowMilliseconds);
+      });
     }
 
     return { api: api, updateFlows: updateFlows, flowCount: function () { return flows.length; } };
