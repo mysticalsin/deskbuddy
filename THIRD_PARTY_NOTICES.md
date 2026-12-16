@@ -51,7 +51,7 @@ SOFTWARE.
 - Repository: https://github.com/mrdoob/three.js
 - Version: 0.187.0 (npm `three`, r187)
 - License: MIT, Copyright © 2010-2026 three.js authors
-- Vendored file: `leanring-buddy/Lessons/three.min.js` (799 KB, three.js plus the two libraries below; it also carries `RoomEnvironment` + `PMREMGenerator`, which build the studio light in code with no image file). npm `three@0.187.0` ships no
+- Vendored file: `leanring-buddy/Lessons/three.min.js` (799 KB, three.js plus the two libraries below; it also carries `RoomEnvironment` + `PMREMGenerator`, which build the studio light in code with no image file, and, since the R8 quality round, `NeutralToneMapping`, `WebGLRenderTarget`, `DepthTexture`, `DataTexture`, `MeshBVH` and half-float types; 803 KB). npm `three@0.187.0` ships no
   `three.module.min.js` (its module build is split over `three.module.js` and
   `three.core.js`, and ES module imports do not load from `file://` in a web view), so
   the classes `lesson-live.js` uses, plus `OrbitControls`, were bundled and minified into

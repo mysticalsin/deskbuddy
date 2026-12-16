@@ -876,6 +876,22 @@ describe("studio look needs", () => {
     }
   });
 
+  test("the bundle carries the R8 quality kit (Neutral tone mapping, render targets, BVH rays, half floats)", () => {
+    for (const name of ["WebGLRenderTarget", "DepthTexture", "DataTexture", "MeshDepthMaterial", "InstancedBufferAttribute", "MeshBVH", "Triangle", "Ray"]) {
+      expect(typeof THREE[name], name).toBe("function");
+    }
+    for (const name of ["NeutralToneMapping", "HalfFloatType", "FloatType"]) expect(typeof THREE[name], name).toBe("number");
+    expect(THREE.LinearSRGBColorSpace).toBe("srgb-linear");
+  });
+
+  test("a physical material takes clearcoat, sheen and anisotropy parameters", () => {
+    const material = new THREE.MeshPhysicalMaterial({ color: 0xc9655c, roughness: 0.42, clearcoat: 0.6, clearcoatRoughness: 0.25, sheen: 0.4, sheenColor: new THREE.Color(0xffb0a0), anisotropy: 0.6 });
+    expect(material.isMeshPhysicalMaterial).toBe(true);
+    expect(material.clearcoat).toBe(0.6);
+    expect(material.sheen).toBe(0.4);
+    expect(material.anisotropy).toBe(0.6);
+  });
+
   test("the page script builds its environment in code and loads nothing", () => {
     const pageScript = readFileSync(join(lessonsDirectory, "lesson-live.js"), "utf8");
     expect(pageScript).toMatch(/new THREE\.RoomEnvironment\(\)/);
