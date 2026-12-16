@@ -60,6 +60,8 @@
     if (!current) { return []; }
     return current.scene.children.filter(function (child) { return child.userData && child.userData.kind; });
   }
+  // The object, as framing and fill see it: solids only (air volumes, plumes and flames are not part of the frame).
+  function solidParts() { return window.LessonParts.solidPartsOf(parts()); }
   function meshesOf(part) {
     var meshes = [];
     part.traverse(function (node) { if (node.isMesh && !(node.userData && node.userData.isEdges)) { meshes.push(node); } });
@@ -165,7 +167,7 @@
       var camera = current.camera;
       camera.updateMatrixWorld(true);
       var minX = 9, maxX = -9, minY = 9, maxY = -9;
-      parts().forEach(function (part) {
+      solidParts().forEach(function (part) {
         part.updateMatrixWorld(true);
         meshesOf(part).forEach(function (mesh) {
           if (!mesh.geometry.boundingBox) { mesh.geometry.computeBoundingBox(); }

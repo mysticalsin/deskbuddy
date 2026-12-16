@@ -1342,6 +1342,36 @@
     return { position: center.clone().addScaledVector(direction, far), target: center };
   }
 
+  // The hero view of the reference studio: the engine seen from the upstream side, 17.6 degrees above, through an
+  // orthographic camera (so a long object keeps its proportions and parallel edges stay parallel). The camera's
+  // frustum is 6.4 tall at zoom 1, like the reference; fitting changes the zoom, not the distance.
+  var HERO_VIEW_DIRECTION = new THREE.Vector3(-0.355, 0.303, 0.885).normalize();
+  var ORTHOGRAPHIC_FRUSTUM_HEIGHT = 6.4;
+
+  // Where to put an orthographic camera so the given world points (the corners of every mesh's own box, over its whole
+  // motion: tighter than a box around everything) cover `fill` of the panel on the limiting axis: look from `direction`,
+  // aim at the middle of what the points cover on screen, and set the zoom. Returns {position, target, zoom}.
+  function fitOrthographic(points, settings) {
+    var direction = settings.direction && settings.direction.lengthSq() > 1e-6 ? settings.direction.clone().normalize() : HERO_VIEW_DIRECTION.clone();
+    var fill = settings.fill || 0.8, aspect = settings.aspect || 1;
+    if (!points.length) { return { position: direction.clone().multiplyScalar(12), target: new THREE.Vector3(), zoom: 1 }; }
+    var basis = new THREE.Matrix4().lookAt(direction, new THREE.Vector3(), new THREE.Vector3(0, 1, 0));
+    var rightAxis = new THREE.Vector3(), upAxis = new THREE.Vector3(), backAxis = new THREE.Vector3();
+    basis.extractBasis(rightAxis, upAxis, backAxis);
+    var low = new THREE.Vector3(Infinity, Infinity, Infinity), high = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
+    var everything = new THREE.Box3().setFromPoints(points);
+    points.forEach(function (point) {
+      var across = point.dot(rightAxis), upward = point.dot(upAxis), depth = point.dot(backAxis);
+      low.set(Math.min(low.x, across), Math.min(low.y, upward), Math.min(low.z, depth));
+      high.set(Math.max(high.x, across), Math.max(high.y, upward), Math.max(high.z, depth));
+    });
+    var target = rightAxis.clone().multiplyScalar((low.x + high.x) / 2).addScaledVector(upAxis, (low.y + high.y) / 2).addScaledVector(backAxis, (low.z + high.z) / 2);
+    var radius = Math.max(everything.getSize(new THREE.Vector3()).length() / 2, 0.6);
+    // Half the frustum height the panel needs: the limiting one of width and height at the requested fill.
+    var neededHalfHeight = Math.max((high.x - low.x) / (2 * aspect * fill), (high.y - low.y) / (2 * fill), 0.3);
+    return { position: target.clone().addScaledVector(direction, Math.max(radius * 3, 12)), target: target, zoom: (ORTHOGRAPHIC_FRUSTUM_HEIGHT / 2) / neededHalfHeight };
+  }
+
   // How much of the panel the object covers on its limiting axis: the larger of its projected width and height,
   // as a share of the panel's width and height (0..1).
   function fillFraction(parts, camera) {
@@ -1573,10 +1603,21 @@
   // the housing's box by more than `ratio` of the housing's size on any axis. Pipes, wires and ducts (they route out
   // of housings on purpose) and shafts (they stick out of what they drive) are not checked.
   var LEAVES_HOUSING_BY_DESIGN = { pipe: true, wire: true, duct: true, shaft: true, flame: true, jetPlume: true, airflow: true };
+  // A part's world box, with any open-sector shell counted as the full round shell it was cut from.
+  function closedBoxOf(part) {
+    var box = new THREE.Box3().setFromObject(part);
+    part.traverse(function (node) {
+      var closed = node.isMesh && node.geometry && node.geometry.userData && node.geometry.userData.closedBounds;
+      if (!closed) { return; }
+      var localBox = new THREE.Box3(new THREE.Vector3(-closed.radius, closed.low, -closed.radius), new THREE.Vector3(closed.radius, closed.high, closed.radius));
+      box.union(localBox.applyMatrix4(node.matrixWorld));
+    });
+    return box;
+  }
   function escapingParts(parts, ratio) {
     var allowed = ratio === undefined ? 0.1 : ratio;
     var boxes = new Map();
-    parts.forEach(function (part) { part.updateMatrixWorld(true); boxes.set(part, new THREE.Box3().setFromObject(part)); });
+    parts.forEach(function (part) { part.updateMatrixWorld(true); boxes.set(part, closedBoxOf(part)); });
     var escaping = [];
     parts.forEach(function (part) {
       if (LEAVES_HOUSING_BY_DESIGN[part.userData.kind] || String(part.userData.kind).indexOf("primitive:") === 0 && part.userData.seeThrough) { return; }
@@ -1823,7 +1864,14 @@
   var OPEN_SECTOR_DEGREES = 130;
   // The middle of the opening, in the part's own frame (angle from local +z around local y), per kind axis:
   // after the axis turn it points toward the default camera (front, a little up or to the right).
-  var FACING_ANGLE_BY_AXIS = { y: 0.35, x: -Math.PI / 4, z: Math.PI };
+  // Derived from the hero direction so cuts face the camera: an axis-y shell opens toward the camera's side, an axis-x
+  // shell (turned about z) toward its up and front, an axis-z shell (turned about x) as close to it as a sideways
+  // opening can get.
+  var FACING_ANGLE_BY_AXIS = {
+    y: Math.atan2(HERO_VIEW_DIRECTION.x, HERO_VIEW_DIRECTION.z),
+    x: -Math.atan2(HERO_VIEW_DIRECTION.y, HERO_VIEW_DIRECTION.z),
+    z: Math.atan2(HERO_VIEW_DIRECTION.x, -HERO_VIEW_DIRECTION.y)
+  };
 
   function polygonArea(points) {
     var area = 0;
@@ -1922,6 +1970,11 @@
     geometry.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
     geometry.setAttribute("uv", new THREE.Float32BufferAttribute(new Float32Array(positions.length / 3 * 2), 2));
     geometry.setIndex(indices);
+    // The box of the same shell closed all the way round, in its own frame: the opening takes the wall away on one side,
+    // which would otherwise shrink the housing's box and make a part sitting inside look as if it stuck out.
+    var closedRadius = 0, closedLow = Infinity, closedHigh = -Infinity;
+    profile.forEach(function (pair) { closedRadius = Math.max(closedRadius, pair[0]); closedLow = Math.min(closedLow, pair[1]); closedHigh = Math.max(closedHigh, pair[1]); });
+    geometry.userData.closedBounds = { radius: closedRadius, low: closedLow, high: closedHigh };
     return geometry;
   }
 
@@ -3258,7 +3311,35 @@
       return box;
     }
 
-    return { parts: parts, pendingCuts: function () { return cutJobs.length; }, register: register, unregister: unregister, checkHousings: checkHousings, animate: animate, motionOf: motionOf, update: update, bounds: bounds, frameBounds: frameBounds, boundsOf: boundsOf };
+    // What the hero camera frames: the corners of every mesh's own box, solids only (the reference leaves air volumes,
+    // flows and plumes out so the engine fills the panel), over the whole of each part's motion. Only air and fire
+    // present: frame those.
+    function framePoints() {
+      var solids = solidPartsOf(parts), chosen = solids.length ? solids : parts;
+      var points = [];
+      function addMeshCorners(part) {
+        var data = part.userData, saved = null;
+        if (data.baseScale && data.growFactor !== undefined && data.growFactor < 1) { saved = part.scale.clone(); part.scale.copy(data.baseScale); }
+        part.updateMatrixWorld(true);
+        ownMeshes(part).forEach(function (mesh) {
+          if (!mesh.geometry.boundingBox) { mesh.geometry.computeBoundingBox(); }
+          var box = mesh.geometry.boundingBox;
+          [box.min.x, box.max.x].forEach(function (x) { [box.min.y, box.max.y].forEach(function (y) { [box.min.z, box.max.z].forEach(function (z) {
+            points.push(new THREE.Vector3(x, y, z).applyMatrix4(mesh.matrixWorld));
+          }); }); });
+        });
+        if (saved) { part.scale.copy(saved); part.updateMatrixWorld(true); }
+      }
+      chosen.forEach(function (part) {
+        var entry = motions.get(part);
+        if (!entry || entry.motion === "path") { addMeshCorners(part); return; }
+        for (var step = 0; step < 16; step += 1) { applyMotion(part, entry.motion, (step / 16) * Math.PI); addMeshCorners(part); }
+        applyMotion(part, entry.motion, lastSeconds * entry.speed);
+      });
+      return points;
+    }
+
+    return { parts: parts, pendingCuts: function () { return cutJobs.length; }, register: register, unregister: unregister, checkHousings: checkHousings, animate: animate, motionOf: motionOf, update: update, bounds: bounds, frameBounds: frameBounds, framePoints: framePoints, boundsOf: boundsOf };
   }
 
   function describe() {
@@ -3272,7 +3353,7 @@
     primitive: primitive, sculpt: sculptShape, sculptGeometry: sculptGeometry, sculptLog: sculptLog, lathe: latheShape, extrude: extrudeShape, tube: tubeShape, sweep: sweepShape, surface: surfaceShape, subtract: subtract,
     cutaway: cutaway, applyGhost: applyGhost, clearGhost: clearGhost, applyMotion: applyMotion, createFlow: createFlow, flowMedia: FLOW_MEDIA, createWorld: createWorld,
     ownMeshes: ownMeshes, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR,
-    fitCamera: fitCamera, projectedBounds: projectedBounds, floatingParts: floatingParts, attach: attach, partBounds: partBounds, triangleCount: triangleCount,
+    fitCamera: fitCamera, fitOrthographic: fitOrthographic, HERO_VIEW_DIRECTION: HERO_VIEW_DIRECTION, ORTHOGRAPHIC_FRUSTUM_HEIGHT: ORTHOGRAPHIC_FRUSTUM_HEIGHT, projectedBounds: projectedBounds, floatingParts: floatingParts, attach: attach, partBounds: partBounds, triangleCount: triangleCount,
     frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, fillFraction: fillFraction, solidFill: solidFill, solidPartsOf: solidPartsOf, flowSphereMarkers: flowSphereMarkers, contrastProbe: contrastProbe, darkPixelShare: darkPixelShare, labelDotOwnership: labelDotOwnership, escapingParts: escapingParts, inside: inside, snapshotMotion: snapshotMotion, changedParts: changedParts, motionParts: motionParts, glassEnclosures: glassEnclosures, edgeSourceGeometry: edgeSourceGeometry, openShell: openShell, airfoilBladeGeometry: airfoilBladeGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
   };
 })(typeof window !== "undefined" ? window : globalThis);
@@ -3461,11 +3542,14 @@
   renderer.toneMappingExposure = 1.06;
 
   var scene = new THREE.Scene(); // background stays null: the desktop shows through
-  var camera = new THREE.PerspectiveCamera(40, 1, 0.1, 300);
-  camera.position.set(2.5, 3, 9);
+  // Orthographic, like the reference studio: no perspective squash on a long object, parallel edges stay parallel, and
+  // the framing is a zoom, not a distance. The frustum is 6.4 tall at zoom 1 (the reference's frustumSize).
+  var halfFrustumHeight = Parts.ORTHOGRAPHIC_FRUSTUM_HEIGHT / 2;
+  var camera = new THREE.OrthographicCamera(-halfFrustumHeight, halfFrustumHeight, halfFrustumHeight, -halfFrustumHeight, 0.1, 300);
+  camera.position.copy(Parts.HERO_VIEW_DIRECTION).multiplyScalar(14);
 
   var controls = new THREE.OrbitControls(camera, canvas);
-  controls.target.set(0, 0.4, 0);
+  controls.target.set(0, 0, 0);
   controls.enableDamping = true;
   controls.dampingFactor = 0.12;
   controls.enablePan = true;    // right-drag
@@ -3628,7 +3712,9 @@
       view: function (position, target) {
         explicitViewThisBeat = true;
         if (!position) { frameScene(); return; }
-        moveCamera(position, target);
+        // The model names a camera position and target: keep what a perspective camera there would have shown, as a zoom.
+        var distance = new THREE.Vector3().subVectors(position, target).length();
+        moveCamera(position, target, halfFrustumHeight / Math.max(distance * Math.tan(20 * Math.PI / 180), 0.05));
       }
     }
   });
@@ -3640,8 +3726,8 @@
   function easeInOut(progress) { return progress < 0.5 ? 4 * progress * progress * progress : 1 - Math.pow(-2 * progress + 2, 3) / 2; }
   function startTween(durationMilliseconds, update) { tweens.push({ startTime: performance.now(), duration: durationMilliseconds, update: update }); }
 
-  function moveCamera(toPosition, toTarget) {
-    cameraTween = { startTime: performance.now(), duration: 700, fromPosition: camera.position.clone(), toPosition: toPosition, fromTarget: controls.target.clone(), toTarget: toTarget };
+  function moveCamera(toPosition, toTarget, toZoom) {
+    cameraTween = { startTime: performance.now(), duration: 700, fromPosition: camera.position.clone(), toPosition: toPosition, fromTarget: controls.target.clone(), toTarget: toTarget, fromZoom: camera.zoom, toZoom: toZoom || camera.zoom };
   }
   // The user may turn the object; framing keeps working from whatever direction they chose, so a new part
   // never ends up outside the panel.
@@ -3651,8 +3737,8 @@
     var box = world.frameBounds();
     if (box.isEmpty()) { return; }
     var direction = new THREE.Vector3().subVectors(camera.position, controls.target);
-    var fit = Parts.fitCamera(box, { fov: camera.fov, aspect: camera.aspect, direction: direction });
-    moveCamera(fit.position, fit.target);
+    var fit = Parts.fitOrthographic(world.framePoints(), { aspect: (camera.right - camera.left) / (camera.top - camera.bottom), direction: direction, fill: 0.8 });
+    moveCamera(fit.position, fit.target, fit.zoom);
     placeContactShadow();
   }
 
@@ -3790,7 +3876,9 @@
     if (width === lastCanvasWidth && height === lastCanvasHeight) { return; }
     lastCanvasWidth = width; lastCanvasHeight = height;
     renderer.setSize(width, height, false);
-    camera.aspect = width / height;
+    var aspect = width / height;
+    camera.left = -halfFrustumHeight * aspect; camera.right = halfFrustumHeight * aspect;
+    camera.top = halfFrustumHeight; camera.bottom = -halfFrustumHeight;
     camera.updateProjectionMatrix();
     // The panel changed shape: fit the object to the new shape too.
     if (world.parts.length) { scheduleFraming(); }
@@ -3816,6 +3904,8 @@
       var progress = easeInOut(Math.min(1, (nowMilliseconds - cameraTween.startTime) / cameraTween.duration));
       camera.position.lerpVectors(cameraTween.fromPosition, cameraTween.toPosition, progress);
       controls.target.lerpVectors(cameraTween.fromTarget, cameraTween.toTarget, progress);
+      var nextZoom = cameraTween.fromZoom + (cameraTween.toZoom - cameraTween.fromZoom) * progress;
+      if (Math.abs(nextZoom - camera.zoom) > 1e-6) { camera.zoom = nextZoom; camera.updateProjectionMatrix(); }
       if (progress >= 1) { cameraTween = null; }
     }
     controls.update();

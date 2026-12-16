@@ -62,19 +62,22 @@ export function checkProgram(programText: string): HeadlessReport {
   const fillFractionAtAspects: Record<string, number> = {};
   const solidFillAtAspects: HeadlessReport["solidFillAtAspects"] = {};
   let labelDots: HeadlessReport["labelDots"] = [];
+  // The page's own camera: orthographic, from the hero direction, framed on the solids at 0.8 of the limiting axis.
+  const frustumHalfHeight = Parts.ORTHOGRAPHIC_FRUSTUM_HEIGHT / 2;
   for (const aspect of [0.7, 1, 1.56, 2.4]) {
-    const camera = new THREE.PerspectiveCamera(40, aspect, 0.1, 300);
-    const fit = Parts.fitCamera(box, { fov: 40, aspect, direction: new THREE.Vector3(0.25, 0.35, 1) });
-    camera.position.copy(fit.position); camera.lookAt(fit.target); camera.updateMatrixWorld(true); camera.updateProjectionMatrix();
-    const projected = Parts.projectedBounds(world.parts, camera);
-    fillFractionAtAspects[String(aspect)] = Math.round(Parts.fillFraction(world.parts, camera) * 100) / 100;
+    const camera = new THREE.OrthographicCamera(-frustumHalfHeight * aspect, frustumHalfHeight * aspect, frustumHalfHeight, -frustumHalfHeight, 0.1, 300);
+    const fit = Parts.fitOrthographic(world.framePoints(), { aspect, direction: Parts.HERO_VIEW_DIRECTION, fill: 0.8 });
+    camera.zoom = fit.zoom; camera.position.copy(fit.position); camera.lookAt(fit.target); camera.updateMatrixWorld(true); camera.updateProjectionMatrix();
+    const solids = Parts.solidPartsOf(world.parts);
+    const projected = Parts.projectedBounds(solids, camera);
+    fillFractionAtAspects[String(aspect)] = Math.round(Parts.fillFraction(solids, camera) * 100) / 100;
     solidFillAtAspects[String(aspect)] = Parts.solidFill(world.parts, camera);
     if (aspect === 1.56) {
       const entries = labelRequests.map((request) => {
-        const projected = new THREE.Vector3();
-        request.object.getWorldPosition(projected);
-        projected.project(camera);
-        return { text: request.text, object: request.object, ndcX: projected.x, ndcY: projected.y };
+        const projectedLabel = new THREE.Vector3();
+        request.object.getWorldPosition(projectedLabel);
+        projectedLabel.project(camera);
+        return { text: request.text, object: request.object, ndcX: projectedLabel.x, ndcY: projectedLabel.y };
       });
       labelDots = Parts.labelDotOwnership(entries, camera, world.parts);
     }

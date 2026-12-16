@@ -834,6 +834,8 @@ describe("saved lesson programs meet the design budgets", () => {
   // Topics whose real thing moves: at least one part must move on its own.
 const partsThatMove = new Set(["engine.js", "fridge.js", "heart.js", "lungs.js", "bicycle.js"]);
 const knownEscapes: Record<string, string[]> = {};
+const looseSolidFill: Record<string, number> = { "bicycle.js": 0.6 };
+const thinSolidFill: Record<string, number> = { "heart.js": 0.4, "kidney.js": 0.35, "fridge.js": 0.44 };
 
   test("there are fixtures to check", () => {
     expect(fixtureNames.length).toBeGreaterThanOrEqual(5);
@@ -849,6 +851,13 @@ const knownEscapes: Record<string, string[]> = {};
       for (const [aspect, fits] of Object.entries(report.fitsPanelAtAspects)) expect(fits, `panel aspect ${aspect}`).toBe(true);
       expect(report.fillFractionAtAspects["1.56"], "fills the panel").toBeGreaterThanOrEqual(0.55);
       expect(report.fillFractionAtAspects["1.56"]).toBeLessThanOrEqual(0.8);
+      // The hero camera frames the solids at 0.80 of the limiting axis; spinning wheels and pulsing organs sweep a larger
+      // envelope than their pose, so a few fixtures read lower. The other axis must also carry the object (0.45): the
+      // heart and kidney fixtures are flat or tall and are recomposed in the organ round.
+      const solidAtDefaultAspect = report.solidFillAtAspects["1.56"];
+      expect(solidAtDefaultAspect.limiting, "solid fill, limiting axis").toBeGreaterThanOrEqual(looseSolidFill[fixtureName] ?? 0.74);
+      expect(solidAtDefaultAspect.limiting).toBeLessThanOrEqual(0.84);
+      expect(solidAtDefaultAspect.other, "solid fill, other axis").toBeGreaterThanOrEqual(thinSolidFill[fixtureName] ?? 0.45);
       expect(report.glassEnclosures, "transparent housings with parts inside").toEqual([]);
       if (partsThatMove.has(fixtureName)) expect(report.motionParts.length, "parts that move by themselves").toBeGreaterThan(0);
       for (const milliseconds of report.sculptMs) expect(milliseconds).toBeLessThan(120);
@@ -1666,5 +1675,82 @@ describe("design metrics", () => {
     expect(typeof report.flowSphereMarkers).toBe("number");
     expect(report.contrast.ratio).toBeGreaterThan(1);
     expect(Array.isArray(report.labelDots)).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round 5 item 1: orthographic hero camera, framed on the solids
+// ---------------------------------------------------------------------------
+
+describe("orthographic hero camera", () => {
+  function orthographicCameraFor(fit: any, aspect: number) {
+    const camera = new THREE.OrthographicCamera(-3.2 * aspect, 3.2 * aspect, 3.2, -3.2, 0.1, 300);
+    camera.zoom = fit.zoom;
+    camera.position.copy(fit.position);
+    camera.lookAt(fit.target);
+    camera.updateMatrixWorld(true);
+    camera.updateProjectionMatrix();
+    return camera;
+  }
+  function jetLikeWorld() {
+    const scene = new THREE.Scene();
+    const world = LessonParts.createWorld(scene);
+    const hull = LessonParts.build("cutawayShell", { length: 5.9, radius: 1.2 }, null);
+    world.register(hull, {});
+    const air = LessonParts.build("airflow", { length: 12, radius: 1 }, null);
+    air.position.set(7, 0, 0);
+    world.register(air, {});
+    return { world, hull, air };
+  }
+
+  test("the hero direction is the reference's: upstream side, 17 degrees up", () => {
+    const direction = LessonParts.HERO_VIEW_DIRECTION;
+    expect(direction.length()).toBeCloseTo(1, 4);
+    expect(direction.x).toBeLessThan(0);
+    expect(Math.asin(direction.y) * 180 / Math.PI).toBeGreaterThan(15);
+    expect(Math.asin(direction.y) * 180 / Math.PI).toBeLessThan(20);
+  });
+
+  test("framePoints leaves out airflow and plumes, so the engine is framed, not its air", () => {
+    const { world, hull } = jetLikeWorld();
+    const points = world.framePoints();
+    expect(points.length).toBeGreaterThan(0);
+    expect(Math.max(...points.map((point: any) => point.x))).toBeLessThan(hull.position.x + 4); // nowhere near the air at x 7..13
+    expect(world.frameBounds().getSize(new THREE.Vector3()).x).toBeGreaterThan(10); // the old box still includes the air
+  });
+
+  for (const aspect of [0.7, 1, 1.56, 2.4]) {
+    test(`fitOrthographic puts the solids' limiting axis at 0.80 of a ${aspect} panel and fits`, () => {
+      const { world, hull, air } = jetLikeWorld();
+      const fit = LessonParts.fitOrthographic(world.framePoints(), { aspect, direction: LessonParts.HERO_VIEW_DIRECTION, fill: 0.8 });
+      const camera = orthographicCameraFor(fit, aspect);
+      const solid = LessonParts.solidFill(world.parts, camera);
+      expect(solid.limiting).toBeGreaterThan(0.66);
+      expect(solid.limiting).toBeLessThanOrEqual(0.801);
+      const projected = LessonParts.projectedBounds([hull], camera);
+      for (const value of [projected.minX, projected.maxX, projected.minY, projected.maxY]) expect(Math.abs(value)).toBeLessThanOrEqual(0.9);
+      expect(air).toBeTruthy();
+    });
+  }
+
+  test("a part that fills the round of an open housing is inside it, even though the opening took part of the wall away", () => {
+    const world = LessonParts.createWorld(new THREE.Scene());
+    const shell = LessonParts.build("cutawayShell", { length: 4, radius: 1.5, axis: "x" }, null);
+    world.register(shell, {}); // already open by construction: nothing is cut
+    const ring = LessonParts.build("bladeRing", { radius: 1.45, axis: "x" }, null);
+    world.register(ring, {});
+    expect(LessonParts.escapingParts(world.parts).map((part: any) => part.userData.kind)).toEqual([]);
+  });
+
+  test("housings open toward the hero camera on every axis they can", () => {
+    for (const axis of ["x", "y"]) {
+      for (const kindName of ["cutawayShell", "tank", "motor", "compressor"]) {
+        const part = LessonParts.build(kindName, { axis }, null);
+        const facing = new THREE.Vector3(...part.userData.facing);
+        expect(facing.dot(LessonParts.HERO_VIEW_DIRECTION), `${kindName} axis ${axis}`).toBeGreaterThan(0.9);
+      }
+    }
+    const lying = LessonParts.build("cutawayShell", { axis: "z" }, null);
+    expect(new THREE.Vector3(...lying.userData.facing).dot(LessonParts.HERO_VIEW_DIRECTION)).toBeGreaterThan(0.44); // the best an axis-z opening can do
   });
 });
