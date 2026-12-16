@@ -2402,8 +2402,10 @@ describe("R8 step 4: sculpt v2", () => {
     expect(mean).toBeGreaterThan(0.92); expect(mean).toBeLessThan(1.08);
     expect(sd).toBeGreaterThan(0.01); expect(sd).toBeLessThan(0.1);
     const metal = LessonParts.sculpt(ellipsoid, {}, "metal");
-    let metalColours = false; metal.traverse((node: any) => { if (node.isMesh && node.geometry.attributes.color) metalColours = true; });
-    expect(metalColours).toBe(false);
+    // Every sculpt carries its baked occlusion as vertex colours, but a metal one has no colour drift: its flat colours are all 1.
+    let metalFlat: Float32Array | null = null; metal.traverse((node: any) => { if (node.isMesh && node.userData.occlusionColors) metalFlat = node.userData.occlusionColors.flat; });
+    expect(metalFlat, "metal flat colours").not.toBeNull();
+    expect((metalFlat as unknown as Float32Array).every((value) => value === 1)).toBe(true);
   });
 
   test("full quality is much denser than the draft, inside the triangle cap, and builds in short slices", () => {
@@ -2427,5 +2429,74 @@ describe("R8 step 4: sculpt v2", () => {
     expect(LessonParts.pendingSculptRefinements()).toBe(0);
     let meshTriangles = 0; part.traverse((node: any) => { if (node.isMesh) meshTriangles += node.geometry.index.count / 3; });
     expect(meshTriangles).toBeGreaterThan(draftTriangles * 2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// R8 step 5: baked ambient occlusion (contact darkening, not a shadow). One switch: LESSON_AO.
+// ---------------------------------------------------------------------------
+
+describe("R8 step 5: baked ambient occlusion", () => {
+  function makeApi() {
+    const scene = new THREE.Scene();
+    const world = LessonParts.createWorld(scene);
+    const built = scope.LessonApi.create({ scene, world, hooks: { say() {}, photo() {}, label() {}, highlight() {}, view() {} } });
+    return { api: built.api, world, scene };
+  }
+  // Mean vertex-colour brightness of the vertices of one mesh within `radius` of a point, against the vertices farther than `farRadius`.
+  function bandAndRest(part: any, point: [number, number, number], radius: number, farRadius: number) {
+    let band = 0, bandCount = 0, rest = 0, restCount = 0;
+    part.updateMatrixWorld(true);
+    part.traverse((node: any) => {
+      if (!node.isMesh || !node.geometry.attributes.color) return;
+      const positions = node.geometry.attributes.position, colours = node.geometry.attributes.color, world = new THREE.Vector3();
+      for (let index = 0; index < positions.count; index += 1) {
+        world.fromBufferAttribute(positions, index).applyMatrix4(node.matrixWorld);
+        const distance = world.distanceTo(new THREE.Vector3(...point));
+        if (distance < radius) { band += colours.getX(index); bandCount += 1; } else if (distance > farRadius) { rest += colours.getX(index); restCount += 1; }
+      }
+    });
+    return { band: bandCount ? band / bandCount : NaN, rest: restCount ? rest / restCount : NaN, bandCount, restCount };
+  }
+
+  test("two touching spheres darken at the contact: the band is 12 to 30% darker than the rest", () => {
+    LessonParts.setAmbientOcclusion(true);
+    const { api, world } = makeApi();
+    const left = api.sphere(0.5, { at: [-0.5, 0, 0], role: "body" }), right = api.sphere(0.5, { at: [0.5, 0, 0], role: "body" });
+    LessonParts.createOcclusionBaker(world).finish();
+    for (const part of [left, right]) {
+      const { band, rest, bandCount } = bandAndRest(part, [0, 0, 0], 0.16, 0.5);
+      expect(bandCount, "vertices in the contact band").toBeGreaterThan(5);
+      const darkening = 1 - band / rest;
+      expect(darkening, `contact darkening ${darkening.toFixed(3)}`).toBeGreaterThanOrEqual(0.12);
+      expect(darkening).toBeLessThanOrEqual(0.3);
+    }
+  });
+
+  test("the switch: with LESSON_AO off the colours are flat, and back on they are baked again", () => {
+    LessonParts.setAmbientOcclusion(true);
+    const { api, world } = makeApi();
+    const left = api.sphere(0.5, { at: [-0.5, 0, 0], role: "body" }); api.sphere(0.5, { at: [0.5, 0, 0], role: "body" });
+    LessonParts.createOcclusionBaker(world).finish();
+    expect(bandAndRest(left, [0, 0, 0], 0.16, 0.5).band).toBeLessThan(0.9);
+    LessonParts.setAmbientOcclusion(false);
+    expect((globalThis as any).LESSON_AO).toBe(false);
+    const flat = bandAndRest(left, [0, 0, 0], 0.16, 0.5);
+    expect(flat.band).toBeCloseTo(1, 3); expect(flat.rest).toBeCloseTo(1, 3);
+    LessonParts.setAmbientOcclusion(true);
+    expect(bandAndRest(left, [0, 0, 0], 0.16, 0.5).band).toBeLessThan(0.9);
+  });
+
+  test("a sculpt darkens in its creases (signed distance occlusion) and the switch flattens it", () => {
+    LessonParts.setAmbientOcclusion(true);
+    const waist = [{ shape: "sphere", at: [-0.7, 0, 0], radius: 0.7 }, { shape: "sphere", at: [0.7, 0, 0], radius: 0.7 }];
+    const part = LessonParts.sculpt(waist, { blend: 0.5, refine: false }, "organic");
+    new THREE.Scene().add(part); // the switch only touches meshes that are in a scene
+    const neck = bandAndRest(part, [0, 0.55, 0], 0.18, 9), bulge = bandAndRest(part, [-1.4, 0, 0], 0.2, 9);
+    expect(neck.band, "crease brightness").toBeLessThan(bulge.band * 0.93);
+    LessonParts.setAmbientOcclusion(false);
+    const flatNeck = bandAndRest(part, [0, 0.55, 0], 0.18, 9), flatBulge = bandAndRest(part, [-1.4, 0, 0], 0.2, 9);
+    expect(Math.abs(flatNeck.band - flatBulge.band), "flat colours differ only by the soft variation").toBeLessThan(0.1);
+    LessonParts.setAmbientOcclusion(true);
   });
 });

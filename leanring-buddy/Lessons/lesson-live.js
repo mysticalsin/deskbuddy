@@ -436,6 +436,9 @@
     var options = {};
     Object.keys(spec).forEach(function (key) { if (key !== "patch") { options[key] = spec[key]; } });
     options.polygonOffset = true; options.polygonOffsetFactor = 1; options.polygonOffsetUnits = 1;
+    // Vertex colours are always on: a mesh without a colour attribute reads white (three's default), and the baked
+    // occlusion and the organ colour variation need no second shader program.
+    options.vertexColors = true;
     var material = new THREE.MeshPhysicalMaterial(options);
     material.userData.role = ROLES[role] ? role : "metal";
     if (spec.patch) { patchTissueShader(material, spec.patch); }
@@ -1042,8 +1045,8 @@
   // Cut a closed triangle mesh with the plane z = cutZ, keeping z <= cutZ, exactly: triangles are split on the plane (so the
   // rim is a crisp line, not a staircase of cells), and a flat cap closes the cut. The cap is triangulated from the loops
   // the cut leaves in the skin, so it meets the skin with no gap. Returns new arrays plus where the cap's vertices start.
-  function clipMeshAtPlaneZ(positionArray, normalArray, indexArray, cutZ) {
-    var positions = Array.prototype.slice.call(positionArray), normals = Array.prototype.slice.call(normalArray), indices = [];
+  function clipMeshAtPlaneZ(positionArray, normalArray, indexArray, cutZ, occlusionArray) {
+    var positions = Array.prototype.slice.call(positionArray), normals = Array.prototype.slice.call(normalArray), occlusion = Array.prototype.slice.call(occlusionArray), indices = [];
     var edgeVertex = new Map(), segments = [];
     function crossingVertex(inside, outside) {
       var key = inside < outside ? inside + "_" + outside : outside + "_" + inside;
@@ -1056,6 +1059,7 @@
       var normalX = normals[inside * 3] + (normals[outside * 3] - normals[inside * 3]) * amount, normalY = normals[inside * 3 + 1] + (normals[outside * 3 + 1] - normals[inside * 3 + 1]) * amount, normalZ = normals[inside * 3 + 2] + (normals[outside * 3 + 2] - normals[inside * 3 + 2]) * amount;
       var normalLength = Math.sqrt(normalX * normalX + normalY * normalY + normalZ * normalZ) || 1;
       normals.push(normalX / normalLength, normalY / normalLength, normalZ / normalLength);
+      occlusion.push(occlusion[inside] + (occlusion[outside] - occlusion[inside]) * amount);
       edgeVertex.set(key, created);
       return created;
     }
@@ -1119,7 +1123,7 @@
       var faces = THREE.ShapeUtils.triangulateShape(contourPoints, holePoints);
       var every = contourPoints.concat.apply(contourPoints, holePoints);
       var base = positions.length / 3;
-      every.forEach(function (point) { positions.push(point.x, point.y, cutZ); normals.push(0, 0, 1); });
+      every.forEach(function (point) { positions.push(point.x, point.y, cutZ); normals.push(0, 0, 1); occlusion.push(1); });
       faces.forEach(function (face) {
         var a = every[face[0]], b = every[face[1]], c = every[face[2]];
         var facingUp = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) > 0;
@@ -1127,12 +1131,13 @@
       });
     });
     // Drop the vertices the cut left unused (everything above the plane), keeping the cap's vertices last.
-    var remap = new Int32Array(positions.length / 3).fill(-1), keptPositions = [], keptNormals = [], keptCapStart = -1;
+    var remap = new Int32Array(positions.length / 3).fill(-1), keptPositions = [], keptNormals = [], keptOcclusion = [], keptCapStart = -1;
     var compactedIndices = indices.map(function (vertex) {
       if (remap[vertex] < 0) {
         remap[vertex] = keptPositions.length / 3;
         keptPositions.push(positions[vertex * 3], positions[vertex * 3 + 1], positions[vertex * 3 + 2]);
         keptNormals.push(normals[vertex * 3], normals[vertex * 3 + 1], normals[vertex * 3 + 2]);
+        keptOcclusion.push(occlusion[vertex]);
       }
       return remap[vertex];
     });
@@ -1140,7 +1145,7 @@
     var skinCount = 0;
     for (var originalVertex = 0; originalVertex < capVertexStart; originalVertex += 1) { if (remap[originalVertex] >= 0) { skinCount += 1; } }
     keptCapStart = skinCount;
-    return { positions: new Float32Array(keptPositions), normals: new Float32Array(keptNormals), indices: compactedIndices, capVertexStart: keptCapStart };
+    return { positions: new Float32Array(keptPositions), normals: new Float32Array(keptNormals), indices: compactedIndices, capVertexStart: keptCapStart, occlusion: new Float32Array(keptOcclusion) };
   }
 
   // Everything that depends only on the shapes and the options: the field (with wall and noise), the grid and the
@@ -1209,10 +1214,25 @@
       normalArray[vertex * 3] = gradientX / gradientLength; normalArray[vertex * 3 + 1] = gradientY / gradientLength; normalArray[vertex * 3 + 2] = gradientZ / gradientLength;
       if ((vertex & 2047) === 2047) { yield; }
     }
-    var finalPositions = positionArray, finalNormals = normalArray, finalIndices = mesh.indices, capVertexStart = vertexCount;
+    // Contact darkening from the field itself: how much nearer the solid is than a free surface would be, at five steps
+    // along the normal (near steps weigh most). 1 = open, lower = tucked into a crease or a cavity.
+    var occlusionArray = new Float32Array(vertexCount);
+    var tapDistances = [0.05, 0.1, 0.18, 0.28, 0.4], tapWeights = [1, 0.8, 0.6, 0.4, 0.25], tapWeightSum = 3.05;
+    for (var occlusionVertex = 0; occlusionVertex < vertexCount; occlusionVertex++) {
+      var px = positionArray[occlusionVertex * 3], py = positionArray[occlusionVertex * 3 + 1], pz = positionArray[occlusionVertex * 3 + 2];
+      var nx = normalArray[occlusionVertex * 3], ny = normalArray[occlusionVertex * 3 + 1], nz = normalArray[occlusionVertex * 3 + 2];
+      var tucked = 0;
+      for (var tap = 0; tap < 5; tap++) {
+        var tapDistance = tapDistances[tap];
+        tucked += tapWeights[tap] * clampNumber((tapDistance - field(px + nx * tapDistance, py + ny * tapDistance, pz + nz * tapDistance)) / tapDistance, 0, 1);
+      }
+      occlusionArray[occlusionVertex] = 1 - clampNumber(tucked / tapWeightSum * 1.6, 0, 1);
+      if ((occlusionVertex & 1023) === 1023) { yield; }
+    }
+    var finalPositions = positionArray, finalNormals = normalArray, finalIndices = mesh.indices, capVertexStart = vertexCount, finalOcclusion = occlusionArray;
     if (prepared.cutPlaneZ !== null) {
-      var clipped = clipMeshAtPlaneZ(positionArray, normalArray, mesh.indices, prepared.cutPlaneZ);
-      finalPositions = clipped.positions; finalNormals = clipped.normals; finalIndices = clipped.indices; capVertexStart = clipped.capVertexStart;
+      var clipped = clipMeshAtPlaneZ(positionArray, normalArray, mesh.indices, prepared.cutPlaneZ, occlusionArray);
+      finalPositions = clipped.positions; finalNormals = clipped.normals; finalIndices = clipped.indices; capVertexStart = clipped.capVertexStart; finalOcclusion = clipped.occlusion;
       yield;
     }
     var geometry = new THREE.BufferGeometry();
@@ -1227,7 +1247,7 @@
     var middleX = (bounds.min.x + bounds.max.x) / 2, middleZ = (bounds.min.z + bounds.max.z) / 2;
     if (!anchors.top) { anchors.top = [middleX, bounds.max.y, middleZ]; }
     if (!anchors.bottom) { anchors.bottom = [middleX, bounds.min.y, middleZ]; }
-    return { geometry: geometry, anchors: anchors, cellSize: cellSize, triangles: finalIndices.length / 3, cutPlaneZ: prepared.cutPlaneZ, capVertexStart: capVertexStart };
+    return { geometry: geometry, anchors: anchors, cellSize: cellSize, triangles: finalIndices.length / 3, cutPlaneZ: prepared.cutPlaneZ, capVertexStart: capVertexStart, occlusion: finalOcclusion };
   }
 
   // The geometry of a sculpt, built to the end at once: { geometry, anchors: {name: [x,y,z]}, cellSize, triangles, ... }. Used by
@@ -1274,30 +1294,37 @@
   }
   function finishSculptRefinements() { while (sculptRefinements.length) { runSculptRefinements(1e9); } }
 
-  // Vertex colours for an organic sculpt: a soft lightness and hue drift (lumpy flesh is never one flat colour), and,
-  // on the flat cap of a sliced organ, the darker cut-tissue colour. The material colour multiplies these.
+  // Vertex colours of a sculpt. An organic one gets a soft lightness and hue drift (lumpy flesh is never one flat colour) and,
+  // on the flat cap of a sliced organ, the darker cut-tissue colour. Every sculpt gets its baked occlusion; the flat and the
+  // occluded colours are both kept for the LESSON_AO switch. The material colour multiplies these.
   function finishSculptMesh(mesh, built, role) {
     var isOrganic = !ROLES[role] || role === "organic";
-    if (!isOrganic) { return; }
     var skinColor = new THREE.Color(ROLES.organic.color), tissueColor = new THREE.Color(ROLES.tissue.color);
-    var positions = built.geometry.attributes.position, vertexColors = new Float32Array(positions.count * 3);
-    for (var vertexIndex = 0; vertexIndex < positions.count; vertexIndex += 1) {
-      var x = positions.getX(vertexIndex), y = positions.getY(vertexIndex), z = positions.getZ(vertexIndex);
-      var lightness = 1 + 0.06 * fractalNoise3(x * 0.9 + 3.1, y * 0.9 - 1.7, z * 0.9 + 8.3, 2);
-      var hueRadians = 4 * Math.PI / 180 * fractalNoise3(x * 0.7 - 6.4, y * 0.7 + 2.2, z * 0.7 - 0.9, 2);
-      var cosine = Math.cos(hueRadians), sine = Math.sin(hueRadians);
-      var onCap = built.cutPlaneZ !== null && vertexIndex >= built.capVertexStart;
-      var base = onCap ? tissueColor : skinColor;
-      var red = base.r * lightness, green = base.g * lightness, blue = base.b * lightness;
-      // Hue rotation about the grey axis (the standard colour matrix).
-      var rotatedRed = (0.213 + cosine * 0.787 - sine * 0.213) * red + (0.715 - cosine * 0.715 - sine * 0.715) * green + (0.072 - cosine * 0.072 + sine * 0.928) * blue;
-      var rotatedGreen = (0.213 - cosine * 0.213 + sine * 0.143) * red + (0.715 + cosine * 0.285 + sine * 0.140) * green + (0.072 - cosine * 0.072 - sine * 0.283) * blue;
-      var rotatedBlue = (0.213 - cosine * 0.213 - sine * 0.787) * red + (0.715 - cosine * 0.715 + sine * 0.715) * green + (0.072 + cosine * 0.928 + sine * 0.072) * blue;
-      vertexColors[vertexIndex * 3] = rotatedRed / skinColor.r; vertexColors[vertexIndex * 3 + 1] = rotatedGreen / skinColor.g; vertexColors[vertexIndex * 3 + 2] = rotatedBlue / skinColor.b;
+    var positions = built.geometry.attributes.position, count = positions.count;
+    var flat = new Float32Array(count * 3), lit = new Float32Array(count * 3);
+    for (var vertexIndex = 0; vertexIndex < count; vertexIndex += 1) {
+      var red = 1, green = 1, blue = 1;
+      if (isOrganic) {
+        var x = positions.getX(vertexIndex), y = positions.getY(vertexIndex), z = positions.getZ(vertexIndex);
+        var lightness = 1 + 0.06 * fractalNoise3(x * 0.9 + 3.1, y * 0.9 - 1.7, z * 0.9 + 8.3, 2);
+        var hueRadians = 4 * Math.PI / 180 * fractalNoise3(x * 0.7 - 6.4, y * 0.7 + 2.2, z * 0.7 - 0.9, 2);
+        var cosine = Math.cos(hueRadians), sine = Math.sin(hueRadians);
+        var onCap = built.cutPlaneZ !== null && vertexIndex >= built.capVertexStart;
+        var base = onCap ? tissueColor : skinColor;
+        var baseRed = base.r * lightness, baseGreen = base.g * lightness, baseBlue = base.b * lightness;
+        // Hue rotation about the grey axis (the standard colour matrix).
+        var rotatedRed = (0.213 + cosine * 0.787 - sine * 0.213) * baseRed + (0.715 - cosine * 0.715 - sine * 0.715) * baseGreen + (0.072 - cosine * 0.072 + sine * 0.928) * baseBlue;
+        var rotatedGreen = (0.213 - cosine * 0.213 + sine * 0.143) * baseRed + (0.715 + cosine * 0.285 + sine * 0.140) * baseGreen + (0.072 - cosine * 0.072 - sine * 0.283) * baseBlue;
+        var rotatedBlue = (0.213 - cosine * 0.213 - sine * 0.787) * baseRed + (0.715 - cosine * 0.715 + sine * 0.715) * baseGreen + (0.072 + cosine * 0.928 + sine * 0.072) * baseBlue;
+        red = rotatedRed / skinColor.r; green = rotatedGreen / skinColor.g; blue = rotatedBlue / skinColor.b;
+      }
+      var occlusionFactor = 1 - OCCLUSION_STRENGTH_SDF * (1 - (built.occlusion ? built.occlusion[vertexIndex] : 1));
+      flat[vertexIndex * 3] = red; flat[vertexIndex * 3 + 1] = green; flat[vertexIndex * 3 + 2] = blue;
+      lit[vertexIndex * 3] = red * occlusionFactor; lit[vertexIndex * 3 + 1] = green * occlusionFactor; lit[vertexIndex * 3 + 2] = blue * occlusionFactor;
     }
-    built.geometry.setAttribute("color", new THREE.BufferAttribute(vertexColors, 3));
-    mesh.material.vertexColors = true;
-    mesh.material.needsUpdate = true;
+    var owner = mesh;
+    mesh.geometry = built.geometry;
+    attachOcclusionColors(owner, flat, lit);
   }
 
   function sculptShape(rawPrimitives, options, role) {
@@ -1731,6 +1758,145 @@
       if (node.userData && node.userData.isFlowMarker && node.isMesh && !node.isInstancedMesh && node.geometry && node.geometry.type === "SphereGeometry") { count += 1; }
     });
     return count;
+  }
+
+  // ---- Baked ambient occlusion: contact darkening in the vertex colours (not a shadow, never cast on a ground) ---------
+  // Sculpts take it from their signed distance field as they are built; hard parts take it from how close other parts'
+  // surfaces are in front of each vertex (closest-point queries on a BVH per mesh, a few ms a frame). The baked and the
+  // flat colours are both kept, so one switch (LESSON_AO, or setAmbientOcclusion) flips between them with no rebuild.
+  var OCCLUSION_STRENGTH_SDF = 0.7;
+  var OCCLUSION_STRENGTH_HARD = 0.3;
+  var OCCLUSION_REACH = 0.3; // world units: how near a neighbouring surface has to be to darken a vertex
+  var ambientOcclusionOn = !(global && global.LESSON_AO === false);
+  var occlusionMeshes = [];
+  var occlusionGeometryOwner = new WeakMap();
+
+  function ambientOcclusionEnabled() { return ambientOcclusionOn; }
+  function applyOcclusionColors(mesh) {
+    var colors = mesh.userData.occlusionColors, attribute = mesh.geometry.attributes.color;
+    if (!colors || !attribute || attribute.array.length !== colors.flat.length) { return; }
+    attribute.array.set(ambientOcclusionOn ? colors.lit : colors.flat);
+    attribute.needsUpdate = true;
+  }
+  function setAmbientOcclusion(on) {
+    ambientOcclusionOn = !!on;
+    if (global) { global.LESSON_AO = ambientOcclusionOn; }
+    occlusionMeshes = occlusionMeshes.filter(function (mesh) { return isInScene(mesh) && mesh.userData.occlusionColors; });
+    occlusionMeshes.forEach(applyOcclusionColors);
+  }
+  // Give a mesh its colour attribute: `flat` (no occlusion) and `lit` (baked) arrays, showing whichever the switch says.
+  function attachOcclusionColors(mesh, flat, lit) {
+    var geometry = mesh.geometry;
+    var owner = occlusionGeometryOwner.get(geometry);
+    if (owner && owner !== mesh) { geometry = mesh.geometry = geometry.clone(); } // a geometry shared by several meshes cannot hold one mesh's occlusion
+    occlusionGeometryOwner.set(geometry, mesh);
+    geometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(ambientOcclusionOn ? lit : flat), 3));
+    mesh.userData.occlusionColors = { flat: flat, lit: lit };
+    if (occlusionMeshes.indexOf(mesh) < 0) { occlusionMeshes.push(mesh); }
+  }
+
+  // The meshes that take part in the contact bake: solid, opaque, indexed or not, never flows, plumes or glass.
+  function occlusionCandidateMeshes(parts) {
+    var meshes = [];
+    solidPartsOf(parts).forEach(function (part) {
+      part.traverse(function (node) {
+        if (!node.isMesh || node.isInstancedMesh || (node.userData && node.userData.isFlowMarker) || !node.geometry || !node.geometry.attributes.position) { return; }
+        if (Array.isArray(node.material) || !node.material || node.material.transparent) { return; }
+        meshes.push(node);
+      });
+    });
+    return meshes;
+  }
+
+  // The bake as a generator over every candidate mesh (sculpts only as neighbours: they have their own occlusion).
+  function* occlusionBakeSteps(parts) {
+    var meshes = occlusionCandidateMeshes(parts);
+    var inverse = new Map(), expanded = new Map(), bvhs = new Map();
+    meshes.forEach(function (mesh) {
+      mesh.updateWorldMatrix(true, false);
+      mesh.geometry.computeBoundingBox();
+      inverse.set(mesh, new THREE.Matrix4().copy(mesh.matrixWorld).invert());
+      expanded.set(mesh, mesh.geometry.boundingBox.clone().applyMatrix4(mesh.matrixWorld).expandByScalar(OCCLUSION_REACH));
+    });
+    var probe = new THREE.Vector3(), local = new THREE.Vector3(), hitWorld = new THREE.Vector3(), direction = new THREE.Vector3(), normalWorld = new THREE.Vector3();
+    var hit = { point: new THREE.Vector3(), distance: 0, faceIndex: 0 };
+    for (var meshIndex = 0; meshIndex < meshes.length; meshIndex += 1) {
+      var mesh = meshes[meshIndex];
+      if (mesh.userData.isSculptSurface) { continue; }
+      var positions = mesh.geometry.attributes.position, normals = mesh.geometry.attributes.normal, count = positions.count;
+      var neighbours = meshes.filter(function (other) { return other !== mesh && expanded.get(other).intersectsBox(expanded.get(mesh)); });
+      var normalMatrix = new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld);
+      var cache = new Map(), flat = new Float32Array(count * 3).fill(1), lit = new Float32Array(count * 3);
+      var existing = mesh.geometry.attributes.color;
+      if (existing && existing.itemSize === 3 && existing.count === count) { flat.set(existing.array); }
+      for (var vertex = 0; vertex < count; vertex += 1) {
+        probe.fromBufferAttribute(positions, vertex).applyMatrix4(mesh.matrixWorld);
+        var key = Math.round(probe.x / 0.05) + "," + Math.round(probe.y / 0.05) + "," + Math.round(probe.z / 0.05);
+        var nearest = cache.get(key);
+        if (!nearest) {
+          nearest = { distance: OCCLUSION_REACH, dx: 0, dy: 0, dz: 0 };
+          for (var neighbourIndex = 0; neighbourIndex < neighbours.length; neighbourIndex += 1) {
+            var neighbour = neighbours[neighbourIndex];
+            if (!expanded.get(neighbour).containsPoint(probe)) { continue; }
+            var bvh = bvhs.get(neighbour);
+            if (!bvh) { bvh = new THREE.MeshBVH(neighbour.geometry, { maxLeafTris: 20 }); bvhs.set(neighbour, bvh); }
+            local.copy(probe).applyMatrix4(inverse.get(neighbour));
+            var found = bvh.closestPointToPoint(local, hit, 0, nearest.distance);
+            if (found && found.distance < nearest.distance) {
+              hitWorld.copy(found.point).applyMatrix4(neighbour.matrixWorld);
+              direction.subVectors(hitWorld, probe);
+              nearest = { distance: found.distance, dx: direction.x, dy: direction.y, dz: direction.z };
+            }
+          }
+          cache.set(key, nearest);
+        }
+        var occlusion = 0;
+        if (nearest.distance < OCCLUSION_REACH) {
+          var closeness = 1 - nearest.distance / OCCLUSION_REACH;
+          var facing = 1;
+          var directionLength = Math.sqrt(nearest.dx * nearest.dx + nearest.dy * nearest.dy + nearest.dz * nearest.dz);
+          // A neighbour behind the surface (the other side of a wall) does not darken it.
+          if (normals && directionLength > 1e-4) {
+            normalWorld.set(normals.getX(vertex), normals.getY(vertex), normals.getZ(vertex)).applyMatrix3(normalMatrix).normalize();
+            facing = clampNumber((normalWorld.x * nearest.dx + normalWorld.y * nearest.dy + normalWorld.z * nearest.dz) / directionLength * 2 + 0.4, 0, 1);
+          }
+          occlusion = closeness * closeness * facing;
+        }
+        var factor = 1 - OCCLUSION_STRENGTH_HARD * occlusion;
+        lit[vertex * 3] = flat[vertex * 3] * factor; lit[vertex * 3 + 1] = flat[vertex * 3 + 1] * factor; lit[vertex * 3 + 2] = flat[vertex * 3 + 2] * factor;
+        if ((vertex & 255) === 255) { yield; }
+      }
+      attachOcclusionColors(mesh, flat, lit);
+      yield;
+    }
+  }
+
+  // Watches a world: once the parts have stopped changing for a moment it bakes the contact darkening of the hard parts,
+  // a few milliseconds a frame (update), or all at once (finish: the headless checks and the tests).
+  function createOcclusionBaker(world) {
+    var bakedSignature = "", lastSeenSignature = "", lastChangeAt = performance.now(), lastCheckAt = 0, job = null;
+    function signature() { return occlusionCandidateMeshes(world.parts).map(function (mesh) { return mesh.uuid; }).join(","); }
+    function update(budgetMilliseconds) {
+      var now = performance.now();
+      if (!job && now - lastCheckAt > 250) {
+        lastCheckAt = now;
+        var current = signature();
+        if (current !== lastSeenSignature) { lastSeenSignature = current; lastChangeAt = now; }
+        if (current !== bakedSignature && now - lastChangeAt > 700) { job = { steps: occlusionBakeSteps(world.parts), signature: current }; }
+      }
+      if (!job) { return; }
+      var deadline = performance.now() + budgetMilliseconds, step;
+      do { step = job.steps.next(); } while (!step.done && performance.now() < deadline);
+      if (step.done) { bakedSignature = job.signature; job = null; }
+    }
+    function finish() {
+      var current = signature();
+      if (current === bakedSignature) { return; }
+      var steps = occlusionBakeSteps(world.parts), step = steps.next();
+      while (!step.done) { step = steps.next(); }
+      bakedSignature = current; job = null;
+    }
+    return { update: update, finish: finish, pending: function () { return !!job || signature() !== bakedSignature; } };
   }
 
   // A photographic studio in code, for PMREM: a dim grey dome and a warm floor bounce, and three bright soft boxes (a
@@ -3842,6 +4008,7 @@
     cutaway: cutaway, applyGhost: applyGhost, clearGhost: clearGhost, applyMotion: applyMotion, createFlow: createFlow, flowMedia: FLOW_MEDIA, createWorld: createWorld,
     ownMeshes: ownMeshes, owningPart: outermostPartOf, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR,
     fitCamera: fitCamera, fitOrthographic: fitOrthographic, HERO_VIEW_DIRECTION: HERO_VIEW_DIRECTION, ORTHOGRAPHIC_FRUSTUM_HEIGHT: ORTHOGRAPHIC_FRUSTUM_HEIGHT, projectedBounds: projectedBounds, floatingParts: floatingParts, attach: attach, partBounds: partBounds, triangleCount: triangleCount,
+    createOcclusionBaker: createOcclusionBaker, setAmbientOcclusion: setAmbientOcclusion, ambientOcclusionEnabled: ambientOcclusionEnabled,
     jetDensity: jetDensity, softboxStudioScene: softboxStudioScene,
     frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, pointerZoneAt: pointerZoneAt, surfaceAnchorNdc: surfaceAnchorNdc, labelReferencePoint: labelReferencePoint, fillFraction: fillFraction, solidFill: solidFill, solidPartsOf: solidPartsOf, flowSphereMarkers: flowSphereMarkers, contrastProbe: contrastProbe, darkPixelShare: darkPixelShare, labelDotOwnership: labelDotOwnership, escapingParts: escapingParts, inside: inside, snapshotMotion: snapshotMotion, changedParts: changedParts, motionParts: motionParts, glassEnclosures: glassEnclosures, edgeSourceGeometry: edgeSourceGeometry, openShell: openShell, airfoilBladeGeometry: airfoilBladeGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
   };
@@ -4300,6 +4467,7 @@
   canvas.__studioStage = { scene: scene, camera: camera, renderer: renderer, controls: controls };
 
   var world = Parts.createWorld(scene, { deferCuts: true });
+  var occlusionBaker = Parts.createOcclusionBaker(world);
 
   // ---- State ------------------------------------------------------------------------
 
@@ -4611,6 +4779,8 @@
     world.update(nowMilliseconds);
     // A few milliseconds a frame go to swapping in the dense organ meshes (the draft shows meanwhile).
     Parts.runSculptRefinements(5);
+    // Once the scene has settled, the contact darkening of the hard parts is baked, a few ms a frame.
+    if (!Parts.pendingSculptRefinements()) { occlusionBaker.update(3); }
     var updateFinishedAt = performance.now();
     built.updateFlows(nowMilliseconds);
     tweens = tweens.filter(function (tween) {

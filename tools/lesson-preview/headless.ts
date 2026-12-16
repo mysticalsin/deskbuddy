@@ -58,6 +58,7 @@ export function checkProgram(programText: string): HeadlessReport {
     world.checkHousings();
     Parts.finishSculptRefinements(); // the dense organ builds swap in a few ms a frame in the page; here they finish at once
   }
+  Parts.createOcclusionBaker(world).finish(); // the contact darkening bakes in the page a few ms a frame once the scene settles
   const floating = Parts.floatingParts(world.parts).map((part: any) => part.userData.kind);
   const box = world.frameBounds();
   const fitsPanelAtAspects: Record<string, boolean> = {};

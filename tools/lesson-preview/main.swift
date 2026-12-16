@@ -194,6 +194,10 @@ struct JobResult {
     if let metricsSource = try? String(contentsOf: repositoryRoot.appendingPathComponent("tools/lesson-preview/metrics.js"), encoding: .utf8) {
         webView.configuration.userContentController.addUserScript(WKUserScript(source: metricsSource, injectionTime: .atDocumentStart, forMainFrameOnly: true))
     }
+    // LESSON_AO=0 renders with the baked contact darkening switched off (the A/B captures of the review).
+    if ProcessInfo.processInfo.environment["LESSON_AO"] == "0" {
+        webView.configuration.userContentController.addUserScript(WKUserScript(source: "window.LESSON_AO = false;", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+    }
     // Dev harness only: do not treat the view as hidden when the Mac's screen is locked or another window covers it,
     // or requestAnimationFrame stops and every frame metric reads zero.
     if ProcessInfo.processInfo.environment["LESSON_PREVIEW_IGNORE_OCCLUSION"] != nil, webView.responds(to: Selector(("_setWindowOcclusionDetectionEnabled:"))) { webView.setValue(false, forKey: "_windowOcclusionDetectionEnabled") }
