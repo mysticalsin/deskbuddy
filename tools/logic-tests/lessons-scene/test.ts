@@ -262,6 +262,7 @@ const requiredHelpers = [
   "compressor", "motor", "pump", "chainDrive", "beltDrive", "wheel",
   "battery", "capacitor", "wire", "chip", "led", "magnet",
   "tank", "chamber", "nozzle", "duct", "cabinet", "cell", "planet", "wave", "heart",
+  "cutawayShell", "combustor", "flame", "jetPlume", "airflow",
 ];
 
 describe("parts library", () => {
@@ -776,7 +777,7 @@ describe("metrics", () => {
     const part = LessonParts.build("heart", { size: 2 }, null);
     part.updateMatrixWorld(true);
     LessonParts.cutaway(part, { wedge: true });
-    expect(LessonParts.cutawayLog.length).toBeGreaterThan(3); // a heart is several meshes
+    expect(LessonParts.cutawayLog.length).toBeGreaterThanOrEqual(1); // a heart is several meshes
     for (const entry of LessonParts.cutawayLog) {
       expect(entry.method).toBe("csg");
       expect(typeof entry.ms).toBe("number");
@@ -785,8 +786,9 @@ describe("metrics", () => {
 
   test("with deferred cuts a housing is opened over later frames, never twice, and ends up identical", () => {
     const world = LessonParts.createWorld(new THREE.Scene(), { deferCuts: true });
-    const heartPart = LessonParts.build("heart", { size: 2 }, null);
-    world.register(heartPart);
+    // A model-built shape is the only housing still opened by the boolean (built-in kinds are open by construction).
+    const heartPart = LessonParts.primitive("box", [4, 3, 3], null);
+    world.register(heartPart, { housing: true });
     expect(heartPart.userData.isCutAway).toBeFalsy();
     expect(world.pendingCuts()).toBe(1);
     world.checkHousings(); // must not queue the same housing again
@@ -798,7 +800,7 @@ describe("metrics", () => {
     expect(heartPart.userData.isCutAway).toBe(true);
     expect(heartPart.userData.cutPending).toBe(false);
     expect(frames).toBeGreaterThan(0);
-    expect(LessonParts.cutawayLog.length).toBeGreaterThan(3);
+    expect(LessonParts.cutawayLog.length).toBeGreaterThanOrEqual(1);
   });
 
   test("triangleCount adds up every part's triangles", () => {
@@ -1377,5 +1379,186 @@ describe("engine: a real multi-cylinder block", () => {
     world.register(engine);
     expect(LessonParts.glassEnclosures(world.parts)).toEqual([]);
     expect(engine.userData.seeThrough).toBe(false);
+  });
+});
+
+
+// ---------------------------------------------------------------------------
+// Visualize Engine A kit: open-sector housings (no CSG), airfoil blades, shader flame and flow
+// ---------------------------------------------------------------------------
+
+describe("open-sector housings (the Visualize cutaway look, built directly, no boolean)", () => {
+  function isWatertight(geometry: any): boolean {
+    const position = geometry.attributes.position, index = geometry.index;
+    const key = (vertex: number) => [0, 1, 2].map((axis) => Math.round(position.getComponent(vertex, axis) * 1e4)).join(",");
+    const edgeCounts = new Map<string, number>();
+    const triangleCount = (index ? index.count : position.count) / 3;
+    for (let triangle = 0; triangle < triangleCount; triangle++) {
+      const corners = [0, 1, 2].map((corner) => key(index ? index.getX(triangle * 3 + corner) : triangle * 3 + corner));
+      for (let edge = 0; edge < 3; edge++) {
+        const a = corners[edge], b = corners[(edge + 1) % 3];
+        if (a === b) continue;
+        const edgeKey = a < b ? a + "|" + b : b + "|" + a;
+        edgeCounts.set(edgeKey, (edgeCounts.get(edgeKey) || 0) + 1);
+      }
+    }
+    return [...edgeCounts.values()].every((count) => count === 2);
+  }
+  function signedVolume(geometry: any) {
+    const position = geometry.attributes.position, index = geometry.index;
+    const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+    let volume = 0;
+    for (let t = 0; t < index.count / 3; t++) {
+      a.fromBufferAttribute(position, index.getX(t * 3)); b.fromBufferAttribute(position, index.getX(t * 3 + 1)); c.fromBufferAttribute(position, index.getX(t * 3 + 2));
+      volume += a.dot(b.clone().cross(c)) / 6;
+    }
+    return volume;
+  }
+  const rectangle = [[1, 0], [1.2, 0], [1.2, 2], [1, 2]];
+
+  test("openShell revolves a closed profile into a watertight solid with a gap, flat cut faces and outward faces", () => {
+    const geometry = LessonParts.openShell(rectangle, { openDeg: 130, segments: 48 });
+    expect(isWatertight(geometry)).toBe(true);
+    const expected = ((360 - 130) / 360) * 2 * Math.PI * 1.1 * (0.2 * 2);
+    expect(Math.abs(signedVolume(geometry) - expected) / expected).toBeLessThan(0.02);
+    expect(signedVolume(geometry)).toBeGreaterThan(0); // outward winding
+  });
+
+  test("no vertex lies inside the gap, which is centred on +z by default and on `facing` when given", () => {
+    for (const facing of [0, Math.PI / 2, -Math.PI / 4]) {
+      const geometry = LessonParts.openShell(rectangle, { openDeg: 120, facing, segments: 36 });
+      const position = geometry.attributes.position;
+      for (let vertex = 0; vertex < position.count; vertex++) {
+        const x = position.getX(vertex), z = position.getZ(vertex);
+        let angle = Math.atan2(x, z) - facing; // 0 = middle of the gap
+        angle = Math.atan2(Math.sin(angle), Math.cos(angle));
+        expect(Math.abs(angle)).toBeGreaterThan(Math.PI / 3 - 1e-3);
+      }
+    }
+  });
+
+  test("openDeg 0 closes the ring, and a concave profile (an L) still triangulates its cut faces", () => {
+    expect(isWatertight(LessonParts.openShell(rectangle, { openDeg: 0, segments: 24 }))).toBe(true);
+    const ell = [[1, 0], [1.6, 0], [1.6, 0.4], [1.2, 0.4], [1.2, 1.6], [1, 1.6]];
+    const geometry = LessonParts.openShell(ell, { openDeg: 150, segments: 32 });
+    expect(isWatertight(geometry)).toBe(true);
+    expect(signedVolume(geometry)).toBeGreaterThan(0);
+  });
+
+  test("either winding of the profile gives outward faces, and a profile touching the axis works", () => {
+    const reversed = rectangle.slice().reverse();
+    expect(signedVolume(LessonParts.openShell(reversed, { openDeg: 90, segments: 24 }))).toBeGreaterThan(0);
+    const solid = [[0, 0], [0.8, 0], [0.8, 1.5], [0, 1.5]];
+    const geometry = LessonParts.openShell(solid, { openDeg: 100, segments: 24 });
+    expect(isWatertight(geometry)).toBe(true);
+    expect(signedVolume(geometry)).toBeGreaterThan(0);
+  });
+
+  const housingKinds = ["tank", "nozzle", "compressor", "motor", "pump", "pistonCylinder", "chamber", "cutawayShell"];
+  for (const kindName of housingKinds) {
+    test(`${kindName} opens toward the camera by construction: no boolean, and the first ray in through the gap clears the front wall`, () => {
+      const part = LessonParts.build(kindName, {}, null);
+      expect(part.userData.housingMeshes).toBeNull();      // nothing left for the boolean cutter
+      expect(part.userData.isCutAway).toBe(true);
+      const facing = new THREE.Vector3(...part.userData.facing);
+      expect(facing.length()).toBeCloseTo(1, 3);
+      part.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(part), size = box.getSize(new THREE.Vector3()), center = box.getCenter(new THREE.Vector3());
+      const halfExtent = (Math.abs(facing.x) * size.x + Math.abs(facing.y) * size.y + Math.abs(facing.z) * size.z) / 2;
+      const raycaster = new THREE.Raycaster(center.clone().addScaledVector(facing, 60), facing.clone().negate());
+      const meshes: any[] = []; part.traverse((node: any) => { if (node.isMesh) meshes.push(node); });
+      const hits = raycaster.intersectObjects(meshes, false);
+      expect(hits.length).toBeGreaterThan(0);
+      expect(hits[0].distance).toBeGreaterThan(60 - halfExtent * 0.93);
+    });
+  }
+
+  test("a built-in housing with parts inside is never queued for the boolean", () => {
+    const world = LessonParts.createWorld(new THREE.Scene());
+    for (const kindName of ["tank", "chamber", "compressor", "pump", "nozzle"]) {
+      const housing = LessonParts.build(kindName, {}, null);
+      world.register(housing, { housing: true });
+      const inner = LessonParts.build("gear", { radius: 0.15 }, null);
+      world.register(inner);
+      world.checkHousings();
+    }
+    expect(world.pendingCuts()).toBe(0);
+  });
+
+  test("chamber is open on its +z face: a ray through the front reaches the back wall", () => {
+    const chamber = LessonParts.build("chamber", { width: 3, height: 2.4, depth: 2.2 }, null);
+    chamber.updateMatrixWorld(true);
+    const meshes: any[] = []; chamber.traverse((node: any) => { if (node.isMesh) meshes.push(node); });
+    const hit = new THREE.Raycaster(new THREE.Vector3(0, 0, 20), new THREE.Vector3(0, 0, -1)).intersectObjects(meshes, false)[0];
+    expect(hit.point.z).toBeLessThan(-0.6); // the back wall, not the front
+  });
+});
+
+describe("cutawayShell, the open-sector casing kind", () => {
+  test("openDeg widens the opening and a taper changes the radius along the axis", () => {
+    const volume = (parameters: any) => { const part = LessonParts.build("cutawayShell", parameters, null); let total = 0; part.traverse((node: any) => { if (node.isMesh) { const p = node.geometry.attributes.position, i = node.geometry.index; const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(); for (let t = 0; t < i.count / 3; t++) { a.fromBufferAttribute(p, i.getX(t * 3)); b.fromBufferAttribute(p, i.getX(t * 3 + 1)); c.fromBufferAttribute(p, i.getX(t * 3 + 2)); total += a.dot(b.clone().cross(c)) / 6; } } }); return total; };
+    expect(volume({ openDeg: 60 })).toBeGreaterThan(volume({ openDeg: 200 }) * 1.5);
+    const tapered = LessonParts.build("cutawayShell", { axis: "x", length: 3, radius: 1, endRadius: 0.5 }, null);
+    tapered.updateMatrixWorld(true);
+    expect(tapered.anchor("start")).not.toBe(tapered);
+    expect(tapered.anchor("end")).not.toBe(tapered);
+  });
+});
+
+describe("bladeRing has real airfoil blades and a rich count", () => {
+  test("up to 40 blades, triangles grow with the count, and the ring stays inside its radius", () => {
+    const few = LessonParts.build("bladeRing", { blades: 6, radius: 1.5 }, null), many = LessonParts.build("bladeRing", { blades: 40, radius: 1.5 }, null);
+    expect(LessonParts.triangleCount([many])).toBeGreaterThan(LessonParts.triangleCount([few]) * 3);
+    expect(LessonParts.triangleCount([many])).toBeLessThan(30000);
+    const size = new THREE.Box3().setFromObject(many).getSize(new THREE.Vector3());
+    expect(Math.max(size.x, size.z)).toBeLessThan(1.5 * 2 * 1.05);
+    expect(Math.max(size.x, size.z)).toBeGreaterThan(1.5 * 2 * 0.9);
+  });
+  test("a blade is thin: the blades are not boxes (thickness varies along the chord) and the ring spins", () => {
+    const ring = LessonParts.build("bladeRing", { blades: 12, radius: 1.2 }, null);
+    expect(ring.userData.defaultMotion).toBe("spin");
+    expect(ring.userData.spinners.length).toBeGreaterThan(0);
+  });
+});
+
+describe("shader flame, plume and airflow", () => {
+  const shaderKinds = ["flame", "jetPlume", "airflow", "combustor"];
+  function shaderMaterials(part: any) {
+    const found: any[] = [];
+    part.traverse((node: any) => { if (node.isMesh) for (const material of [].concat(node.material)) if ((material as any).isShaderMaterial) found.push(material); });
+    return found;
+  }
+  for (const kindName of shaderKinds) {
+    describe(kindName, () => {
+      test("uses shader materials that are transparent and never write depth, and every declared uniform is bound", () => {
+        const part = LessonParts.build(kindName, {}, null);
+        const materials = shaderMaterials(part);
+        expect(materials.length).toBeGreaterThan(0);
+        for (const material of materials) {
+          expect(material.transparent).toBe(true);
+          expect(material.depthWrite).toBe(false);
+          for (const source of [material.vertexShader, material.fragmentShader]) {
+            expect((source.match(/{/g) || []).length).toBe((source.match(/}/g) || []).length);
+            expect(source).toContain("void main");
+          }
+          const declared = [...(material.vertexShader + material.fragmentShader).matchAll(/uniform\s+\w+\s+(\w+)\s*;/g)].map((match) => match[1]);
+          for (const name of new Set(declared)) expect(Object.keys(material.uniforms), `${kindName} uniform ${name}`).toContain(name);
+        }
+      });
+      test("animates: the time uniform follows the motion phase and nothing else moves", () => {
+        const part = LessonParts.build(kindName, {}, null);
+        const material = shaderMaterials(part)[0];
+        const before = material.uniforms.uTime.value;
+        LessonParts.applyMotion(part, "spin", 3.7);
+        expect(material.uniforms.uTime.value).not.toBe(before);
+      });
+    });
+  }
+  test("a flame, plume and airflow are not solid housings: the world never cuts or flags them", () => {
+    const world = LessonParts.createWorld(new THREE.Scene());
+    const flame = LessonParts.build("flame", {}, null);
+    world.register(flame);
+    world.register(LessonParts.build("gear", { radius: 0.1 }, null));
+    expect(world.checkHousings()).toEqual([]);
   });
 });

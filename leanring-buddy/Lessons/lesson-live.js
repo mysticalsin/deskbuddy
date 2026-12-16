@@ -364,7 +364,7 @@
     accent: { color: 0xd69624, roughness: 0.5, metalness: 0.3 },
     organic: { color: 0xd8665c, roughness: 0.62, metalness: 0.02 },
     glass: { color: 0xdce8ff, roughness: 0.08, metalness: 0.0, opacity: 0.22, transparent: true, depthWrite: false },
-    cut: { color: 0xe9c46a, roughness: 0.7, metalness: 0.04, emissive: 0xb07a20, emissiveIntensity: 0.15 }
+    cut: { color: 0xc4c2b8, roughness: 0.74, metalness: 0.05 }
   };
   var ROLE_NAMES = Object.keys(ROLES);
   var EDGE_COLOR = 0x2d3036;
@@ -537,8 +537,15 @@
       main: function (defaultRole) { return context.m(roleOverride && ROLES[roleOverride] && roleOverride !== "cut" ? roleOverride : defaultRole); },
       spinner: function (ratio) { var group = new THREE.Group(); body.add(group); context.spinners.push({ object: group, ratio: ratio === undefined ? 1 : ratio }); return group; },
       anchor: function (name, x, y, z, parent) { var node = new THREE.Object3D(); node.name = name; node.position.set(x, y, z); (parent || body).add(node); context.anchors[name] = node; return node; },
-      housed: function (mesh) { context.housing.push(mesh); return mesh; }
+      housed: function (mesh) { context.housing.push(mesh); return mesh; },
+      // A housing wall built open toward the camera (no boolean afterwards): see openShell.
+      openShell: function (profile, material, segments) {
+        context.opened = true;
+        return new THREE.Mesh(openShell(profile, { openDeg: OPEN_SECTOR_DEGREES, facing: context.facingAngle, segments: segments || 48 }), material);
+      }
     };
+    context.opened = false;
+    context.facingAngle = FACING_ANGLE_BY_AXIS[params && params.axis] !== undefined ? FACING_ANGLE_BY_AXIS[params.axis] : FACING_ANGLE_BY_AXIS.y;
     return context;
   }
 
@@ -581,7 +588,7 @@
   function addEdges(mesh) {
     if (mesh.userData.edges) { mesh.remove(mesh.userData.edges); mesh.userData.edges.geometry.dispose(); mesh.userData.edges = null; }
     var materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-    if (materials.some(function (material) { return material.userData.role === "glass"; })) { return; }
+    if (materials.some(function (material) { return material.userData.role === "glass" || material.isShaderMaterial; })) { return; }
     var geometry = edgeSourceGeometry(mesh);
     var triangles = (geometry.index ? geometry.index.count : geometry.attributes.position.count) / 3;
     if (triangles > 30000) { return; }
@@ -618,6 +625,11 @@
       updaters: context.updaters, housingMeshes: context.housing.length ? context.housing : null, restPositions: restPositions,
       container: spec.container, enclosure: spec.enclosure, seeThrough: context.seeThrough !== undefined ? context.seeThrough : spec.seeThrough, glass: !!context.glass, defaultMotion: spec.defaultMotion
     };
+    if (context.opened) {
+      var facingDirection = new THREE.Vector3(Math.sin(context.facingAngle), 0, Math.cos(context.facingAngle)).applyQuaternion(axisGroup.quaternion);
+      context.root.userData.facing = [facingDirection.x, facingDirection.y, facingDirection.z];
+      context.root.userData.isCutAway = true; context.root.userData.cutMethod = "open";
+    }
     addCenterAnchor(context.root, context.body, context.anchors);
     decorate(context.root);
     return attachAnchorMethod(context.root);
@@ -705,13 +717,14 @@
     var vertexCount = source.attributes.position.count, indexCount = source.index ? source.index.count : vertexCount;
     var positions = new Float32Array(vertexCount * matrices.length * 3), normals = new Float32Array(vertexCount * matrices.length * 3);
     var indices = new Uint32Array(indexCount * matrices.length);
-    var point = new THREE.Vector3();
+    var point = new THREE.Vector3(), normal = new THREE.Vector3();
     matrices.forEach(function (matrix, copy) {
       for (var vertex = 0; vertex < vertexCount; vertex++) {
         point.fromBufferAttribute(source.attributes.position, vertex).applyMatrix4(matrix);
         var target = (copy * vertexCount + vertex) * 3;
         positions[target] = point.x; positions[target + 1] = point.y; positions[target + 2] = point.z;
-        normals[target] = source.attributes.normal.getX(vertex); normals[target + 1] = source.attributes.normal.getY(vertex); normals[target + 2] = source.attributes.normal.getZ(vertex);
+        normal.set(source.attributes.normal.getX(vertex), source.attributes.normal.getY(vertex), source.attributes.normal.getZ(vertex)).transformDirection(matrix);
+        normals[target] = normal.x; normals[target + 1] = normal.y; normals[target + 2] = normal.z;
       }
       for (var index = 0; index < indexCount; index++) { indices[copy * indexCount + index] = copy * vertexCount + (source.index ? source.index.getX(index) : index); }
     });
@@ -921,6 +934,12 @@
     // Fine enough for the thinnest primitive and for a smooth outline, never more samples than the budget allows.
     var wantedCell = typeof settings.cellSize === "number" && isFinite(settings.cellSize) && settings.cellSize > 0 ? settings.cellSize : Math.min(thinnest / 2.5, longest / 30);
     var cellSize = Math.max(wantedCell, Math.cbrt(volumeEstimate / (SCULPT_MAX_SAMPLES * detail * detail * detail)), 0.004) / detail;
+    // slice: take the front part of the form away with a flat cut so what is inside shows (the organ equivalent of an open housing).
+    var slice = typeof settings.slice === "number" && isFinite(settings.slice) ? clampNumber(settings.slice, 0, 0.9) : 0;
+    if (slice > 0.03) {
+      var cutPlaneZ = maximum[2] - slice * (maximum[2] - minimum[2]), reachOfCutter = 20;
+      primitives.push(normalizeSculptPrimitive({ shape: "box", at: [(minimum[0] + maximum[0]) / 2, (minimum[1] + maximum[1]) / 2, cutPlaneZ + reachOfCutter / 2], size: [reachOfCutter, reachOfCutter, reachOfCutter], op: "subtract", blend: 0, round: 0 }, defaultBlend));
+    }
     var field = createSculptField(primitives);
     // Coarsen until the grid fits the sample budget and the mesh fits the triangle cap; always ends with a mesh.
     var mesh = null, attempts = 0;
@@ -966,6 +985,7 @@
     var built = sculptGeometry(rawPrimitives, options);
     var mesh = new THREE.Mesh(built.geometry, makeMaterial(ROLES[role] ? role : "organic"));
     var root = wrapMesh(mesh, "sculpt", role, true);
+    if (options && typeof options.slice === "number" && options.slice > 0.03) { root.userData.isCutAway = true; root.userData.cutMethod = "open"; }
     Object.keys(built.anchors).forEach(function (name) {
       var node = new THREE.Object3D();
       node.name = name; node.position.set(built.anchors[name][0], built.anchors[name][1], built.anchors[name][2]);
@@ -1447,7 +1467,7 @@
   // cabinet) when it was attach()ed to one of its anchors or its middle lies inside it. It escapes when its box leaves
   // the housing's box by more than `ratio` of the housing's size on any axis. Pipes, wires and ducts (they route out
   // of housings on purpose) and shafts (they stick out of what they drive) are not checked.
-  var LEAVES_HOUSING_BY_DESIGN = { pipe: true, wire: true, duct: true, shaft: true };
+  var LEAVES_HOUSING_BY_DESIGN = { pipe: true, wire: true, duct: true, shaft: true, flame: true, jetPlume: true, airflow: true };
   function escapingParts(parts, ratio) {
     var allowed = ratio === undefined ? 0.1 : ratio;
     var boxes = new Map();
@@ -1463,7 +1483,9 @@
         var housingBox = boxes.get(housing);
         if (housingBox.isEmpty()) { return false; }
         if (part.userData.attachedTo !== housing && !housingBox.containsPoint(middle)) { return false; }
-        var housingSize = housingBox.getSize(new THREE.Vector3());
+        var housingSize = housingBox.getSize(new THREE.Vector3()), partSize = partBox.getSize(new THREE.Vector3());
+        // A part that is bigger than a housing is not inside it (a casing around a smaller casing).
+        if (part.userData.attachedTo !== housing && partSize.x * partSize.y * partSize.z >= housingSize.x * housingSize.y * housingSize.z) { return false; }
         return ["x", "y", "z"].some(function (axis) {
           var overshoot = Math.max(partBox.max[axis] - housingBox.max[axis], housingBox.min[axis] - partBox.min[axis], 0);
           return overshoot > allowed * housingSize[axis];
@@ -1687,6 +1709,328 @@
     return shellProfile(outer, inner);
   }
 
+  // ---- Visualize Engine A kit: open-sector shells, airfoil blades, shader flame and flow -----------------
+  // Ported from Aaryan1524/Visualize (MIT, see THIRD_PARTY_NOTICES.md): its cutawayCylinder, bladeRing,
+  // combustorRing, jetPlume and airVolume primitives. A housing is built OPEN toward the camera (a revolved wall
+  // with a wedge left out and flat cut faces), not cut by a boolean afterwards, so it is clean, cheap and exact.
+
+  var OPEN_SECTOR_DEGREES = 130;
+  // The middle of the opening, in the part's own frame (angle from local +z around local y), per kind axis:
+  // after the axis turn it points toward the default camera (front, a little up or to the right).
+  var FACING_ANGLE_BY_AXIS = { y: 0.35, x: -Math.PI / 4, z: Math.PI };
+
+  function polygonArea(points) {
+    var area = 0;
+    for (var index = 0; index < points.length; index += 1) {
+      var next = points[(index + 1) % points.length];
+      area += points[index][0] * next[1] - next[0] * points[index][1];
+    }
+    return area / 2;
+  }
+
+  // Ear clipping for a simple counter-clockwise polygon (a wall cross-section is concave and may touch the axis).
+  function triangulatePolygon(points) {
+    var remaining = points.map(function (unused, index) { return index; }), triangles = [], guard = 0;
+    function cross(a, b, c) { return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]); }
+    function covers(point, a, b, c) { return cross(a, b, point) >= -1e-9 && cross(b, c, point) >= -1e-9 && cross(c, a, point) >= -1e-9; }
+    while (remaining.length > 3 && guard < 20000) {
+      guard += 1;
+      var clipped = false;
+      for (var position = 0; position < remaining.length && !clipped; position += 1) {
+        var previousIndex = remaining[(position + remaining.length - 1) % remaining.length], currentIndex = remaining[position], nextIndex = remaining[(position + 1) % remaining.length];
+        var a = points[previousIndex], b = points[currentIndex], c = points[nextIndex];
+        if (cross(a, b, c) <= 1e-12) { continue; }
+        var blocked = false;
+        for (var other = 0; other < remaining.length && !blocked; other += 1) {
+          var otherIndex = remaining[other];
+          if (otherIndex !== previousIndex && otherIndex !== currentIndex && otherIndex !== nextIndex && covers(points[otherIndex], a, b, c)) { blocked = true; }
+        }
+        if (blocked) { continue; }
+        triangles.push([previousIndex, currentIndex, nextIndex]); remaining.splice(position, 1); clipped = true;
+      }
+      if (!clipped) {
+        var flat = -1;
+        for (var scan = 0; scan < remaining.length && flat < 0; scan += 1) {
+          if (Math.abs(cross(points[remaining[(scan + remaining.length - 1) % remaining.length]], points[remaining[scan]], points[remaining[(scan + 1) % remaining.length]])) <= 1e-9) { flat = scan; }
+        }
+        if (flat >= 0) { remaining.splice(flat, 1); } else { for (var fan = 1; fan + 1 < remaining.length; fan += 1) { triangles.push([remaining[0], remaining[fan], remaining[fan + 1]]); } remaining = []; }
+      }
+    }
+    if (remaining.length === 3) { triangles.push([remaining[0], remaining[1], remaining[2]]); }
+    return triangles;
+  }
+
+  // Revolve a closed wall profile ([radius, y] points) about local y, leaving an opening of openDeg degrees centred
+  // on the angle `facing`. Each profile edge is its own strip (crisp normals) and the two cut faces are flat.
+  function openShell(rawProfile, options) {
+    var settings = options || {};
+    var profile = [];
+    (Array.isArray(rawProfile) ? rawProfile : []).forEach(function (pair) {
+      var last = profile[profile.length - 1];
+      if (!last || Math.abs(last[0] - pair[0]) + Math.abs(last[1] - pair[1]) > 1e-6) { profile.push([Number(pair[0]) || 0, Number(pair[1]) || 0]); }
+    });
+    if (profile.length > 2 && Math.abs(profile[0][0] - profile[profile.length - 1][0]) + Math.abs(profile[0][1] - profile[profile.length - 1][1]) <= 1e-6) { profile.pop(); }
+    if (profile.length < 3) { profile = [[0.5, -0.5], [1, -0.5], [1, 0.5], [0.5, 0.5]]; }
+    if (polygonArea(profile) < 0) { profile.reverse(); }
+    var openDeg = clampNumber(typeof settings.openDeg === "number" && isFinite(settings.openDeg) ? settings.openDeg : OPEN_SECTOR_DEGREES, 0, 340);
+    var gap = openDeg > 0.5 ? openDeg * Math.PI / 180 : 0;
+    var facing = typeof settings.facing === "number" && isFinite(settings.facing) ? settings.facing : 0;
+    var fullSegments = Math.max(12, Math.round(typeof settings.segments === "number" && isFinite(settings.segments) ? settings.segments : 48));
+    var segments = Math.max(3, Math.ceil(fullSegments * (TAU - gap) / TAU));
+    var startAngle = gap ? facing + gap / 2 : 0, sweep = TAU - gap;
+    var positions = [], normals = [], indices = [];
+    function addVertex(radius, y, angle, normalRadius, normalY, normalX, normalZ) {
+      var sine = Math.sin(angle), cosine = Math.cos(angle);
+      positions.push(radius * sine, y, radius * cosine);
+      if (normalX !== undefined) { normals.push(normalX, normalY, normalZ); } else { normals.push(normalRadius * sine, normalY, normalRadius * cosine); }
+      return positions.length / 3 - 1;
+    }
+    for (var edge = 0; edge < profile.length; edge += 1) {
+      var from = profile[edge], to = profile[(edge + 1) % profile.length];
+      var deltaRadius = to[0] - from[0], deltaY = to[1] - from[1], length = Math.hypot(deltaRadius, deltaY);
+      if (length < 1e-9 || (from[0] < 1e-9 && to[0] < 1e-9)) { continue; }
+      var normalRadius = deltaY / length, normalY = -deltaRadius / length;
+      var strip = [];
+      for (var step = 0; step <= segments; step += 1) {
+        var angle = startAngle + sweep * step / segments;
+        strip.push([addVertex(from[0], from[1], angle, normalRadius, normalY), addVertex(to[0], to[1], angle, normalRadius, normalY)]);
+      }
+      for (var cell = 0; cell < segments; cell += 1) {
+        var a = strip[cell][0], b = strip[cell][1], c = strip[cell + 1][0], d = strip[cell + 1][1];
+        if (to[0] >= 1e-9) { indices.push(a, d, b); }
+        if (from[0] >= 1e-9) { indices.push(a, c, d); }
+      }
+    }
+    if (gap) {
+      var capTriangles = triangulatePolygon(profile);
+      [startAngle, startAngle + sweep].forEach(function (angle, side) {
+        var normalX = side === 0 ? -Math.cos(angle) : Math.cos(angle), normalZ = side === 0 ? Math.sin(angle) : -Math.sin(angle);
+        var capIndex = profile.map(function (pair) { return addVertex(pair[0], pair[1], angle, 0, 0, normalX, normalZ); });
+        capTriangles.forEach(function (triangle) {
+          if (side === 0) { indices.push(capIndex[triangle[0]], capIndex[triangle[1]], capIndex[triangle[2]]); } else { indices.push(capIndex[triangle[0]], capIndex[triangle[2]], capIndex[triangle[1]]); }
+        });
+      });
+    }
+    var geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+    geometry.setAttribute("uv", new THREE.Float32BufferAttribute(new Float32Array(positions.length / 3 * 2), 2));
+    geometry.setIndex(indices);
+    return geometry;
+  }
+
+  // A twisted, tapered NACA-style blade: root at radius rootRadius along local +x, chord along y, thickness along z.
+  function airfoilBladeGeometry(rootRadius, tipRadius, chord, thickness, pitchDegrees, twistDegrees) {
+    var spanSteps = 8, halfProfile = 7, ringPoints = halfProfile * 2, profileU = [], profileV = [];
+    function halfThickness(fraction) {
+      var x = clampNumber(fraction, 0, 1);
+      return 5 * (0.2969 * Math.sqrt(x) - 0.126 * x - 0.3516 * x * x + 0.2843 * x * x * x - 0.1015 * x * x * x * x);
+    }
+    function camber(fraction) { var x = clampNumber(fraction, 0, 1); return 0.065 * 4 * x * (1 - x); }
+    for (var upper = 0; upper < halfProfile; upper += 1) {
+      var upperFraction = 0.5 * (1 - Math.cos(Math.PI * upper / halfProfile));
+      profileU.push(upperFraction - 0.5); profileV.push(camber(upperFraction) + Math.max(0.08, halfThickness(upperFraction)) * 0.5);
+    }
+    for (var lower = 0; lower < halfProfile; lower += 1) {
+      var lowerFraction = 0.5 * (1 + Math.cos(Math.PI * lower / halfProfile));
+      profileU.push(lowerFraction - 0.5); profileV.push(camber(lowerFraction) - Math.max(0.08, halfThickness(lowerFraction)) * 0.5);
+    }
+    var positions = [], indices = [];
+    function station(fraction) {
+      var radius = rootRadius + (tipRadius - rootRadius) * fraction;
+      var localChord = chord * (0.86 + 0.2 * Math.sin(fraction * Math.PI) - 0.06 * fraction), localThickness = thickness * (1.15 - 0.5 * fraction);
+      var angle = (pitchDegrees + twistDegrees * fraction) * Math.PI / 180, cosine = Math.cos(angle), sine = Math.sin(angle);
+      var points = [];
+      for (var point = 0; point < ringPoints; point += 1) {
+        var alongChord = profileU[point] * localChord, acrossChord = profileV[point] * localThickness;
+        points.push([radius, alongChord * cosine - acrossChord * sine, -(alongChord * sine + acrossChord * cosine)]);
+      }
+      return points;
+    }
+    var rings = [];
+    for (var span = 0; span <= spanSteps; span += 1) {
+      var row = [];
+      station(span / spanSteps).forEach(function (point) { row.push(positions.length / 3); positions.push(point[0], point[1], point[2]); });
+      rings.push(row);
+    }
+    for (var strip = 0; strip < spanSteps; strip += 1) {
+      for (var around = 0; around < ringPoints; around += 1) {
+        var next = (around + 1) % ringPoints;
+        var a = rings[strip][around], b = rings[strip][next], c = rings[strip + 1][around], d = rings[strip + 1][next];
+        indices.push(a, c, d, a, d, b);
+      }
+    }
+    [0, 1].forEach(function (end) {
+      var points = station(end), centerX = 0, centerY = 0, centerZ = 0;
+      points.forEach(function (point) { centerX += point[0] / ringPoints; centerY += point[1] / ringPoints; centerZ += point[2] / ringPoints; });
+      var center = positions.length / 3; positions.push(centerX, centerY, centerZ);
+      var ringStart = positions.length / 3;
+      points.forEach(function (point) { positions.push(point[0], point[1], point[2]); });
+      for (var edge = 0; edge < ringPoints; edge += 1) {
+        var following = (edge + 1) % ringPoints;
+        if (end === 0) { indices.push(center, ringStart + edge, ringStart + following); } else { indices.push(center, ringStart + following, ringStart + edge); }
+      }
+    });
+    var geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals();
+    geometry.setAttribute("uv", new THREE.Float32BufferAttribute(new Float32Array(positions.length / 3 * 2), 2));
+    return geometry;
+  }
+
+  // A surface of revolution about local y whose radius follows radiusAt(0..1), with the attributes the flow shaders read:
+  // uv.x runs along the axis, uv.y around it, aTheta is the angle (x = r sin, z = r cos).
+  function flowSurfaceGeometry(length, radiusAt, alongSteps, aroundSteps) {
+    var positions = [], uvs = [], thetas = [], indices = [], rowSize = aroundSteps + 1;
+    for (var along = 0; along <= alongSteps; along += 1) {
+      var fraction = along / alongSteps, radius = Math.max(0.004, radiusAt(fraction));
+      for (var around = 0; around <= aroundSteps; around += 1) {
+        var theta = around / aroundSteps * TAU;
+        positions.push(radius * Math.sin(theta), -length / 2 + fraction * length, radius * Math.cos(theta));
+        uvs.push(fraction, around / aroundSteps); thetas.push(theta);
+      }
+    }
+    for (var row = 0; row < alongSteps; row += 1) {
+      for (var column = 0; column < aroundSteps; column += 1) {
+        var a = row * rowSize + column, b = a + 1, c = (row + 1) * rowSize + column, d = c + 1;
+        indices.push(a, c, b, b, c, d);
+      }
+    }
+    var geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+    geometry.setAttribute("aTheta", new THREE.Float32BufferAttribute(thetas, 1));
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals();
+    return geometry;
+  }
+
+  var FLOW_NOISE_GLSL = [
+    "float hash3(vec3 p) { p = fract(p * 0.3183099 + vec3(0.11, 0.17, 0.23)); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }",
+    "float noise3(vec3 x) {",
+    "  vec3 i = floor(x); vec3 f = fract(x); f = f * f * (3.0 - 2.0 * f);",
+    "  return mix(mix(mix(hash3(i), hash3(i + vec3(1,0,0)), f.x), mix(hash3(i + vec3(0,1,0)), hash3(i + vec3(1,1,0)), f.x), f.y),",
+    "             mix(mix(hash3(i + vec3(0,0,1)), hash3(i + vec3(1,0,1)), f.x), mix(hash3(i + vec3(0,1,1)), hash3(i + vec3(1,1,1)), f.x), f.y), f.z);",
+    "}",
+    "float fbm(vec3 p) { float v = 0.0; float a = 0.55; for (int i = 0; i < 3; i++) { v += a * noise3(p); p = p * 2.1 + vec3(1.7, 3.1, 2.3); a *= 0.5; } return v; }"
+  ].join("\n");
+
+  var FLAME_VERTEX = [
+    "varying vec2 vUv; varying vec3 vNormalView; uniform float uTime; uniform float uPhase; uniform float uIntensity;",
+    "void main() {",
+    "  vUv = uv; vec3 displaced = position;",
+    "  float tip = smoothstep(0.12, 0.95, uv.y);",
+    "  displaced.x += sin(uv.y * 14.0 - uTime * 11.0 + uPhase) * 0.05 * tip * uIntensity;",
+    "  displaced.z += cos(uv.y * 9.5 - uTime * 8.0 + uPhase * 1.7) * 0.04 * tip * uIntensity;",
+    "  vNormalView = normalize(normalMatrix * normal);",
+    "  gl_Position = projectionMatrix * modelViewMatrix * vec4(displaced, 1.0);",
+    "}"
+  ].join("\n");
+  var FLAME_FRAGMENT = [
+    "varying vec2 vUv; varying vec3 vNormalView; uniform float uTime; uniform float uPhase; uniform float uIntensity; uniform float uOpacity;",
+    "void main() {",
+    "  float axial = clamp(vUv.y, 0.0, 1.0);",
+    "  float coreMask = pow(clamp(abs(normalize(vNormalView).z), 0.0, 1.0), 0.92);",
+    "  float wisp = 0.76 + 0.24 * sin(axial * 20.0 - uTime * 14.0 + uPhase + vUv.x * 12.566);",
+    "  float wisp2 = 0.85 + 0.15 * cos(axial * 11.0 - uTime * 9.0 + uPhase * 2.1);",
+    "  vec3 whiteGold = vec3(1.0, 0.94, 0.72); vec3 amber = vec3(1.0, 0.44, 0.06); vec3 ember = vec3(0.88, 0.16, 0.04);",
+    "  vec3 col = mix(whiteGold, amber, smoothstep(0.05, 0.36, axial));",
+    "  col = mix(col, ember, smoothstep(0.36, 0.88, axial));",
+    "  col = mix(col, whiteGold, pow(coreMask, 2.6) * (1.0 - smoothstep(0.08, 0.48, axial)) * 0.68);",
+    "  float alpha = coreMask * smoothstep(0.0, 0.10, axial) * (1.0 - smoothstep(0.56, 1.0, axial)) * wisp * wisp2 * uOpacity * clamp(0.56 + 0.50 * uIntensity, 0.32, 1.25);",
+    "  if (alpha < 0.01) discard;",
+    "  gl_FragColor = vec4(col * (0.96 + 0.28 * uIntensity), clamp(alpha, 0.0, 0.96));",
+    "}"
+  ].join("\n");
+
+  var PLUME_VERTEX = [
+    "attribute float aTheta; varying vec2 vUv; varying float vTheta; varying vec3 vNormalView;",
+    "uniform float uTime; uniform float uIntensity; uniform float uFlutter;",
+    "void main() {",
+    "  vUv = uv; vTheta = aTheta; vec3 pos = position;",
+    "  float t = uv.x;",
+    "  float turbulence = smoothstep(0.12, 0.95, t) * uFlutter * (0.65 + 0.55 * uIntensity);",
+    "  float displacement = (sin(t * 16.0 - uTime * 15.0 + aTheta * 2.0) * 0.6 + cos(t * 24.0 - uTime * 21.0 - aTheta * 3.0) * 0.4) * turbulence;",
+    "  pos.x += sin(aTheta) * displacement; pos.z += cos(aTheta) * displacement;",
+    "  vNormalView = normalize(normalMatrix * normal);",
+    "  gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);",
+    "}"
+  ].join("\n");
+  var PLUME_FRAGMENT = [
+    "varying vec2 vUv; varying float vTheta; varying vec3 vNormalView;",
+    "uniform float uTime; uniform float uIntensity; uniform float uOpacity; uniform float uIsCore; uniform float uMachFreq;",
+    FLOW_NOISE_GLSL,
+    "void main() {",
+    "  float t = clamp(vUv.x, 0.0, 1.0);",
+    "  float coreVolume = pow(abs(normalize(vNormalView).z), mix(1.15, 1.65, uIsCore));",
+    "  vec3 coordinate = vec3(t * 5.5 - uTime * 5.2, sin(vTheta) * 2.2, cos(vTheta) * 2.2);",
+    "  float turbulenceMask = mix(0.68, 1.28, fbm(coordinate) * 0.65 + fbm(coordinate * 1.9 + vec3(-uTime * 3.4, 1.2, 2.4)) * 0.35);",
+    "  float shock = pow(max(0.0, sin(t * uMachFreq * 3.14159 - uTime * 2.6)), 2.6) * smoothstep(0.04, 0.16, t) * (1.0 - smoothstep(0.45, 0.88, t)) * clamp(uIntensity * 0.72, 0.15, 1.35);",
+    "  vec3 white = vec3(1.0, 0.96, 0.80); vec3 orange = vec3(1.0, 0.42, 0.06); vec3 crimson = vec3(0.86, 0.12, 0.05); vec3 darkRed = vec3(0.58, 0.07, 0.04);",
+    "  vec3 outerColor = mix(orange, crimson, smoothstep(0.06, 0.52, t)); outerColor = mix(outerColor, darkRed, smoothstep(0.55, 0.96, t)); outerColor = mix(outerColor, white, shock * 0.38 * coreVolume);",
+    "  vec3 innerColor = mix(white, orange, smoothstep(0.05, 0.58, t)); innerColor = mix(innerColor, crimson, smoothstep(0.54, 0.95, t)); innerColor = mix(innerColor, white, shock * 0.78);",
+    "  vec3 col = mix(outerColor, innerColor, uIsCore);",
+    "  float tailFade = pow(max(0.0, 1.0 - smoothstep(0.28, 1.0, t)), mix(1.05, 1.35, uIsCore));",
+    "  float alpha = coreVolume * smoothstep(0.0, 0.08, t) * tailFade * turbulenceMask * uOpacity * clamp(0.45 + 0.55 * uIntensity, 0.25, 1.45) + shock * coreVolume * 0.28 * uOpacity;",
+    "  if (alpha < 0.008) discard;",
+    "  gl_FragColor = vec4(col, clamp(alpha, 0.0, mix(0.88, 0.96, uIsCore)));",
+    "}"
+  ].join("\n");
+
+  var AIR_VERTEX = [
+    "attribute float aTheta; varying vec2 vUv; varying float vTheta; varying vec3 vNormalView;",
+    "void main() { vUv = uv; vTheta = aTheta; vNormalView = normalize(normalMatrix * normal); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }"
+  ].join("\n");
+  var AIR_FRAGMENT = [
+    "varying vec2 vUv; varying float vTheta; varying vec3 vNormalView;",
+    "uniform float uTime; uniform float uOpacity; uniform float uLayerPhase; uniform float uSwirl; uniform vec3 uColor; uniform vec3 uSecondary;",
+    FLOW_NOISE_GLSL,
+    "void main() {",
+    "  float t = clamp(vUv.x, 0.0, 1.0);",
+    "  float theta = vTheta + t * uSwirl;",
+    "  vec3 coordinate = vec3(t * 3.4 - uTime * 1.15 + uLayerPhase * 2.1, sin(theta) * 1.65 + uLayerPhase, cos(theta) * 1.65 - uLayerPhase);",
+    "  float warp = fbm(coordinate * 0.9);",
+    "  float mist = fbm(coordinate + vec3(warp * 0.65, (warp - 0.5) * 0.75, (0.5 - warp) * 0.75));",
+    "  float silk = fbm(vec3(t * 2.0 - uTime * 1.65, sin(theta) * 3.4, cos(theta) * 3.4));",
+    "  float density = smoothstep(0.24, 0.84, mist * 0.64 + silk * 0.44);",
+    "  float opticalDepth = mix(1.22, 0.28, pow(abs(normalize(vNormalView).z), 1.15));",
+    "  float endFade = smoothstep(0.0, 0.16, t) * (1.0 - smoothstep(0.74, 1.0, t));",
+    "  vec3 col = mix(uColor, uSecondary, clamp(silk * 0.52, 0.0, 1.0));",
+    "  float alpha = density * opticalDepth * endFade * uOpacity;",
+    "  if (alpha < 0.006) discard;",
+    "  gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.52));",
+    "}"
+  ].join("\n");
+
+  // Every shader part is one of the palette roles for the rest of the page (ghosting, metrics); the colours inside the
+  // shader are the Visualize thermal gradients.
+  function shaderMaterial(role, vertexShader, fragmentShader, uniforms, side) {
+    var material = new THREE.ShaderMaterial({ vertexShader: vertexShader, fragmentShader: fragmentShader, uniforms: uniforms, transparent: true, depthWrite: false, side: side || THREE.DoubleSide });
+    material.userData.role = role;
+    material.userData.isShader = true;
+    return material;
+  }
+
+  var FLOW_COLORS = {
+    cold: [new THREE.Color(0x2563eb), new THREE.Color(0x60a5fa)],
+    hot: [new THREE.Color(0xef4444), new THREE.Color(0xfdba74)],
+    fluid: [new THREE.Color(0x0d9488), new THREE.Color(0x5eead4)]
+  };
+
+  // A flame mesh (lathe, tip at +y) with the Visualize shader. `baseY` is where the flame starts along y.
+  function flameMesh(radius, length, baseY, phase, intensity) {
+    var profile = [], steps = 12;
+    for (var step = 0; step <= steps; step += 1) {
+      var t = step / steps;
+      profile.push(new THREE.Vector2(Math.max(0.002, radius * 1.28 * Math.sin(Math.pow(t, 0.52) * Math.PI)), t * length));
+    }
+    var material = shaderMaterial("hot", FLAME_VERTEX, FLAME_FRAGMENT, { uTime: { value: 0 }, uPhase: { value: phase }, uIntensity: { value: intensity }, uOpacity: { value: 0.92 } });
+    var mesh = new THREE.Mesh(new THREE.LatheGeometry(profile, 16), material);
+    mesh.position.y = baseY; mesh.renderOrder = 5;
+    return mesh;
+  }
+
   // ===========================================================================
   // Mechanical
   // ===========================================================================
@@ -1707,32 +2051,26 @@
 
   define("bladeRing", {
     axis: "z", defaultMotion: "spin", anchors: ["hub", "blade", "tip"],
-    params: { blades: integer(5, 2, 16), radius: number(1.2, 0.4, 3), twist: number(0.6, 0, 1.2), hub: number(0.22, 0.1, 0.5), shroud: flag(false) },
+    params: { blades: integer(12, 2, 40), radius: number(1.2, 0.4, 3), twist: number(0.6, 0, 1.2), hub: number(0.22, 0.1, 0.5), nose: flag(false), shroud: flag(false) },
     build: function (c, p) {
       var rotor = c.spinner(1);
-      var hubRadius = p.radius * p.hub;
-      rotor.add(cylinderMesh(hubRadius, hubRadius, p.radius * 0.3, c.m("dark"), 28));
-      rotor.add(place(new THREE.Mesh(new THREE.ConeGeometry(hubRadius, p.radius * 0.28, 28), c.m("dark")), 0, p.radius * 0.29, 0));
-      var bladeLength = p.radius - hubRadius * 0.8;
-      var chord = Math.min(p.radius * 0.34, (TAU * hubRadius * 1.6) / p.blades);
-      for (var index = 0; index < p.blades; index += 1) {
-        var geometry = new THREE.BoxGeometry(bladeLength, p.radius * 0.03, Math.max(chord, p.radius * 0.12), 6, 1, 4);
-        var positions = geometry.attributes.position;
-        for (var vertex = 0; vertex < positions.count; vertex += 1) {
-          var along = (positions.getX(vertex) + bladeLength / 2) / bladeLength;
-          var angle = p.twist * (along - 0.2) + 0.35;
-          var y = positions.getY(vertex), z = positions.getZ(vertex);
-          positions.setY(vertex, y * Math.cos(angle) - z * Math.sin(angle));
-          positions.setZ(vertex, y * Math.sin(angle) + z * Math.cos(angle));
-        }
-        geometry.translate(hubRadius * 0.8 + bladeLength / 2, 0, 0);
-        geometry.computeVertexNormals();
-        var blade = new THREE.Mesh(geometry, c.main("metal"));
-        blade.rotation.y = (index / p.blades) * TAU;
-        rotor.add(blade);
+      var hubRadius = p.radius * p.hub, span = p.radius - hubRadius * 0.9;
+      // Real airfoil blades (twisted, tapered, pitched), as many as the count asks for, merged into one mesh.
+      var chord = Math.min(span * 0.45, TAU * (hubRadius + span * 0.5) / p.blades * 1.1);
+      var hubLength = Math.max(chord * 1.1, p.radius * 0.2);
+      rotor.add(cylinderMesh(hubRadius, hubRadius, hubLength, c.m("dark"), 32));
+      if (p.nose) {
+        // On axis x the air flows toward +x, so the spinner points upstream (-x); on the other axes it points along +y.
+        var noseLength = Math.max(hubRadius * 1.6, p.radius * 0.5), noseSide = p.axis === "x" ? -1 : 1, ogive = [];
+        for (var step = 0; step <= 16; step += 1) { var t = step / 16; ogive.push([Math.max(0.001, hubRadius * Math.pow(t, 0.62)), noseSide * (hubLength / 2 + noseLength * (1 - t))]); }
+        rotor.add(latheMesh(ogive, c.m("dark"), 32));
       }
-      if (p.shroud) { c.housed(place(latheMesh(ringProfile(p.radius * 1.05, p.radius * 1.12, p.radius * 0.14), c.m("body"), 48), 0, 0, 0)); c.body.add(c.housing[0]); }
-      c.anchor("hub", 0, 0, 0, rotor); c.anchor("blade", hubRadius + bladeLength * 0.5, 0, 0, rotor); c.anchor("tip", p.radius, 0, 0, rotor);
+      var bladeGeometry = airfoilBladeGeometry(hubRadius * 0.9, p.radius, chord, chord * 0.13, 24, p.twist * 50);
+      var placements = [];
+      for (var index = 0; index < p.blades; index += 1) { placements.push(new THREE.Matrix4().makeRotationY(index / p.blades * TAU)); }
+      rotor.add(mergeCopies(bladeGeometry, placements, c.main("shell")));
+      if (p.shroud) { c.body.add(c.openShell(ringProfile(p.radius * 1.05, p.radius * 1.12, Math.max(chord * 0.6, p.radius * 0.14)), c.m("body"), 56)); }
+      c.anchor("hub", 0, 0, 0, rotor); c.anchor("blade", hubRadius + span * 0.5, 0, 0, rotor); c.anchor("tip", p.radius, 0, 0, rotor);
     }
   });
 
@@ -1813,7 +2151,7 @@
     build: function (c, p) {
       var wall = p.bore * 0.18, pistonLength = p.bore * 1.1, outer = p.bore + wall;
       var cylinderLength = p.stroke + pistonLength + wall + p.bore * 0.2;
-      c.body.add(c.housed(latheMesh([[outer, -cylinderLength / 2], [outer, cylinderLength / 2], [0, cylinderLength / 2], [0, cylinderLength / 2 - wall], [p.bore, cylinderLength / 2 - wall], [p.bore, -cylinderLength / 2], [outer, -cylinderLength / 2]], c.main("body"), 40)));
+      c.body.add(c.openShell([[outer, -cylinderLength / 2], [outer, cylinderLength / 2], [0, cylinderLength / 2], [0, cylinderLength / 2 - wall], [p.bore, cylinderLength / 2 - wall], [p.bore, -cylinderLength / 2], [outer, -cylinderLength / 2]], c.main("body"), 40));
       var mover = new THREE.Group();
       mover.position.y = cylinderLength / 2 - wall - pistonLength / 2 - p.stroke / 2;
       c.body.add(mover);
@@ -1949,10 +2287,10 @@
     params: { radius: number(0.8, 0.4, 2), height: number(1.4, 0.5, 3), style: choice("scroll", ["scroll", "piston"]) },
     build: function (c, p) {
       var R = p.radius, H = p.height, wall = R * 0.1, dome = Math.min(R * 0.5, H * 0.3);
-      c.body.add(c.housed(latheMesh(vesselShell(R, H, wall, dome), c.main("body"), 48)));
+      c.body.add(c.openShell(vesselShell(R, H, wall, dome), c.main("body"), 48));
       var rotor = c.spinner(1);
       var motorY = -H * 0.2;
-      c.body.add(place(latheMesh(ringProfile(R * 0.4, R * 0.7, H * 0.12), c.m("accent"), 32), 0, motorY, 0));
+      c.body.add(place(c.openShell(ringProfile(R * 0.4, R * 0.7, H * 0.12), c.m("accent"), 32), 0, motorY, 0));
       rotor.add(place(cylinderMesh(R * 0.36, R * 0.36, H * 0.26, c.m("metal"), 28), 0, motorY, 0));
       rotor.add(place(cylinderMesh(R * 0.07, R * 0.07, H * 0.5, c.m("dark"), 14), 0, motorY + H * 0.2, 0));
       var mechanismY = H * 0.2;
@@ -1986,8 +2324,8 @@
       }
       outer.push([R, L / 2 - R * 0.08], [R * 0.92, L / 2], [0, L / 2]);
       var inner = [[0, -L / 2 + wall], [R - wall, -L / 2 + wall], [R - wall, L / 2 - wall], [0, L / 2 - wall]];
-      c.body.add(c.housed(latheMesh(shellProfile(outer, inner), c.main("body"), 48)));
-      var windings = latheMesh(ringProfile(R * 0.55, R - wall * 1.05, L * 0.3), c.m("accent"), 40);
+      c.body.add(c.openShell(shellProfile(outer, inner), c.main("body"), 48));
+      var windings = c.openShell(ringProfile(R * 0.55, R - wall * 1.05, L * 0.3), c.m("accent"), 40);
       c.body.add(windings);
       var rotor = c.spinner(1);
       rotor.add(cylinderMesh(R * 0.5, R * 0.5, L * 0.6, c.m("metal"), 32));
@@ -2004,7 +2342,7 @@
       var R = p.radius, W = p.width, wall = R * 0.12;
       var outer = [[0, -W / 2], [R * 0.9, -W / 2], [R, -W / 2 + R * 0.1], [R, W / 2 - R * 0.1], [R * 0.9, W / 2], [0, W / 2]];
       var inner = [[0, -W / 2 + wall], [R - wall, -W / 2 + wall], [R - wall, W / 2 - wall], [0, W / 2 - wall]];
-      c.body.add(c.housed(latheMesh(shellProfile(outer, inner), c.main("body"), 48)));
+      c.body.add(c.openShell(shellProfile(outer, inner), c.main("body"), 48));
       c.body.add(place(cylinderMesh(R * 0.35, R * 0.35, R * 0.9, c.m("metal"), 24), 0, W / 2 + R * 0.4, 0));
       var outlet = cylinderMesh(R * 0.3, R * 0.3, R * 1.2, c.m("metal"), 24); outlet.rotation.x = HALF_PI; outlet.position.set(R * 0.95, 0, R * 0.55); c.body.add(outlet);
       var impeller = c.spinner(1);
@@ -2207,15 +2545,13 @@
     params: { radius: number(1, 0.3, 2.5), height: number(1.8, 0.4, 4), level: number(0, 0, 1) },
     build: function (c, p) {
       var R = p.radius, H = p.height, wall = R * 0.06, dome = Math.min(R * 0.3, H * 0.3);
-      var shell = latheMesh(vesselShell(R, H, wall, dome), c.main("metal"), 48);
-      c.body.add(shell);
+      c.body.add(c.openShell(vesselShell(R, H, wall, dome), c.main("metal"), 48));
       var liquidHeight = Math.max(0.001, (H - 2 * dome) * p.level), liquidY = -H / 2 + dome + liquidHeight / 2;
       if (p.level > 0.01) {
-        var liquid = cylinderMesh(R - wall * 1.3, R - wall * 1.3, liquidHeight, c.m("fluid"), 40);
+        var liquidRadius = R - wall * 1.3;
+        var liquid = c.openShell([[0, -liquidHeight / 2], [liquidRadius, -liquidHeight / 2], [liquidRadius, liquidHeight / 2], [0, liquidHeight / 2]], c.m("fluid"), 40);
         liquid.material.transparent = true; liquid.material.opacity = 0.6; liquid.material.depthWrite = false;
         liquid.position.y = liquidY; c.body.add(liquid);
-        liquid.userData.capRole = "fluid";
-        c.housed(shell); c.housed(liquid);
       }
       c.body.add(place(cylinderMesh(R * 0.1, R * 0.1, R * 0.4, c.m("metal"), 16), R * 0.3, H / 2 + R * 0.1, 0));
       var outlet = cylinderMesh(R * 0.1, R * 0.1, R * 0.5, c.m("metal"), 16); outlet.rotation.z = HALF_PI; outlet.position.set(R + R * 0.15, -H / 2 + dome + 0.1, 0); c.body.add(outlet);
@@ -2361,9 +2697,10 @@
         var rounding = Math.min(smallest * 0.1, 0.35);
         var shell = sculptGeometry([
           { shape: "box", at: [0, 0, 0], size: [W, H, D], round: rounding, blend: 0 },
-          { shape: "box", at: [0, 0, 0], size: [W - 2 * wall, H - 2 * wall, D - 2 * wall], round: Math.max(rounding - wall * 0.6, 0.02), op: "subtract", blend: 0.03 }
+          { shape: "box", at: [0, 0, (wall + 0.5) / 2], size: [W - 2 * wall, H - 2 * wall, D - wall + 0.5], round: Math.max(rounding - wall * 0.6, 0.02), op: "subtract", blend: 0.03 }
         ], { cellSize: wall / 1.2 });
         c.body.add(new THREE.Mesh(shell.geometry, c.main("shell")));
+        c.opened = true; c.facingAngle = 0; // the front (+z) wall is left out of the field: open toward the camera by construction
       }
       c.anchor("wall", W / 2, 0, 0); c.anchor("center", 0, 0, 0); c.anchor("floor", 0, -H / 2, 0); c.anchor("top", 0, H / 2, 0);
     }
@@ -2376,7 +2713,7 @@
       var L = p.length, throat = 0.55 * Math.min(p.inletRadius, p.outletRadius), wall = Math.max(0.04, p.inletRadius * 0.12);
       var inner = [[p.inletRadius, -L / 2], [(p.inletRadius + throat) / 2 + 0.01, -L / 2 + 0.2 * L], [throat, -L / 2 + 0.4 * L], [(throat + p.outletRadius) / 2, -L / 2 + 0.7 * L], [p.outletRadius, L / 2]];
       var outer = inner.map(function (pair) { return [pair[0] + wall, pair[1]]; });
-      c.body.add(c.housed(latheMesh(shellProfile(outer, inner), c.main("metal"), 44)));
+      c.body.add(c.openShell(shellProfile(outer, inner), c.main("metal"), 44));
       c.body.add(latheMesh(ringProfile(p.inletRadius + wall * 0.5, p.inletRadius + wall * 2.6, 0.04), c.m("dark"), 40));
       c.body.add(place(latheMesh(ringProfile(p.outletRadius + wall * 0.5, p.outletRadius + wall * 2.2, 0.03), c.m("dark"), 40), 0, L / 2, 0));
       c.anchor("inlet", 0, -L / 2, 0); c.anchor("throat", 0, -L / 2 + 0.4 * L, 0); c.anchor("outlet", 0, L / 2, 0);
@@ -2406,6 +2743,108 @@
       }
       var middle = curve.getPointAt(0.5);
       c.anchor("inlet", vectors[0].x, vectors[0].y, vectors[0].z); c.anchor("outlet", vectors[vectors.length - 1].x, vectors[vectors.length - 1].y, vectors[vectors.length - 1].z); c.anchor("middle", middle.x, middle.y, middle.z);
+    }
+  });
+
+  // ---- Visualize kit kinds: open casing, combustor with flames, flame, jet plume, airflow -------------------
+
+  define("cutawayShell", {
+    axis: "x", container: true, enclosure: true, anchors: ["start", "end", "wall", "interior"],
+    params: { length: number(2.4, 0.3, 8), radius: number(1, 0.2, 3), endRadius: number(0, 0, 3), wall: number(0.12, 0.02, 0.5), openDeg: number(130, 0, 300) },
+    build: function (c, p) {
+      var L = p.length, R = p.radius, endRadius = p.endRadius > 0.05 ? p.endRadius : R;
+      var wall = Math.min(p.wall, Math.min(R, endRadius) * 0.6);
+      c.opened = true;
+      c.body.add(new THREE.Mesh(openShell([[R, -L / 2], [endRadius, L / 2], [endRadius - wall, L / 2], [R - wall, -L / 2]], { openDeg: p.openDeg, facing: c.facingAngle, segments: 72 }), c.main("shell")));
+      var farWall = (R + endRadius) / 2 - wall / 2;
+      c.anchor("start", 0, -L / 2, 0); c.anchor("end", 0, L / 2, 0); c.anchor("wall", -Math.sin(c.facingAngle) * farWall, 0, -Math.cos(c.facingAngle) * farWall); c.anchor("interior", 0, 0, 0);
+    }
+  });
+
+  // The animated parts below read the motion phase as time; a spinner of ratio 0 keeps the body from turning.
+  function shaderTime(materials, scale) {
+    return function (phase) { materials.forEach(function (material) { material.uniforms.uTime.value = phase * scale; }); };
+  }
+
+  define("combustor", {
+    axis: "x", defaultMotion: "spin", container: true, anchors: ["liner", "can", "flame", "core"],
+    params: { radius: number(0.9, 0.3, 2.5), length: number(1.2, 0.4, 3), cans: integer(10, 4, 16), flame: flag(true) },
+    build: function (c, p) {
+      var R = p.radius, L = p.length, innerRadius = R * 0.42, wall = Math.max(0.02, (R - innerRadius) * 0.14);
+      c.spinner(0);
+      c.body.add(c.openShell([[R, -L / 2], [R, L / 2], [R - wall, L / 2], [R - wall, -L / 2]], c.main("metal"), 56));
+      c.body.add(c.openShell([[innerRadius + wall, -L * 0.47], [innerRadius + wall, L * 0.47], [innerRadius, L * 0.47], [innerRadius, -L * 0.47]], c.m("dark"), 48));
+      var ringRadius = (R + innerRadius) / 2, room = R - innerRadius - 2 * wall;
+      var canRadius = Math.max(0.025, room * 0.26), flameRadius = Math.max(0.03, room * 0.34);
+      var nozzles = [], flames = [], materials = [];
+      for (var index = 0; index < p.cans; index += 1) {
+        var angle = index / p.cans * TAU, x = Math.sin(angle) * ringRadius, z = Math.cos(angle) * ringRadius;
+        nozzles.push(new THREE.Matrix4().makeTranslation(x, -L * 0.36, z));
+        if (p.flame) {
+          var flame = flameMesh(flameRadius, L * 0.76, -L * 0.25, index * 1.37, 1);
+          flame.position.x = x; flame.position.z = z;
+          c.body.add(flame); flames.push(flame); materials.push(flame.material);
+        }
+      }
+      c.body.add(mergeCopies(new THREE.CylinderGeometry(canRadius, canRadius * 0.72, L * 0.24, 14), nozzles, c.m("dark")));
+      c.updaters.push(shaderTime(materials, 1.7)); c.updaters[0](0);
+      var farWall = R - wall / 2;
+      c.anchor("liner", -Math.sin(c.facingAngle) * farWall, 0, -Math.cos(c.facingAngle) * farWall); c.anchor("can", 0, -L * 0.36, ringRadius); c.anchor("flame", 0, -L * 0.1, ringRadius); c.anchor("core", 0, 0, 0);
+    }
+  });
+
+  define("flame", {
+    axis: "y", defaultMotion: "spin", anchors: ["base", "tip", "core"],
+    params: { length: number(1.2, 0.2, 4), radius: number(0.28, 0.05, 1), intensity: number(1, 0.3, 2) },
+    build: function (c, p) {
+      c.spinner(0);
+      var flame = flameMesh(p.radius, p.length, -p.length / 2, 0, p.intensity);
+      c.body.add(flame);
+      c.updaters.push(shaderTime([flame.material], 1.7)); c.updaters[0](0);
+      c.anchor("base", 0, -p.length / 2, 0); c.anchor("tip", 0, p.length / 2, 0); c.anchor("core", 0, -p.length * 0.2, 0);
+    }
+  });
+
+  define("jetPlume", {
+    axis: "x", defaultMotion: "spin", anchors: ["nozzle", "core", "tip"],
+    params: { length: number(2.8, 0.6, 6), radius: number(0.5, 0.1, 1.5), intensity: number(1, 0.3, 2), diamonds: number(4.5, 0, 8) },
+    build: function (c, p) {
+      c.spinner(0);
+      var L = p.length, startRadius = p.radius, endRadius = p.radius * 0.45;
+      function shell(lengthScale, from, to) {
+        return flowSurfaceGeometry(L * lengthScale, function (t) { return from + (to - from) * Math.pow(t, 0.85) + Math.sin(Math.pow(t, 0.7) * Math.PI) * from * 0.14; }, 40, 32);
+      }
+      function uniformsFor(opacity, isCore, flutter) {
+        return { uTime: { value: 0 }, uIntensity: { value: p.intensity }, uOpacity: { value: opacity }, uIsCore: { value: isCore }, uMachFreq: { value: p.diamonds }, uFlutter: { value: flutter } };
+      }
+      var outer = new THREE.Mesh(shell(1, startRadius, endRadius * 1.18), shaderMaterial("hot", PLUME_VERTEX, PLUME_FRAGMENT, uniformsFor(0.92 * 0.62, 0, startRadius * 0.14)));
+      outer.renderOrder = 5;
+      var inner = new THREE.Mesh(shell(0.86, startRadius * 0.54, endRadius * 0.26), shaderMaterial("hot", PLUME_VERTEX, PLUME_FRAGMENT, uniformsFor(0.92 * 0.88, 1, startRadius * 0.06)));
+      inner.renderOrder = 6; inner.position.y = -L / 2 + L * 0.43;
+      c.body.add(outer); c.body.add(inner);
+      c.updaters.push(shaderTime([outer.material, inner.material], 2.5)); c.updaters[0](0);
+      c.anchor("nozzle", 0, -L / 2, 0); c.anchor("core", 0, -L * 0.2, 0); c.anchor("tip", 0, L / 2, 0);
+    }
+  });
+
+  define("airflow", {
+    axis: "x", defaultMotion: "spin", anchors: ["inlet", "outlet", "middle"],
+    params: { length: number(3, 0.5, 8), radius: number(0.7, 0.15, 2), hollow: number(0.4, 0, 0.9), endRadius: number(0.8, 0.2, 1.6), swirl: number(0.7, 0, 2), color: choice("cold", ["cold", "hot", "fluid"]) },
+    build: function (c, p) {
+      c.spinner(0);
+      var key = c.role === "hot" || c.role === "cold" || c.role === "fluid" ? c.role : p.color, colors = FLOW_COLORS[key];
+      var L = p.length, R = p.radius, materials = [];
+      [0.22, 0.56, 0.88].forEach(function (fraction, layer) {
+        var geometry = flowSurfaceGeometry(L, function (t) {
+          var taper = 1 + (p.endRadius - 1) * t, innerR = R * p.hollow * taper, outerR = R * taper;
+          return innerR + fraction * (outerR - innerR) + R * 0.15 * (0.45 + 0.55 * fraction) * Math.exp(-Math.pow(t / 0.14, 2));
+        }, 36, 32);
+        var material = shaderMaterial(key, AIR_VERTEX, AIR_FRAGMENT, { uTime: { value: 0 }, uOpacity: { value: 0.42 * [0.42, 0.58, 0.48][layer] }, uLayerPhase: { value: layer * 1.43 }, uSwirl: { value: p.swirl }, uColor: { value: colors[0].clone() }, uSecondary: { value: colors[1].clone() } });
+        var mesh = new THREE.Mesh(geometry, material); mesh.renderOrder = 3;
+        c.body.add(mesh); materials.push(material);
+      });
+      c.updaters.push(shaderTime(materials, 1.2)); c.updaters[0](0);
+      c.anchor("inlet", 0, -L / 2, 0); c.anchor("outlet", 0, L / 2, 0); c.anchor("middle", 0, 0, 0);
     }
   });
 
@@ -2499,12 +2938,14 @@
     build: function (c, p) {
       var wallMaterial = c.main("organic");
       function chamber(radius, scale, position, tiltZ, bloodRole) {
-        var wall = latheMesh(sphereShellProfile(radius, radius * 0.8), wallMaterial, 36);
+        c.facingAngle = 0;
+        var wall = c.openShell(sphereShellProfile(radius, radius * 0.8), wallMaterial, 36);
         wall.scale.set(scale[0], scale[1], scale[2]); wall.position.set(position[0], position[1], position[2]); wall.rotation.z = tiltZ;
-        var blood = new THREE.Mesh(new THREE.SphereGeometry(radius * 0.79, 28, 20), c.m(bloodRole));
+        var bloodProfile = [];
+        for (var step = 0; step <= 14; step += 1) { var angle = Math.PI * step / 14; bloodProfile.push([radius * 0.79 * Math.sin(angle), -radius * 0.79 * Math.cos(angle)]); }
+        var blood = c.openShell(bloodProfile, c.m(bloodRole), 28);
         blood.scale.copy(wall.scale); blood.position.copy(wall.position); blood.rotation.copy(wall.rotation);
-        blood.userData.capRole = bloodRole;
-        c.body.add(wall); c.body.add(blood); c.housed(wall); c.housed(blood);
+        c.body.add(wall); c.body.add(blood);
         return wall;
       }
       chamber(0.55, [0.9, 1.3, 0.9], [0.3, -0.25, 0], -0.3, "hot");
@@ -2726,7 +3167,7 @@
     cutaway: cutaway, applyGhost: applyGhost, clearGhost: clearGhost, applyMotion: applyMotion, createFlow: createFlow, flowMedia: FLOW_MEDIA, createWorld: createWorld,
     ownMeshes: ownMeshes, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR,
     fitCamera: fitCamera, projectedBounds: projectedBounds, floatingParts: floatingParts, attach: attach, partBounds: partBounds, triangleCount: triangleCount,
-    frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, fillFraction: fillFraction, escapingParts: escapingParts, inside: inside, snapshotMotion: snapshotMotion, changedParts: changedParts, motionParts: motionParts, glassEnclosures: glassEnclosures, edgeSourceGeometry: edgeSourceGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
+    frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, fillFraction: fillFraction, escapingParts: escapingParts, inside: inside, snapshotMotion: snapshotMotion, changedParts: changedParts, motionParts: motionParts, glassEnclosures: glassEnclosures, edgeSourceGeometry: edgeSourceGeometry, openShell: openShell, airfoilBladeGeometry: airfoilBladeGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
   };
 })(typeof window !== "undefined" ? window : globalThis);
 
@@ -2966,6 +3407,10 @@
         warmGroup.add(new THREE.Mesh(geometry, material));
       });
     });
+    // The flame, plume and airflow shaders are the heaviest on the page: compile them now. Their materials are kept alive
+    // (disposing the last user of a program would drop it again).
+    var keptShaderParts = ["flame", "jetPlume", "airflow"].map(function (kindName) { return Parts.build(kindName, {}, null); });
+    keptShaderParts.forEach(function (part) { warmGroup.add(part); });
     warmGroup.add(new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ color: 0xffffff })));
     warmGroup.add(new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.5 })));
     warmGroup.add(new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 18), new THREE.LineBasicMaterial({ color: 0, transparent: true, opacity: 0.2 })));
@@ -2973,7 +3418,7 @@
     scene.add(warmGroup);
     renderer.compile(scene, camera);
     scene.remove(warmGroup);
-    warmGroup.traverse(function (node) { if (node.material) { node.material.dispose(); } });
+    warmGroup.traverse(function (node) { if (node.material && !node.material.isShaderMaterial) { node.material.dispose(); } });
     // The first boolean pays for setting up the CSG library (about 20 ms); do it now, on a throwaway box.
     Parts.cutaway(Parts.primitive("box", [1, 1, 1], null), { wedge: true });
     Parts.cutawayLog.length = 0;

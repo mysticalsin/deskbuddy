@@ -10,6 +10,14 @@
   `leanring-buddy/Lessons/Samples/lru-studio.html`, copied unmodified from the
   repository's `dist/` folder at the pinned commit. Each file bundles the Visualize
   lesson runtime (which in turn bundles three.js, MIT).
+- Ported code: `leanring-buddy/Lessons/lesson-live.js` contains code adapted from
+  Visualize's Engine A kit (`src/engines/spatial/rotors.ts`, `combustor.ts`, `plume.ts`,
+  `air.ts`, `materials.ts`, `mechanics.ts`): the cutaway-cylinder idea (a revolved wall
+  with an open sector and flat cut faces, here generalised to any wall profile as
+  `openShell`), the twisted NACA-style airfoil blade, the combustor flame shader, the
+  jet plume shader with shock diamonds, the layered airflow shader, the clay palette,
+  the contour-line settings and the soft contact shadow. Names, parameters and
+  structure were rewritten for the lesson library; the same MIT license applies.
 
 The license text below applies to those files.
 
@@ -43,7 +51,7 @@ SOFTWARE.
 - Repository: https://github.com/mrdoob/three.js
 - Version: 0.187.0 (npm `three`, r187)
 - License: MIT, Copyright © 2010-2026 three.js authors
-- Vendored file: `leanring-buddy/Lessons/three.min.js` (796 KB, three.js plus the two libraries below; it also carries `RoomEnvironment` + `PMREMGenerator`, which build the studio light in code with no image file). npm `three@0.187.0` ships no
+- Vendored file: `leanring-buddy/Lessons/three.min.js` (799 KB, three.js plus the two libraries below; it also carries `RoomEnvironment` + `PMREMGenerator`, which build the studio light in code with no image file). npm `three@0.187.0` ships no
   `three.module.min.js` (its module build is split over `three.module.js` and
   `three.core.js`, and ES module imports do not load from `file://` in a web view), so
   the classes `lesson-live.js` uses, plus `OrbitControls`, were bundled and minified into
@@ -52,7 +60,7 @@ SOFTWARE.
   ```
   # entry.js imports the classes lesson-live.js uses (renderer, scene, camera, lights,
   # the box, cylinder, sphere, cone, torus, lathe, extrude, tube, capsule and ring geometries,
-  # EdgesGeometry, LineSegments, CatmullRomCurve3, standard and basic materials, maths classes)
+  # EdgesGeometry, LineSegments, CatmullRomCurve3, standard, basic and shader materials, BufferAttribute, Matrix3, maths classes)
   # from three/build/three.module.js, OrbitControls from three/examples/jsm/controls/OrbitControls.js,
   # and Evaluator, Brush and the operation constants from three-bvh-csg, then sets window.THREE.
   bun build entry.js --minify --format=iife --target=browser --outfile=raw.js
