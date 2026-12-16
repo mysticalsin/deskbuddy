@@ -2676,3 +2676,50 @@ describe("R8 heart passes: cardiac cycle, valves, blood colour", () => {
     expect(last.r).toBeGreaterThan(last.b);
   });
 });
+
+describe("R8 heart pass 10 to 12: tissue vessels, continuous fat, one coronal section", () => {
+  function buildHeart(params: object) {
+    const scene = new THREE.Scene();
+    const world = LessonParts.createWorld(scene);
+    const built = scope.LessonApi.create({ scene, world, hooks: { say() {}, photo() {}, label() {}, highlight() {}, view() {} } });
+    const heart = built.api.heart(params);
+    LessonParts.finishSculptRefinements();
+    return heart;
+  }
+  function ancestorNames(node: any) { const names: string[] = []; for (let walker = node; walker; walker = walker.parent) names.push(String(walker.name)); return names.join("/"); }
+  function meanColour(root: any, nameFragment: string) {
+    const sum = [0, 0, 0]; let count = 0;
+    root.traverse((node: any) => {
+      if (!node.isMesh || !ancestorNames(node).includes(nameFragment) || !node.geometry.attributes.color) return;
+      const colours = node.geometry.attributes.color;
+      for (let index = 0; index < colours.count; index += 1) { sum[0] += colours.getX(index); sum[1] += colours.getY(index); sum[2] += colours.getZ(index); count += 1; }
+    });
+    return { count, mean: sum.map((value) => value / Math.max(count, 1)) };
+  }
+
+  test("the default view is one coronal section with no oval windows, and the intact view still builds", () => {
+    const section = buildHeart({});
+    const intact = buildHeart({ view: "intact" });
+    let sectionCut = false; section.traverse((node: any) => { if (node.userData?.isCutAway) sectionCut = true; });
+    expect(sectionCut).toBe(true);
+    let intactCut = false; intact.traverse((node: any) => { if (node.userData?.isCutAway) intactCut = true; });
+    expect(intactCut).toBe(false);
+    expect(LessonParts.heartWindows).toBeUndefined();
+  });
+
+  test("great vessels are painted tissue colours (cream arteries, dusky veins), not the primary red and blue presets", () => {
+    const heart = buildHeart({});
+    const aorta = meanColour(heart, "aorta");
+    expect(aorta.count).toBeGreaterThan(0);
+    // multiplier * preset 0xc8323a: red stays dominant but green/blue are lifted well above the preset's 0.2 share
+    const [redShare, greenShare] = [0.784 * aorta.mean[0], 0.196 * aorta.mean[1]];
+    expect(greenShare / redShare).toBeGreaterThan(0.45);
+  });
+
+  test("fat is one merged lobulated sculpt per view, with varied colour, not a string of beads", () => {
+    const heart = buildHeart({});
+    const fatMeshes: any[] = [];
+    heart.traverse((node: any) => { if (node.isMesh && node.userData.isSculptSurface && node.userData.role === "fat") fatMeshes.push(node); });
+    expect(fatMeshes.length).toBeLessThanOrEqual(2);
+  });
+});

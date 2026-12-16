@@ -408,6 +408,7 @@
       shader.uniforms.uMicroFrequency = { value: patch.micro };
       shader.uniforms.uMicroStrength = { value: patch.strength * 0.003 };
       shader.uniforms.uFibre = { value: patch.fibre || 0 };
+      shader.uniforms.uCutPlaneZ = { value: typeof material.userData.cutPlaneZ === "number" ? material.userData.cutPlaneZ : 1e9 };
       // The heart's own contraction (atria, ventricles), 0 for everything else: with 0 the displacement below is the identity.
       shader.uniforms.uHeartContraction = material.userData.heartContraction || { value: new THREE.Vector2(0, 0) };
       shader.uniforms.uTerminatorColor = { value: new THREE.Color(patch.terminator[0], patch.terminator[1], patch.terminator[2]) };
@@ -418,7 +419,7 @@
       shader.fragmentShader = shader.fragmentShader
         .replace("#include <common>", [
           "#include <common>",
-          "varying vec3 vObjectPosition; varying vec3 vObjectAxisX; varying vec3 vObjectAxisY; varying vec3 vObjectAxisZ; uniform float uMicroFrequency; uniform float uMicroStrength; uniform float uFibre; uniform vec3 uTerminatorColor; uniform float uTerminatorStrength;",
+          "varying vec3 vObjectPosition; varying vec3 vObjectAxisX; varying vec3 vObjectAxisY; varying vec3 vObjectAxisZ; uniform float uMicroFrequency; uniform float uMicroStrength; uniform float uFibre; uniform float uCutPlaneZ; uniform vec3 uTerminatorColor; uniform float uTerminatorStrength;",
           "float hashThree(vec3 p) { p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }",
           "float valueNoiseThree(vec3 p) {",
           "  vec3 cell = floor(p), local = fract(p); local = local * local * (3.0 - 2.0 * local);",
@@ -427,6 +428,17 @@
           "  return mix(a, b, local.z);",
           "}",
           "float microBumpHeight(vec3 p) { vec3 q = p * uMicroFrequency; if (uFibre > 0.5) { q = vec3(q.x * 0.62 - q.y * 0.78, (q.x * 0.78 + q.y * 0.62) * 0.26, q.z); } return valueNoiseThree(q) * 0.6 + valueNoiseThree(q * 2.3) * 0.4; }"
+        ].join("\n"))
+        .replace("#include <color_fragment>", [
+          "#include <color_fragment>",
+          "{",
+          "  // The flat cut face of a sectioned organ: striated muscle (fine stripes along a fibre direction, broken up by grain).",
+          "  float onCut = 1.0 - smoothstep(0.0012, 0.004, abs(vObjectPosition.z - uCutPlaneZ));",
+          "  float fibreCoordinate = vObjectPosition.x * 0.62 - vObjectPosition.y * 0.78;",
+          "  float stripes = 0.5 + 0.5 * sin(fibreCoordinate * 150.0 + 4.0 * valueNoiseThree(vec3(vObjectPosition.xy * 9.0, 1.7)));",
+          "  float grain = valueNoiseThree(vec3(vObjectPosition.xy * 60.0, 3.1));",
+          "  diffuseColor.rgb *= mix(1.0, 0.78 + 0.3 * stripes + 0.12 * grain, onCut);",
+          "}"
         ].join("\n"))
         .replace("#include <normal_fragment_maps>", [
           "#include <normal_fragment_maps>",
@@ -452,7 +464,7 @@
           "#include <opaque_fragment>"
         ].join("\n"));
     };
-    material.customProgramCacheKey = function () { return "tissue-patch-v4"; };
+    material.customProgramCacheKey = function () { return "tissue-patch-v5"; };
   }
 
   function makeMaterial(role) {
@@ -840,7 +852,7 @@
   // stacked blobs. The mesher is plain JavaScript (no library); cell size adapts to the shape's size and to its
   // thinnest feature, and the triangle count is capped.
 
-  var SCULPT_MAX_PRIMITIVES = 48;
+  var SCULPT_MAX_PRIMITIVES = 160;
   // Cell size is chosen so the chord sag is far under a pixel (normals come from the field, not the facets): fewer cells
   // means a cheaper build and a much cheaper cutaway, which keeps every frame short.
   var SCULPT_MAX_SAMPLES = 24000;
@@ -1207,7 +1219,8 @@
     var cellSize = Math.max(wantedCell, Math.cbrt(volumeEstimate / (sampleBudget * detail * detail * detail)), 0.004) / detail;
     // slice: take the front part of the form away with a flat cut so what is inside shows (the organ equivalent of an open housing).
     var slice = typeof settings.slice === "number" && isFinite(settings.slice) ? clampNumber(settings.slice, 0, 0.9) : 0;
-    var cutPlaneZ = slice > 0.03 ? maximum[2] - slice * (maximum[2] - minimum[2]) : null;
+    // cutAtZ: an absolute cut plane (so two organs can be cut on the same plane); slice: a fraction of this organ's own depth.
+    var cutPlaneZ = typeof settings.cutAtZ === "number" && isFinite(settings.cutAtZ) ? settings.cutAtZ : (slice > 0.03 ? maximum[2] - slice * (maximum[2] - minimum[2]) : null);
     var baseField = createSculptField(primitives);
     var field = noise ? function (x, y, z) { return baseField(x, y, z) + noise.amp * fractalNoise3(x * noise.freq, y * noise.freq, z * noise.freq, noise.octaves); } : baseField;
     return { primitives: primitives, field: field, minimum: minimum, maximum: maximum, padding: padding, cellSize: cellSize, cutPlaneZ: cutPlaneZ, noiseReach: noiseReach,
@@ -1371,7 +1384,7 @@
     // Flesh cut open shows darker tissue; every other sculpt (a bone, a shell, fruit) keeps the neutral cut colour.
     if (!ROLES[role] || role === "organic") { mesh.userData.capRole = "tissue"; }
     var root = wrapMesh(mesh, "sculpt", role, true);
-    if (options && typeof options.slice === "number" && options.slice > 0.03) { root.userData.isCutAway = true; root.userData.cutMethod = "open"; }
+    if (options && ((typeof options.slice === "number" && options.slice > 0.03) || typeof options.cutAtZ === "number")) { root.userData.isCutAway = true; root.userData.cutMethod = "open"; }
     Object.keys(built.anchors).forEach(function (name) {
       var node = new THREE.Object3D();
       node.name = name; node.position.set(built.anchors[name][0], built.anchors[name][1], built.anchors[name][2]);
@@ -3866,63 +3879,109 @@
   }
 
   // The great vessels, the coronary arteries and veins, and the chamber centrelines of the heart.
-  function heartVessels(c, groovePoints, surfacePoint) {
-    // Mottle a vessel: lightness drifts along it and a faint hue shift breaks the flat colour (arteries warmer, veins toward purple).
-    function mottleVessel(part, role, seed) {
+  function heartVessels(c, groovePoints, surfacePoint, view, sectionZ) {
+    // Vessel colour: real tissue, not primary red and blue. Absolute target colours (pinkish-cream adventitia with a red tint for
+    // arteries, dusky purple-blue for veins), mottled, fading into the heart's own colour over the first fifth of the vessel so the
+    // root merges with the organ instead of stopping at it.
+    var VESSEL_TARGETS = { artery: [0.84, 0.55, 0.5], vein: [0.4, 0.42, 0.64], coronaryArtery: [0.74, 0.28, 0.27], coronaryVein: [0.42, 0.34, 0.56] };
+    var HEART_SURFACE_COLOR = [0.79, 0.4, 0.36];
+    function paintVessel(part, role, kind, path, seed, cutZ) {
+      var curve = new THREE.CatmullRomCurve3(path.map(function (point) { return new THREE.Vector3(point[0], point[1], point[2]); }), false, "catmullrom", 0.5);
+      var samples = curve.getSpacedPoints(48), base = new THREE.Color(ROLES[role].color), target = VESSEL_TARGETS[kind];
+      var capColor = [0.9, 0.78, 0.7], probe = new THREE.Vector3();
       part.traverse(function (node) {
         if (!node.isMesh || !node.geometry.attributes.position) { return; }
         var positions = node.geometry.attributes.position, colors = new Float32Array(positions.count * 3);
+        var capStart = node.geometry.userData.capVertexStart;
         for (var vertex = 0; vertex < positions.count; vertex += 1) {
           var x = positions.getX(vertex), y = positions.getY(vertex), z = positions.getZ(vertex);
-          var lightness = 0.84 + 0.12 * fractalNoise3(x * 4 + seed, y * 4, z * 4, 3);
-          var shift = 0.1 * fractalNoise3(x * 2.5 - seed, y * 2.5 + 3.1, z * 2.5, 2);
-          colors[vertex * 3] = lightness * (role === "vein" ? 1 - shift * 0.5 : 1 + shift * 0.6);
-          colors[vertex * 3 + 1] = lightness * (1 + shift * 0.4);
-          colors[vertex * 3 + 2] = lightness * (role === "vein" ? 1 + shift : 1 - shift * 0.5);
+          probe.set(x, y, z);
+          var nearest = 0, nearestDistance = Infinity;
+          for (var sampleIndex = 0; sampleIndex < samples.length; sampleIndex += 1) { var distance = probe.distanceToSquared(samples[sampleIndex]); if (distance < nearestDistance) { nearestDistance = distance; nearest = sampleIndex; } }
+          var along = nearest / (samples.length - 1);
+          var rootFade = clampNumber(1 - along / 0.2, 0, 1); rootFade = rootFade * rootFade * (3 - 2 * rootFade);
+          var lightness = 1 + 0.1 * fractalNoise3(x * 5 + seed, y * 5, z * 5, 3);
+          var tint = 0.07 * fractalNoise3(x * 2.5 - seed, y * 2.5 + 3.1, z * 2.5, 2);
+          var isCap = capStart !== undefined && vertex >= capStart;
+          var red = isCap ? capColor[0] : target[0] + (HEART_SURFACE_COLOR[0] - target[0]) * rootFade;
+          var green = isCap ? capColor[1] : target[1] + (HEART_SURFACE_COLOR[1] - target[1]) * rootFade;
+          var blue = isCap ? capColor[2] : target[2] + (HEART_SURFACE_COLOR[2] - target[2]) * rootFade;
+          colors[vertex * 3] = clampNumber(red * lightness * (1 + tint), 0, 2.6) / base.r;
+          colors[vertex * 3 + 1] = clampNumber(green * lightness, 0, 2.6) / base.g;
+          colors[vertex * 3 + 2] = clampNumber(blue * lightness * (1 - tint), 0, 2.6) / base.b;
         }
         node.geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
       });
     }
     var vesselCounter = 0;
-    function vessel(name, path, radii, role, centrelineName) {
-      var part = sweepShape(path, radii, role);
-      mottleVessel(part, role, vesselCounter * 7.3);
+    // flare: the first radius is widened (a fillet) so the root grows out of the heart instead of butting into it.
+    // free end: a cut with a visible wall (a pale ring) around a dark lumen, unless the vessel tapers away softly.
+    function vessel(name, path, radii, role, options) {
+      var settings = options || {};
+      var flared = radii.slice(); if (settings.flare) { flared[0] = radii[0] * 1.45; if (flared.length > 2) { flared[1] = radii[1] * 1.15; } }
+      var part = sweepShape(path, flared, role);
+      part.name = name;
+      if (settings.cutZ !== undefined) {
+        part.traverse(function (node) {
+          if (!node.isMesh || !node.geometry.attributes.position) { return; }
+          var geometry = node.geometry;
+          if (!geometry.attributes.normal) { geometry.computeVertexNormals(); }
+          var clipped = clipMeshAtPlaneZ(geometry.attributes.position.array, geometry.attributes.normal.array, geometry.index.array, settings.cutZ, new Float32Array(geometry.attributes.position.count).fill(1));
+          var rebuilt = new THREE.BufferGeometry();
+          rebuilt.setAttribute("position", new THREE.BufferAttribute(new Float32Array(clipped.positions), 3)); rebuilt.setAttribute("normal", new THREE.BufferAttribute(new Float32Array(clipped.normals), 3)); rebuilt.setIndex(new THREE.BufferAttribute(new Uint32Array(clipped.indices), 1));
+          rebuilt.userData.capVertexStart = clipped.capVertexStart; rebuilt.computeBoundingBox(); rebuilt.computeBoundingSphere();
+          node.geometry.dispose(); node.geometry = rebuilt;
+          if (clipped.indices.length === 0) { node.visible = false; }
+        });
+      }
+      paintVessel(part, role, settings.kind || (role === "vein" ? "vein" : "artery"), path, vesselCounter * 7.3, settings.cutZ);
       vesselCounter += 1;
       c.body.add(part);
-      // A vessel that leaves the frame ends in a clean cut: a dark lumen set slightly inside the open end, so it reads as a hollow tube.
-      var last = path[path.length - 1], before = path[path.length - 2], capRadius = radii[radii.length - 1];
-      var direction = new THREE.Vector3(last[0] - before[0], last[1] - before[1], last[2] - before[2]).normalize();
-      var lumenGeometry = new THREE.CircleGeometry(capRadius * 0.96, 20);
-      lumenGeometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(lumenGeometry.attributes.position.count * 3).fill(0.22), 3)); // the dark role, darkened
-      var lumenMaterial = makeMaterial("dark"); lumenMaterial.side = THREE.DoubleSide;
-      var lumen = new THREE.Mesh(lumenGeometry, lumenMaterial);
-      lumen.position.set(last[0] - direction.x * 0.03, last[1] - direction.y * 0.03, last[2] - direction.z * 0.03);
-      lumen.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), direction);
-      c.body.add(lumen);
-      c.centreline(centrelineName || name, path, radii[0]);
+      var last = path[path.length - 1], before = path[path.length - 2], endRadius = flared[flared.length - 1];
+      if (!settings.taper && (settings.cutZ === undefined || last[2] < settings.cutZ - 0.01)) {
+        var direction = new THREE.Vector3(last[0] - before[0], last[1] - before[1], last[2] - before[2]).normalize();
+        var orient = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), direction);
+        // wall: a pale annulus on the cut; lumen: a dark disc set back, with a short dark inner tube so the opening has depth
+        var ringGeometry = new THREE.RingGeometry(endRadius * 0.72, endRadius * 1.0, 24);
+        ringGeometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(ringGeometry.attributes.position.count * 3).fill(1), 3));
+        var ringMaterial = makeMaterial("cartilage"); ringMaterial.side = THREE.DoubleSide; ringMaterial.color.set(0xe9c9b8);
+        var ring = new THREE.Mesh(ringGeometry, ringMaterial); ring.position.set(last[0], last[1], last[2]); ring.quaternion.copy(orient); c.body.add(ring);
+        var tubeGeometry = new THREE.CylinderGeometry(endRadius * 0.72, endRadius * 0.72, 0.16, 20, 1, true);
+        tubeGeometry.rotateX(Math.PI / 2); tubeGeometry.translate(0, 0, -0.08);
+        tubeGeometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(tubeGeometry.attributes.position.count * 3).fill(0.3), 3));
+        var tubeMaterial = makeMaterial("dark"); tubeMaterial.side = THREE.BackSide;
+        var tube = new THREE.Mesh(tubeGeometry, tubeMaterial); tube.position.copy(ring.position); tube.quaternion.copy(orient); c.body.add(tube);
+      }
+      c.centreline(settings.centreline || name, path, radii[0]);
       return part;
     }
-    // Great vessels. The pulmonary arteries carry blood that still needs oxygen (blue), the pulmonary veins fresh blood (red).
-    vessel("aorta", [[0.14, 0.45, -0.02], [0.14, 0.98, -0.03], [-0.02, 1.3, -0.08], [-0.32, 1.22, -0.16], [-0.46, 0.8, -0.2], [-0.5, 0.25, -0.26]], [0.15, 0.145, 0.14, 0.13, 0.12, 0.105], "artery");
-    vessel("brachiocephalic", [[0.06, 1.25, -0.05], [0.09, 1.38, -0.04], [0.11, 1.52, -0.03]], [0.07, 0.065, 0.055], "artery");
-    vessel("left_carotid", [[-0.06, 1.28, -0.09], [-0.09, 1.4, -0.08], [-0.11, 1.52, -0.08]], [0.055, 0.05, 0.042], "artery");
-    vessel("left_subclavian", [[-0.2, 1.25, -0.13], [-0.34, 1.36, -0.13], [-0.52, 1.44, -0.13]], [0.06, 0.055, 0.045], "artery");
-    vessel("pulmonary_artery", [[-0.2, 0.45, 0.1], [-0.2, 0.88, 0.1], [-0.3, 1.14, 0.0], [-0.8, 1.2, -0.06], [-1.35, 1.1, -0.1]], [0.12, 0.115, 0.1, 0.085, 0.07], "vein");
-    vessel("left_pulmonary_artery", [[-0.28, 1.12, 0.0], [0.0, 1.26, -0.1], [0.55, 1.26, -0.2], [1.25, 1.1, -0.25]], [0.085, 0.075, 0.065, 0.055], "vein");
-    vessel("vena_cava", [[-0.62, 1.42, 0.0], [-0.62, 1.14, 0.02], [-0.6, 0.8, 0.05], [-0.55, 0.45, 0.08]], [0.12, 0.12, 0.12, 0.12], "vein");
-    vessel("inferior_vena_cava", [[-0.5, -0.8, -0.1], [-0.5, -0.5, -0.08], [-0.48, -0.1, -0.05]], [0.11, 0.11, 0.11], "vein");
-    vessel("pulmonary_veins", [[1.5, 0.85, -0.3], [1.0, 0.65, -0.24], [0.5, 0.45, -0.18]], [0.065, 0.07, 0.075], "artery");
-    vessel("pulmonary_veins_lower", [[1.5, 0.3, -0.36], [0.95, 0.42, -0.3], [0.52, 0.42, -0.2]], [0.058, 0.062, 0.068], "artery");
-    vessel("pulmonary_veins_upper_back", [[0.25, 1.05, -0.7], [0.3, 0.85, -0.5], [0.4, 0.68, -0.34]], [0.06, 0.065, 0.07], "artery");
-    vessel("pulmonary_veins_right_back", [[-0.35, 0.95, -0.7], [-0.1, 0.8, -0.52], [0.2, 0.62, -0.38]], [0.06, 0.065, 0.07], "artery");
-    // Coronary arteries (red) and veins (purple-blue) lying in the grooves, tapering as they branch.
-    vessel("coronary_lad", groovePoints.lad, [0.04, 0.034, 0.028, 0.022, 0.016], "artery");
-    vessel("diagonal_1", [groovePoints.lad[1], surfacePoint([0.42, 0.0, 0.58]), surfacePoint([0.62, -0.22, 0.5])], [0.024, 0.02, 0.014], "artery");
-    vessel("diagonal_2", [groovePoints.lad[2], surfacePoint([0.5, -0.5, 0.52]), surfacePoint([0.7, -0.72, 0.36])], [0.022, 0.018, 0.012], "artery");
-    vessel("coronary_circumflex", groovePoints.circumflex, [0.036, 0.03, 0.024, 0.018], "artery");
-    vessel("coronary_right", groovePoints.right_coronary, [0.04, 0.034, 0.028, 0.022, 0.016], "artery");
-    vessel("marginal_right", [groovePoints.right_coronary[2], surfacePoint([-0.58, -0.35, 0.5]), surfacePoint([-0.45, -0.7, 0.42])], [0.022, 0.018, 0.012], "artery");
-    vessel("great_cardiac_vein", groovePoints.cardiac_vein, [0.03, 0.028, 0.024, 0.018], "vein");
+    // Great vessels. The pulmonary arteries carry blood that still needs oxygen (dusky blue), the pulmonary veins fresh blood (red).
+    // In a section the part of a vessel in front of the cut plane is cut away with the front of the heart (cutZ).
+    var cutZ = view === "section" ? sectionZ : undefined;
+    var tierOne = { flare: true, cutZ: cutZ }, tierTwo = { cutZ: cutZ };
+    vessel("aorta", [[0.14, 0.45, -0.02], [0.14, 0.98, -0.03], [-0.02, 1.3, -0.08], [-0.32, 1.22, -0.16], [-0.46, 0.8, -0.2], [-0.5, 0.25, -0.26]], [0.15, 0.145, 0.14, 0.13, 0.12, 0.1], "artery", { flare: true, cutZ: cutZ, taper: false });
+    vessel("brachiocephalic", [[0.06, 1.25, -0.05], [0.09, 1.38, -0.04], [0.11, 1.5, -0.03]], [0.075, 0.068, 0.055], "artery", tierTwo);
+    vessel("left_carotid", [[-0.06, 1.28, -0.09], [-0.09, 1.4, -0.08], [-0.11, 1.5, -0.08]], [0.058, 0.052, 0.042], "artery", tierTwo);
+    vessel("left_subclavian", [[-0.2, 1.25, -0.13], [-0.34, 1.35, -0.13], [-0.5, 1.4, -0.13]], [0.062, 0.056, 0.045], "artery", tierTwo);
+    vessel("pulmonary_artery", [[-0.2, 0.45, 0.1], [-0.2, 0.88, 0.1], [-0.3, 1.14, 0.0], [-0.72, 1.24, -0.06], [-1.15, 1.16, -0.12]], [0.12, 0.115, 0.1, 0.085, 0.066], "vein", tierOne);
+    vessel("left_pulmonary_artery", [[-0.28, 1.12, 0.0], [0.0, 1.27, -0.1], [0.55, 1.27, -0.2], [1.15, 1.14, -0.26]], [0.085, 0.077, 0.068, 0.058], "vein", tierTwo);
+    vessel("vena_cava", [[-0.62, 1.4, 0.0], [-0.62, 1.14, 0.02], [-0.6, 0.8, 0.05], [-0.55, 0.45, 0.08]], [0.12, 0.12, 0.12, 0.12], "vein", { flare: false, cutZ: cutZ });
+    vessel("inferior_vena_cava", [[-0.5, -0.75, -0.1], [-0.5, -0.5, -0.08], [-0.48, -0.1, -0.05]], [0.11, 0.11, 0.11], "vein", tierTwo);
+    vessel("pulmonary_veins", [[1.68, 0.9, -0.3], [1.0, 0.65, -0.24], [0.5, 0.45, -0.18]], [0.065, 0.07, 0.078], "artery", tierTwo);
+    vessel("pulmonary_veins_lower", [[1.68, 0.28, -0.36], [0.95, 0.42, -0.3], [0.52, 0.42, -0.2]], [0.058, 0.062, 0.07], "artery", tierTwo);
+    vessel("pulmonary_veins_upper_back", [[0.25, 1.0, -0.7], [0.3, 0.85, -0.5], [0.4, 0.68, -0.34]], [0.06, 0.065, 0.072], "artery", tierTwo);
+    vessel("pulmonary_veins_right_back", [[-0.35, 0.92, -0.7], [-0.1, 0.8, -0.52], [0.2, 0.62, -0.38]], [0.06, 0.065, 0.072], "artery", tierTwo);
+    // Coronary arteries and veins lie in the surface grooves, so they belong to the intact view (a section removes the front of the heart).
+    if (view === "intact") {
+      var coronary = { kind: "coronaryArtery", taper: true }, coronaryVein = { kind: "coronaryVein", taper: true };
+      vessel("coronary_lad", groovePoints.lad, [0.04, 0.034, 0.028, 0.022, 0.016], "artery", coronary);
+      vessel("diagonal_1", [groovePoints.lad[1], surfacePoint([0.42, 0.0, 0.58]), surfacePoint([0.62, -0.22, 0.5])], [0.024, 0.02, 0.014], "artery", coronary);
+      vessel("diagonal_2", [groovePoints.lad[2], surfacePoint([0.5, -0.5, 0.52]), surfacePoint([0.7, -0.72, 0.36])], [0.022, 0.018, 0.012], "artery", coronary);
+      vessel("coronary_circumflex", groovePoints.circumflex, [0.036, 0.03, 0.024, 0.018], "artery", coronary);
+      vessel("coronary_right", groovePoints.right_coronary, [0.04, 0.034, 0.028, 0.022, 0.016], "artery", coronary);
+      vessel("marginal_right", [groovePoints.right_coronary[2], surfacePoint([-0.58, -0.35, 0.5]), surfacePoint([-0.45, -0.7, 0.42])], [0.022, 0.018, 0.012], "artery", coronary);
+      vessel("great_cardiac_vein", groovePoints.cardiac_vein, [0.03, 0.028, 0.024, 0.018], "vein", coronaryVein);
+    }
     // Chamber paths for the flows: the blood's way through each chamber, one after the other.
     c.centreline("right_atrium", [[-0.55, 0.45, 0.05], [-0.5, 0.15, 0.05], [-0.4, -0.05, 0.05]], 0.1);
     c.centreline("right_ventricle", [[-0.4, -0.05, 0.05], [-0.38, -0.45, 0.08], [-0.25, -0.1, 0.1], [-0.2, 0.4, 0.1]], 0.1);
@@ -3940,7 +3999,7 @@
   function heartBodyBlobs() {
     return [
       // Ventricles: the left wall is thick (0.2), the right thin (0.08); the right one lies over the front of the left.
-      { shape: "ellipsoid", at: [0.3, -0.3, -0.05], radii: [0.55, 0.95, 0.55], rot: [0, 0, 0.5], wall: 0.2, name: "left_ventricle" },
+      { shape: "ellipsoid", at: [0.3, -0.3, -0.05], radii: [0.55, 0.95, 0.55], rot: [0, 0, 0.5], wall: 0.24, name: "left_ventricle" },
       { shape: "ellipsoid", at: [-0.3, -0.2, 0.18], radii: [0.52, 0.8, 0.42], rot: [0, 0, 0.3], wall: 0.08, name: "right_ventricle" },
       { shape: "ellipsoid", at: [-0.03, -0.3, 0.08], radii: [0.1, 0.7, 0.34], rot: [0, 0, 0.4] },
       { shape: "ellipsoid", at: [0.66, -1.08, 0.04], radii: [0.2, 0.26, 0.2], rot: [0, 0, 0.5] },
@@ -3979,16 +4038,13 @@
       { shape: "capsule", from: [-0.2, 0.15, 0.1], to: [-0.2, 0.68, 0.1], radius: 0.085, op: "subtract" }
     ];
   }
-  function heartWindows() {
-    return [
-      { shape: "ellipsoid", at: [-0.36, -0.28, 0.62], radii: [0.44, 0.6, 0.55], rot: [0, 0, 0.3], op: "subtract", blend: 0.05 },
-      { shape: "ellipsoid", at: [0.52, -0.32, 0.4], radii: [0.4, 0.62, 0.55], rot: [0, 0, 0.5], op: "subtract", blend: 0.05 }
-    ];
-  }
   define("heart", {
     defaultMotion: "pulse", container: false, anchors: ["left_ventricle", "right_ventricle", "left_atrium", "right_atrium", "aorta", "pulmonary_artery", "vena_cava"],
-    params: { size: number(1, 0.4, 2.5) },
+    params: { size: number(1, 0.4, 2.5), view: choice("section", ["section", "intact"]) },
     build: function (c, p) {
+      // "section": a coronal four-chamber cut at z = SECTION_Z, the front of the heart removed, the cut face striated muscle.
+      // "intact": the closed organ, with the coronary vessels and fat lying in its grooves.
+      var view = p.view === "intact" ? "intact" : "section", SECTION_Z = 0.06;
       var bodyBlobs = heartBodyBlobs(), openings = heartOpenings();
       var closedField = prepareSculpt(bodyBlobs.concat(openings), { blend: 0.12, noise: { amp: 0.018, freq: 3, octaves: 3 } }, "draft").field;
       var heartCentre = new THREE.Vector3(0.05, -0.15, 0.0);
@@ -4008,7 +4064,6 @@
         }
         return guess;
       }
-      // Guide paths for the surface vessels (guesses outside the surface), pulled onto it.
       var grooveGuides = {
         lad: [[0.05, 0.55, 0.5], [0.12, 0.1, 0.62], [0.25, -0.35, 0.58], [0.42, -0.75, 0.42], [0.62, -1.1, 0.2]],
         cardiac_vein: [[0.1, 0.5, 0.45], [0.2, 0.05, 0.6], [0.34, -0.4, 0.55], [0.48, -0.8, 0.4]],
@@ -4017,73 +4072,106 @@
       };
       var groovePoints = {};
       Object.keys(grooveGuides).forEach(function (name) { groovePoints[name] = grooveGuides[name].map(surfacePoint); });
-      // The grooves themselves: slim subtractions along the vessel paths (the vessel then lies in them).
       var grooves = [];
-      ["lad", "circumflex", "right_coronary"].forEach(function (name) {
-        for (var index = 0; index + 1 < groovePoints[name].length; index += 1) { grooves.push({ shape: "capsule", from: groovePoints[name][index], to: groovePoints[name][index + 1], radius: 0.034, op: "subtract", blend: 0.04 }); }
-      });
-      // Ventricular chambers for painting: a point inside one of these (and on the surface) is an inner wall.
-      var chambers = [{ at: [0.3, -0.3, -0.05], radii: [0.55 - 0.2, 0.95 - 0.2, 0.55 - 0.2], tilt: 0.5 }, { at: [-0.3, -0.2, 0.18], radii: [0.52 - 0.08, 0.8 - 0.08, 0.42 - 0.08], tilt: 0.3 }, { at: [0.5, 0.6, -0.28], radii: [0.36, 0.24, 0.26], tilt: 0 }, { at: [-0.55, 0.52, 0.08], radii: [0.28, 0.34, 0.26], tilt: 0 }];
+      if (view === "intact") {
+        ["lad", "circumflex", "right_coronary"].forEach(function (name) {
+          for (var index = 0; index + 1 < groovePoints[name].length; index += 1) { grooves.push({ shape: "capsule", from: groovePoints[name][index], to: groovePoints[name][index + 1], radius: 0.034, op: "subtract", blend: 0.04 }); }
+        });
+      }
+      // Chambers, for painting the inner lining (a point on the surface inside one is an inner wall).
+      var chambers = [{ at: [0.3, -0.3, -0.05], radii: [0.55 - 0.24, 0.95 - 0.24, 0.55 - 0.24], tilt: 0.5 }, { at: [-0.3, -0.2, 0.18], radii: [0.52 - 0.08, 0.8 - 0.08, 0.42 - 0.08], tilt: 0.3 }, { at: [0.5, 0.6, -0.28], radii: [0.36, 0.24, 0.26], tilt: 0 }, { at: [-0.55, 0.52, 0.08], radii: [0.28, 0.34, 0.26], tilt: 0 }];
       function insideChamber(x, y, z) {
         return chambers.some(function (chamber) {
           var offsetX = x - chamber.at[0], offsetY = y - chamber.at[1];
-          // Undo the chamber's tilt about z (an ellipsoid rotated by +tilt), then test the scaled radius.
           var localX = offsetX * Math.cos(chamber.tilt) + offsetY * Math.sin(chamber.tilt), localY = -offsetX * Math.sin(chamber.tilt) + offsetY * Math.cos(chamber.tilt);
           var dx = localX / chamber.radii[0], dy = localY / chamber.radii[1], dz = (z - chamber.at[2]) / chamber.radii[2];
           return dx * dx + dy * dy + dz * dz < 1.25;
         });
       }
-      // Paint: pale pink endocardium inside the chambers, dark muscle on the cut rims (deep below the closed surface), and a tint in the grooves' fat.
-      var windowShapes = heartWindows();
-      // How far (in model units) a point is from the surface of one of the two cutting windows.
-      function distanceToWindowSurface(x, y, z) {
-        var nearest = Infinity;
-        windowShapes.forEach(function (window) {
-          var tilt = window.rot[2], offsetX = x - window.at[0], offsetY = y - window.at[1];
-          var localX = offsetX * Math.cos(tilt) + offsetY * Math.sin(tilt), localY = -offsetX * Math.sin(tilt) + offsetY * Math.cos(tilt);
-          var dx = localX / window.radii[0], dy = localY / window.radii[1], dz = (z - window.at[2]) / window.radii[2];
-          nearest = Math.min(nearest, Math.abs(Math.sqrt(dx * dx + dy * dy + dz * dz) - 1) * Math.min(window.radii[0], window.radii[1], window.radii[2]));
-        });
-        return nearest;
-      }
       function colorizer(x, y, z) {
-        // Where a window cut the wall: a band of dark red muscle, so the wall's thickness reads.
-        if (closedField(x, y, z) < 0.05 && distanceToWindowSurface(x, y, z) < 0.07) { return [0.55, 0.3, 0.28]; }
-        if (insideChamber(x, y, z)) { return [1.12, 1.45, 1.5]; } // the lining of a chamber: paler, pinker
+        if (insideChamber(x, y, z) && !(view === "section" && Math.abs(z - SECTION_Z) < 0.004)) { return [1.12, 1.45, 1.5]; } // the lining of a chamber: paler, pinker
         return null;
       }
-      var tissue = sculptShape(bodyBlobs.concat(openings, grooves, heartWindows()), { blend: 0.12, noise: { amp: 0.018, freq: 3, octaves: 3 }, colorizer: colorizer }, "organic");
+      var tissueOptions = { blend: 0.12, noise: { amp: 0.018, freq: 3, octaves: 3 }, colorizer: colorizer };
+      if (view === "section") { tissueOptions.cutAtZ = SECTION_Z; }
+      var tissue = sculptShape(bodyBlobs.concat(openings, grooves), tissueOptions, "organic");
+      tissue.traverse(function (node) { if (node.isMesh && node.userData.isSculptSurface) { node.material.userData.cutPlaneZ = view === "section" ? SECTION_Z : 1e9; } });
       c.body.add(tissue);
-      // Epicardial fat: lumpy yellow deposits along the grooves and the atrioventricular sulci.
-      var fatBlobs = [];
-      // Fat is not beads: many small lumps either side of the vessel, merged into flat ribbons that crowd the grooves.
-      function fatAlong(points, radius, every) {
+
+      // Epicardial fat: a continuous lobulated layer. Lobules of many sizes (flattened against the heart's surface) are merged
+      // into one sculpt, along the grooves in the intact view, and around the heart's outline at the cut in the section
+      // (where the grooves cross the plane), plus a cuff around the roots of the great vessels.
+      var fatBlobs = [], orient = new THREE.Quaternion(), zAxis = new THREE.Vector3(0, 0, 1);
+      function lobule(centre, outward, size, seed) {
+        orient.setFromUnitVectors(zAxis, outward);
+        var euler = new THREE.Euler().setFromQuaternion(orient, "XYZ");
+        var jitter = hashUnit(seed, Math.round(centre.x * 100), Math.round(centre.y * 100));
+        var lump = size * (0.55 + jitter * 0.9);
+        fatBlobs.push({ shape: "ellipsoid", at: centre.toArray(), radii: [lump, lump * (0.8 + jitter * 0.5), lump * 0.5], rot: [euler.x, euler.y, euler.z] });
+      }
+      function fatAlong(points, size, spacing) {
+        var seed = 0;
         for (var index = 0; index + 1 < points.length; index += 1) {
-          var tangent = new THREE.Vector3(points[index + 1][0] - points[index][0], points[index + 1][1] - points[index][1], points[index + 1][2] - points[index][2]);
-          for (var fraction = 0; fraction < 1; fraction += every) {
-            var along = new THREE.Vector3(points[index][0], points[index][1], points[index][2]).addScaledVector(tangent, fraction);
+          var from = new THREE.Vector3().fromArray(points[index]), to = new THREE.Vector3().fromArray(points[index + 1]);
+          var tangent = new THREE.Vector3().subVectors(to, from), length = tangent.length(); tangent.normalize();
+          for (var travelled = 0; travelled < length; travelled += spacing) {
+            var along = from.clone().addScaledVector(tangent, travelled);
             var outward = new THREE.Vector3().subVectors(along, heartCentre).normalize();
             var sideways = new THREE.Vector3().crossVectors(outward, tangent).normalize();
-            [-1, 1].forEach(function (side) {
-              var jitter = hashUnit(index * 2 + (side > 0 ? 1 : 0), Math.round(fraction * 10), Math.round(radius * 1000));
-              var lump = radius * (0.55 + jitter * 0.7);
-              var position = along.clone().addScaledVector(outward, 0.012).addScaledVector(sideways, side * (0.05 + jitter * 0.04)).addScaledVector(tangent.clone().normalize(), (jitter - 0.5) * 0.06);
-              fatBlobs.push({ shape: "ellipsoid", at: position.toArray(), radii: [lump, lump, lump * 0.55], rot: [Math.atan2(outward.y, outward.z) * -1, Math.atan2(outward.x, outward.z), 0] });
+            [-1, 0, 1].forEach(function (lane) {
+              seed += 1;
+              lobule(along.clone().addScaledVector(outward, 0.015).addScaledVector(sideways, lane * 0.055 + (hashUnit(seed, 3, 5) - 0.5) * 0.04), outward, size * (lane === 0 ? 1 : 0.8), seed);
             });
           }
         }
       }
-      fatAlong(groovePoints.lad, 0.05, 0.34); fatAlong(groovePoints.right_coronary, 0.055, 0.34);
-      fatAlong([surfacePoint([0.95, 0.6, 0.15]), surfacePoint([0.6, 1.0, 0.2])], 0.045, 0.4);
-      if (fatBlobs.length > 46) { fatBlobs.length = 46; }
-      c.body.add(sculptShape(fatBlobs, { blend: 0.07, noise: { amp: 0.02, freq: 9, octaves: 2 } }, "fat"));
+      var sectionContrast = [];
+      if (view === "intact") {
+        fatAlong(groovePoints.lad, 0.06, 0.09); fatAlong(groovePoints.right_coronary, 0.065, 0.1);
+        fatAlong([surfacePoint([0.95, 0.6, 0.15]), surfacePoint([0.6, 1.0, 0.2])], 0.055, 0.1);
+      } else {
+        // A continuous epicardial layer around the outline at the cut: a lobule every 7 degrees, thin on the ventricle walls and
+        // thick (and bigger-lobed) in the AV and interventricular grooves and around the vessel roots.
+        var grooveAngles = [165, 190, 330, 350, 300, 255, 80, 60, 100];
+        for (var angleDegrees = 0, lobuleIndex = 0; angleDegrees < 360; angleDegrees += 7, lobuleIndex += 1) {
+          var radians = angleDegrees * Math.PI / 180;
+          var hit = new THREE.Vector3().fromArray(surfacePoint([heartCentre.x + Math.cos(radians) * 2, heartCentre.y + Math.sin(radians) * 2, SECTION_Z]));
+          if (hit.distanceTo(heartCentre) > 1.75) { continue; } // no organ in this direction (the guess came back unchanged)
+          var outward = new THREE.Vector3().subVectors(hit, heartCentre); outward.z = 0; outward.normalize();
+          var nearestGroove = Math.min.apply(null, grooveAngles.map(function (angle) { var delta = Math.abs(((angleDegrees - angle + 540) % 360) - 180); return delta; }));
+          var thickness = 0.012 + 0.045 * Math.max(0, 1 - nearestGroove / 28);
+          var jitterSize = 0.8 + 0.6 * hashUnit(lobuleIndex, 7, 11);
+          lobule(hit.clone().addScaledVector(outward, thickness * 0.3), outward, (0.035 + thickness * 0.75) * jitterSize, lobuleIndex + 3);
+          if (nearestGroove < 20) { lobule(hit.clone().addScaledVector(outward, thickness * 0.5), outward, 0.055 * jitterSize, lobuleIndex + 91); }
+          if (nearestGroove < 10 && lobuleIndex % 3 === 0) { sectionContrast.push({ at: hit.clone().addScaledVector(outward, 0.04), outward: outward, index: lobuleIndex }); }
+        }
+      }
+      if (fatBlobs.length > 150) { fatBlobs.length = 150; }
+      function fatColorizer(x, y, z) {
+        var yellowness = 0.5 + 0.5 * fractalNoise3(x * 9 + 2, y * 9, z * 9, 2);
+        return [1.0 + 0.03 * yellowness, 0.9 + 0.12 * (1 - yellowness), 0.62 + 0.3 * (1 - yellowness)];
+      }
+      var fatOptions = { blend: 0.09, noise: { amp: 0.022, freq: 10, octaves: 2 }, colorizer: fatColorizer };
+      if (view === "section") { fatOptions.cutAtZ = SECTION_Z; }
+      c.body.add(sculptShape(fatBlobs, fatOptions, "fat"));
+      // Coronary vessels cut across, lying in the fat on the section: a pale wall ring around a dark red (or blue) lumen.
+      if (view === "section") {
+        sectionContrast.forEach(function (entry, index) {
+          var isVein = index % 3 === 2, wallRadius = isVein ? 0.036 : 0.03;
+          var wall = new THREE.Mesh(new THREE.CircleGeometry(wallRadius, 20), makeMaterial(isVein ? "vein" : "artery"));
+          wall.position.set(entry.at.x, entry.at.y, SECTION_Z + 0.004);
+          var lumenMaterial = makeMaterial("dark"), lumenGeometry = new THREE.CircleGeometry(wallRadius * 0.55, 16);
+          lumenGeometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(lumenGeometry.attributes.position.count * 3).fill(0.3), 3));
+          var lumen = new THREE.Mesh(lumenGeometry, lumenMaterial); lumen.position.set(entry.at.x, entry.at.y, SECTION_Z + 0.006);
+          c.body.add(wall); c.body.add(lumen);
+        });
+      }
       heartInternals(c);
       var baseScale = p.size * HEART_SCALE;
       c.body.scale.setScalar(baseScale);
       c.cardiac = heartCardiacCycle(c, tissue, baseScale);
       c.cardiac(0);
-
-      heartVessels(c, groovePoints, surfacePoint);
+      heartVessels(c, groovePoints, surfacePoint, view, SECTION_Z);
     }
   });
 
@@ -4320,7 +4408,7 @@
 
   global.LessonParts = {
     kinds: kinds, roles: ROLE_NAMES, build: build, clampParams: clampParams, describe: describe, isPaletteMaterial: isPaletteMaterial,
-    primitive: primitive, sculpt: sculptShape, sculptField: function (raw, options) { return prepareSculpt(raw, options, "draft").field; }, sculptGeometry: sculptGeometry, sculptBuildSlices: sculptBuildSlices, pendingSculptRefinements: pendingSculptRefinements, runSculptRefinements: runSculptRefinements, finishSculptRefinements: finishSculptRefinements, sculptLog: sculptLog, lathe: latheShape, extrude: extrudeShape, tube: tubeShape, sweep: sweepShape, surface: surfaceShape, subtract: subtract,
+    heartBodyBlobs: heartBodyBlobs, heartOpenings: heartOpenings, primitive: primitive, sculpt: sculptShape, sculptField: function (raw, options) { return prepareSculpt(raw, options, "draft").field; }, sculptGeometry: sculptGeometry, sculptBuildSlices: sculptBuildSlices, pendingSculptRefinements: pendingSculptRefinements, runSculptRefinements: runSculptRefinements, finishSculptRefinements: finishSculptRefinements, sculptLog: sculptLog, lathe: latheShape, extrude: extrudeShape, tube: tubeShape, sweep: sweepShape, surface: surfaceShape, subtract: subtract,
     cutaway: cutaway, applyGhost: applyGhost, clearGhost: clearGhost, applyMotion: applyMotion, createFlow: createFlow, flowMedia: FLOW_MEDIA, createWorld: createWorld,
     ownMeshes: ownMeshes, owningPart: outermostPartOf, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR,
     fitCamera: fitCamera, fitOrthographic: fitOrthographic, HERO_VIEW_DIRECTION: HERO_VIEW_DIRECTION, ORTHOGRAPHIC_FRUSTUM_HEIGHT: ORTHOGRAPHIC_FRUSTUM_HEIGHT, projectedBounds: projectedBounds, floatingParts: floatingParts, attach: attach, partBounds: partBounds, triangleCount: triangleCount,
