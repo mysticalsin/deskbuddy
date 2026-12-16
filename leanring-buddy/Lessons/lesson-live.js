@@ -627,7 +627,7 @@
     var restPositions = {};
     if (context.mover) { restPositions.mover = context.mover.position.clone(); }
     context.root.userData = {
-      kind: kind, anchors: context.anchors, body: context.body, spinners: context.spinners, mover: context.mover,
+      kind: kind, radialSegments: context.radialSegments, anchors: context.anchors, body: context.body, spinners: context.spinners, mover: context.mover,
       moverAmplitude: context.moverAmplitude, oscillateAxis: context.oscillateAxis, oscillateScale: context.oscillateScale,
       updaters: context.updaters, housingMeshes: context.housing.length ? context.housing : null, restPositions: restPositions,
       container: spec.container, enclosure: spec.enclosure, seeThrough: context.seeThrough !== undefined ? context.seeThrough : spec.seeThrough, glass: !!context.glass, defaultMotion: spec.defaultMotion
@@ -1431,6 +1431,20 @@
       if (node.userData && node.userData.isFlowMarker && node.isMesh && !node.isInstancedMesh && node.geometry && node.geometry.type === "SphereGeometry") { count += 1; }
     });
     return count;
+  }
+
+  // What a turbofan is made of, to hold against the reference studio engine (nacelle in 3 tapered segments at 84 or more
+  // radial segments, two strut sets of 5 and 4, four compressor rows, two turbine rows and a fan).
+  function jetDensity(parts) {
+    var density = { casingSegments: 0, minRadialSegments: Infinity, struts: 0, bladeRows: 0 };
+    parts.forEach(function (part) {
+      var data = part.userData;
+      if (data.kind === "cutawayShell") { density.casingSegments += 1; density.minRadialSegments = Math.min(density.minRadialSegments, data.radialSegments || 0); }
+      if (data.kind === "bladeRing") { density.bladeRows += 1; }
+      if (data.strut) { density.struts += 1; }
+    });
+    if (density.minRadialSegments === Infinity) { density.minRadialSegments = 0; }
+    return density;
   }
 
   // Lightest large material against the darkest material with real surface, as (L1 + 0.05) / (L2 + 0.05) on linear
@@ -3031,6 +3045,7 @@
       var wall = Math.min(p.wall, Math.min(R, endRadius) * 0.6);
       c.opened = true;
       c.body.add(new THREE.Mesh(openShell([[R, -L / 2], [endRadius, L / 2], [endRadius - wall, L / 2], [R - wall, -L / 2]], { openDeg: p.openDeg, facing: c.facingAngle, segments: 72 }), c.main("shell")));
+      c.radialSegments = 72;
       var farWall = (R + endRadius) / 2 - wall / 2;
       c.anchor("start", 0, -L / 2, 0); c.anchor("end", 0, L / 2, 0); c.anchor("wall", -Math.sin(c.facingAngle) * farWall, 0, -Math.cos(c.facingAngle) * farWall); c.anchor("interior", 0, 0, 0);
     }
@@ -3502,6 +3517,7 @@
     cutaway: cutaway, applyGhost: applyGhost, clearGhost: clearGhost, applyMotion: applyMotion, createFlow: createFlow, flowMedia: FLOW_MEDIA, createWorld: createWorld,
     ownMeshes: ownMeshes, owningPart: outermostPartOf, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR,
     fitCamera: fitCamera, fitOrthographic: fitOrthographic, HERO_VIEW_DIRECTION: HERO_VIEW_DIRECTION, ORTHOGRAPHIC_FRUSTUM_HEIGHT: ORTHOGRAPHIC_FRUSTUM_HEIGHT, projectedBounds: projectedBounds, floatingParts: floatingParts, attach: attach, partBounds: partBounds, triangleCount: triangleCount,
+    jetDensity: jetDensity,
     frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, pointerZoneAt: pointerZoneAt, surfaceAnchorNdc: surfaceAnchorNdc, labelReferencePoint: labelReferencePoint, fillFraction: fillFraction, solidFill: solidFill, solidPartsOf: solidPartsOf, flowSphereMarkers: flowSphereMarkers, contrastProbe: contrastProbe, darkPixelShare: darkPixelShare, labelDotOwnership: labelDotOwnership, escapingParts: escapingParts, inside: inside, snapshotMotion: snapshotMotion, changedParts: changedParts, motionParts: motionParts, glassEnclosures: glassEnclosures, edgeSourceGeometry: edgeSourceGeometry, openShell: openShell, airfoilBladeGeometry: airfoilBladeGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
   };
 })(typeof window !== "undefined" ? window : globalThis);
@@ -3726,7 +3742,7 @@
         }));
         // Struts tie the core to the nacelle behind the opening.
         [[0.9, 1.27, 0, 0.1, 0.66, 0.14], [0.9, -1.27, 0, 0.1, 0.66, 0.14], [0.9, 0, -1.27, 0.1, 0.14, 0.66]].forEach(function (strut) {
-          api.box(strut[3], strut[4], strut[5], { role: "body", at: at([strut[0], strut[1], strut[2]]) });
+          api.box(strut[3], strut[4], strut[5], { role: "body", at: at([strut[0], strut[1], strut[2]]) }).userData.strut = true;
         });
         return spool;
       },
@@ -4312,6 +4328,18 @@
     isObjectAt: function (clientX, clientY) { return pointerZoneOf(clientX, clientY) === "object"; },
     // "object", "near" (the empty space around it: a drag there moves the panel) or "outside" (click-through).
     pointerZone: function (clientX, clientY) { return pointerZoneOf(clientX, clientY); },
+    // For the harness: orbit the camera about the vertical axis through the target to one of three fixed poses
+    // (0 = hero, 1 = turned 55 degrees to the right, 2 = turned 50 degrees to the left). The zoom is untouched.
+    setPose: function (poseIndex) {
+      var turnDegrees = [0, 55, -50][poseIndex] || 0;
+      cameraTween = null;
+      var offset = Parts.HERO_VIEW_DIRECTION.clone().multiplyScalar(camera.position.distanceTo(controls.target));
+      offset.applyAxisAngle(new THREE.Vector3(0, 1, 0), turnDegrees * Math.PI / 180);
+      camera.position.copy(controls.target).add(offset);
+      camera.lookAt(controls.target);
+      controls.update();
+      return turnDegrees;
+    },
     partCount: function () { return world.parts.length; },
     labelCount: function () { return labels.length; },
     // For the harness: for every label showing now, whether the camera ray through its dot hits the part it names.

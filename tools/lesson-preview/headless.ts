@@ -33,6 +33,7 @@ export interface HeadlessReport {
   sceneRadius: number;
   solidFillAtAspects: Record<string, { limiting: number; other: number; widthFraction: number; heightFraction: number }>;
   flowSphereMarkers: number;
+  jetDensity: { casingSegments: number; minRadialSegments: number; struts: number; bladeRows: number };
   contrast: { ratio: number; lightest: number; darkest: number };
   labelDots: { text: string; owned: boolean; hitKind: string | null; namedKind: string | null }[];
 }
@@ -90,7 +91,7 @@ export function checkProgram(programText: string): HeadlessReport {
     glassEnclosures: Parts.glassEnclosures(world.parts).map((part: any) => part.userData.kind),
     motionParts: Parts.motionParts(world),
     sculptMs: Parts.sculptLog.map((entry: any) => entry.ms),
-    cutaways: Parts.cutawayLog.length, fitsPanelAtAspects, fillFractionAtAspects, solidFillAtAspects, flowSphereMarkers: Parts.flowSphereMarkers(scene), contrast: Parts.contrastProbe(world.parts), labelDots, sceneRadius: box.getSize(new THREE.Vector3()).length() / 2,
+    cutaways: Parts.cutawayLog.length, fitsPanelAtAspects, fillFractionAtAspects, solidFillAtAspects, flowSphereMarkers: Parts.flowSphereMarkers(scene), jetDensity: Parts.jetDensity(world.parts), contrast: Parts.contrastProbe(world.parts), labelDots, sceneRadius: box.getSize(new THREE.Vector3()).length() / 2,
   };
 }
 

@@ -2151,3 +2151,109 @@ describe("label anchors use the middle of a part, not its origin", () => {
     expect(Math.abs(reference.x - 3)).toBeLessThan(0.01);
   });
 });
+
+// ---------------------------------------------------------------------------
+// R8 quality bar (QUALITY-PLAN-R8.md section 4): image metrics on harness captures
+// ---------------------------------------------------------------------------
+
+import { existsSync } from "node:fs";
+import { colourVariation, contactDarkening, decodePng, measureCapture, qualityFailures, shadingRange, silhouetteSmoothness, specularBreakup, type Picture } from "../../lesson-preview/qualityMetrics";
+
+function paintedPicture(width: number, height: number, colourAt: (x: number, y: number) => [number, number, number, number]): Picture {
+  const data = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y += 1) for (let x = 0; x < width; x += 1) data.set(colourAt(x, y), (y * width + x) * 4);
+  return { width, height, data };
+}
+const emptyPixel: [number, number, number, number] = [0, 0, 0, 0];
+
+describe("quality metrics on synthetic pictures", () => {
+  const disc = paintedPicture(500, 500, (x, y) => ((x - 250) ** 2 + (y - 250) ** 2 < 180 ** 2 ? [200, 120, 110, 255] : emptyPixel));
+  // A blob whose right edge climbs in steps 10 px wide and 5 px tall.
+  const stairs = paintedPicture(500, 500, (x, y) => (x > 100 && y > 100 && y < 400 && x < Math.min(400, 120 + Math.floor((y - 100) / 5) * 10) ? [200, 120, 110, 255] : emptyPixel));
+  const square = paintedPicture(500, 500, (x, y) => (Math.abs(x - 250) + Math.abs(y - 250) < 150 ? [200, 120, 110, 255] : emptyPixel));
+
+  test("a smooth disc has no sharp turns and no stairs", () => {
+    const report = silhouetteSmoothness(disc);
+    expect(report.contourLength).toBeGreaterThan(900);
+    expect(report.turnsOver12Degrees).toBe(0);
+    expect(report.staircaseRuns).toBe(0);
+  });
+  test("a diamond has four creases and no stairs of 6 px", () => {
+    const report = silhouetteSmoothness(square);
+    expect(report.turnsOver12Degrees).toBeGreaterThanOrEqual(3);
+    expect(report.turnsOver12Degrees).toBeLessThanOrEqual(8);
+  });
+  test("a stair-stepped edge is caught", () => {
+    expect(silhouetteSmoothness(stairs).staircaseRuns).toBeGreaterThan(5);
+  });
+  test("specular breakup counts bright blobs, ignoring a flat picture", () => {
+    const spotted = paintedPicture(500, 500, (x, y) => {
+      if ((x - 250) ** 2 + (y - 250) ** 2 >= 180 ** 2) return emptyPixel;
+      for (const [cx, cy] of [[200, 200], [300, 200], [250, 260], [200, 320], [310, 320]]) if ((x - cx) ** 2 + (y - cy) ** 2 < 100) return [255, 250, 245, 255];
+      return [180, 100, 95, 255];
+    });
+    const report = specularBreakup(spotted);
+    expect(report.blobs).toBe(5);
+    expect(report.share).toBeGreaterThan(0.005);
+    expect(report.share).toBeLessThan(0.06);
+    expect(specularBreakup(disc).blobs).toBe(0);
+  });
+  test("shading range and colour variation read a gradient higher than a flat colour", () => {
+    const shaded = paintedPicture(500, 500, (x, y) => {
+      if ((x - 250) ** 2 + (y - 250) ** 2 >= 180 ** 2) return emptyPixel;
+      const light = 0.15 + 0.85 * (x / 500);
+      return [Math.round(220 * light), Math.round(110 * light + 20 * (y / 500)), Math.round(100 * light), 255];
+    });
+    expect(shadingRange(shaded).ratio).toBeGreaterThan(2.2);
+    expect(shadingRange(disc).ratio).toBeLessThan(1.1);
+    expect(colourVariation(shaded)).toBeGreaterThan(4);
+    expect(colourVariation(disc)).toBeLessThan(0.5);
+  });
+  test("contact darkening reads a darker band at the contact point", () => {
+    const creased = paintedPicture(500, 500, (x, y) => {
+      if ((x - 250) ** 2 + (y - 250) ** 2 >= 180 ** 2) return emptyPixel;
+      return Math.abs(x - 250) < 10 ? [120, 70, 66, 255] : [200, 120, 110, 255];
+    });
+    const darkening = contactDarkening(creased, [[250, 250]]);
+    expect(darkening).toBeGreaterThan(0.12);
+    expect(contactDarkening(disc, [[250, 250]])).toBeLessThan(0.02);
+  });
+});
+
+// The three hero organs and the jet, captured by `tools/lesson-preview/run.sh --fixtures --serial --poses --out DIR`
+// on label-free fixtures. Set LESSON_QUALITY_CAPTURES=DIR to gate on them (no images are committed).
+const captureDirectory = process.env.LESSON_QUALITY_CAPTURES ?? "";
+describe.skipIf(!captureDirectory)("hero captures meet the R8 quality bar", () => {
+  for (const topic of ["heart", "lungs"]) {
+    for (const pose of [1, 2, 3]) {
+      test(`${topic} pose ${pose}`, () => {
+        const path = join(captureDirectory, `${topic}-pose${pose}.png`);
+        expect(existsSync(path), path).toBe(true);
+        const report = measureCapture(decodePng(readFileSync(path)));
+        expect(qualityFailures(report), JSON.stringify(report)).toEqual([]);
+      });
+    }
+  }
+  for (const pose of [1, 2, 3]) {
+    test(`jet pose ${pose}: shading range and colour variation`, () => {
+      const report = measureCapture(decodePng(readFileSync(join(captureDirectory, `jetengine-pose${pose}.png`))));
+      expect(report.shading.ratio, JSON.stringify(report)).toBeGreaterThanOrEqual(2.2);
+      expect(report.colourSd, JSON.stringify(report)).toBeGreaterThanOrEqual(4);
+    });
+  }
+});
+
+describe("R8 jet density against the reference studio engine", () => {
+  // engineA.js: nacelle in 3 tapered segments plus a 4-segment core casing, 84 to 88 radial segments, two strut sets
+  // (5 and 4 struts), fan + 4 compressor rows + 2 turbine rows.
+  const report = checkProgram(readFileSync(join(import.meta.dir, "../../lesson-preview/fixtures/jetengine.js"), "utf8"));
+  test("casing segments, radial resolution, struts and blade rows match the reference", () => {
+    expect(report.jetDensity.casingSegments).toBeGreaterThanOrEqual(7);
+    expect(report.jetDensity.minRadialSegments, "radial segments of the casings").toBeGreaterThanOrEqual(84);
+    expect(report.jetDensity.struts, "radial struts (5 + 4)").toBeGreaterThanOrEqual(9);
+    expect(report.jetDensity.bladeRows, "fan + compressor + turbine rows").toBeGreaterThanOrEqual(7);
+  });
+  test("the jet fills the frame (solid fill 0.6 or more on both axes)", () => {
+    expect(report.solidFillAtAspects["1.56"].limiting).toBeGreaterThanOrEqual(0.6);
+  });
+});

@@ -35,6 +35,7 @@ struct Options {
     var simulateWheel = false
     var authorOnly = false
     var allowLockedScreen = false
+    var captureThreePoses = false
     var evaluateAfterFirstBeat = ""
     var panelWidth = 1000.0
     var panelHeight = 640.0
@@ -58,6 +59,7 @@ func parseOptions() -> Options {
         case "--wheel": options.simulateWheel = true
         case "--author-only": options.authorOnly = true
         case "--allow-locked": options.allowLockedScreen = true
+        case "--poses": options.captureThreePoses = true
         case "--eval": options.evaluateAfterFirstBeat = next()
         case "--paced": options.pacedSeconds = Double(next()) ?? 3
         case "--size":
@@ -289,6 +291,15 @@ struct JobResult {
         corners = await snapshot(webView, to: url)
         beatPaths.append(url)
         _ = await evaluate(webView, "window.__metrics && window.__metrics.resume(); return 1;")
+    }
+    // Three fixed camera poses of the finished lesson (--poses), for the quality metrics and the before/after sheets.
+    if options.captureThreePoses {
+        for poseIndex in 0..<3 {
+            _ = await evaluate(webView, "return window.__live.setPose(\(poseIndex));")
+            await pause(0.6)
+            _ = await snapshot(webView, to: outputDirectory.appendingPathComponent("\(job.slug)-pose\(poseIndex + 1).png"))
+        }
+        _ = await evaluate(webView, "return window.__live.setPose(0);")
     }
     // Motion strip: two snapshots of the finished lesson 0.35 s apart, side by side, so moving parts show as differences.
     await pause(0.3)
