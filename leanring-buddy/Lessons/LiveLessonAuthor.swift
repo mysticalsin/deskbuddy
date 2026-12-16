@@ -80,6 +80,10 @@ nonisolated struct LiveLessonAuthor: Sendable {
     static let recipeCards: [(topicKeywords: [String], card: String)] = [
         (["jet engine", "turbofan", "turbojet", "jet turbine", "gas turbine"],
          "Recipe card: const e = turbofan({show:[\"nacelle\"]}); label(reveal(e, \"nacelle\"), \"Casing\"). Stages in order: nacelle, fan, bypass, compressor, combustor, turbine, core, exhaust. Reveal ONE stage per beat, name it in that beat's say(), label only what the sentence names with label(reveal(e, \"fan\"), \"Fan\"). Beat 1 builds the nacelle, the last beat reveals the exhaust. Build nothing else."),
+        (["refrigerator", "fridge", "freezer"],
+         "Recipe card: const f = fridge({show:[\"cabinet\"]}); label(reveal(f, \"cabinet\"), \"Cabinet\"). Stages in order: cabinet, shelves, evaporator, compressor, condenser, valve, loop. Reveal ONE stage per beat, name it in that beat's say(), label only what the sentence names with label(reveal(f, \"compressor\"), \"Compressor\"). The last beat reveals the loop (the refrigerant pipes). Build nothing else."),
+        (["lungs", "lung ", "breathing", "respiratory", "respiration"],
+         "Recipe card: const l = lungs({show:[\"trachea\"]}); label(reveal(l, \"trachea\"), \"Trachea\"). Stages in order: trachea, lungs, bronchi, diaphragm, alveoli. Reveal ONE stage per beat, name it in that beat's say(), label only what the sentence names with label(reveal(l, \"lungs\"), \"Lungs\"). The lungs and the diaphragm already breathe on their own. Build nothing else."),
     ]
 
     /// The card for the first entry whose keyword appears in the topic, or nil.

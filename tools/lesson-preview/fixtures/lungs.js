@@ -1,40 +1,18 @@
-say("Your lungs are two soft, spongy bags that swap air with your blood. Here are the left and right lungs, sitting side by side.");
-const lungR = sculpt([{ shape: "ellipsoid", at: [1.6, 0.1, 0], radii: [1.1, 1.8, 0.9], name: "lung" }, { shape: "ellipsoid", at: [1.7, -0.7, 0.05], radii: [1.2, 1.1, 0.95] }, { shape: "sphere", at: [0.35, 0.2, 0], radius: 0.7, op: "subtract" }], { blend: 0.25, role: "organic" });
-const lungL = sculpt([{ shape: "ellipsoid", at: [-1.6, 0.1, 0], radii: [1.1, 1.8, 0.9], name: "lung" }, { shape: "ellipsoid", at: [-1.7, -0.7, 0.05], radii: [1.2, 1.1, 0.95] }, { shape: "sphere", at: [-0.35, 0.2, 0], radius: 0.7, op: "subtract" }], { blend: 0.25, role: "organic" });
-label(lungR.anchor("lung"), "Right lung");
-label(lungL.anchor("lung"), "Left lung");
-say("Air enters through the windpipe, called the trachea. It splits into two branches, the bronchi, one going into each lung.");
-const trachea = pipe({ path: [[0, 3.4, 0], [0, 1.7, 0]], radius: 0.25, flanges: false, role: "shell" });
-const bronchR = pipe({ path: [pos(trachea.anchor("end")), [0.9, 1.0, 0], [1.4, 0.5, 0]], radius: 0.16, flanges: false, role: "shell" });
-const bronchL = pipe({ path: [pos(trachea.anchor("end")), [-0.9, 1.0, 0], [-1.4, 0.5, 0]], radius: 0.16, flanges: false, role: "shell" });
-label(trachea, "Trachea");
-label(bronchR.anchor("middle"), "Bronchus");
-say("Inside each lung the bronchus divides into ever thinner tubes, and each tiny tube ends in a cluster of little air sacs called alveoli.");
-const tubeA = pipe({ path: [pos(bronchR.anchor("end")), [1.9, 1.2, 0.1]], radius: 0.07, flanges: false, role: "shell" });
-const tubeB = pipe({ path: [pos(bronchR.anchor("end")), [1.9, -0.7, 0.2]], radius: 0.07, flanges: false, role: "shell" });
-const tubeC = pipe({ path: [pos(bronchL.anchor("end")), [-1.9, 1.2, 0.1]], radius: 0.07, flanges: false, role: "shell" });
-const tubeD = pipe({ path: [pos(bronchL.anchor("end")), [-1.9, -0.7, 0.2]], radius: 0.07, flanges: false, role: "shell" });
-const tubes = [tubeA, tubeB, tubeC, tubeD];
-const sacs = [];
-for (let i = 0; i < 4; i++) {
-  const sac = sculpt([{ shape: "sphere", at: [0, 0, 0], radius: 0.2 }, { shape: "sphere", at: [0.18, 0.12, 0.05], radius: 0.16 }, { shape: "sphere", at: [-0.12, 0.15, 0.1], radius: 0.16 }, { shape: "sphere", at: [0.05, -0.15, 0.12], radius: 0.16 }], { blend: 0.12, role: "accent" });
-  attach(sac, "center", tubes[i].anchor("end"));
-  sacs.push(sac);
-}
-label(sacs[0], "Alveoli");
-say("Under the lungs sits a dome shaped muscle, the diaphragm. When you breathe in, it tightens and flattens, pulling the lungs down and making them bigger.");
-const diaphragm = sculpt([{ shape: "ellipsoid", at: [0, -2.2, 0], radii: [3.2, 0.6, 1.2], name: "muscle" }], { blend: 0.2, role: "body" });
-label(diaphragm.anchor("muscle"), "Diaphragm");
-animate(diaphragm, "oscillate", { speed: 0.5 });
-say("As the lungs expand, air pressure inside drops, so air rushes in down the trachea and through the bronchi. That is breathing in.");
-flow([pos(trachea.anchor("start")), pos(trachea.anchor("end")), pos(bronchR.anchor("end")), pos(tubeA.anchor("end"))], "air");
-flow([pos(trachea.anchor("start")), pos(trachea.anchor("end")), pos(bronchL.anchor("end")), pos(tubeC.anchor("end"))], "air");
-flow([pos(bronchR.anchor("end")), pos(tubeB.anchor("end"))], "air");
-flow([pos(bronchL.anchor("end")), pos(tubeD.anchor("end"))], "air");
-highlight(trachea);
-say("In the alveoli, oxygen passes into the blood, and carbon dioxide passes out. Then the diaphragm relaxes, the lungs shrink, and the used air flows back out.");
-flow([pos(tubeA.anchor("end")), pos(bronchR.anchor("end")), pos(trachea.anchor("end")), pos(trachea.anchor("start"))], "gas");
-flow([pos(tubeC.anchor("end")), pos(bronchL.anchor("end")), pos(trachea.anchor("end")), pos(trachea.anchor("start"))], "gas");
-highlight(sacs[0]);
+say("Your lungs are two soft, spongy bags that swap air with your blood. Air comes in through the windpipe, the trachea, held open by rings of cartilage.");
+const l = lungs({ show: ["trachea"] });
+label(reveal(l, "trachea"), "Trachea");
+
+say("It leads to the two lungs. The right lung has three lobes, and the left has two, with a notch where the heart sits.");
+label(reveal(l, "lungs"), "Right lung");
+
+say("Inside each lung the windpipe splits into the bronchi, which branch again and again into ever thinner tubes.");
+label(reveal(l, "bronchi"), "Bronchi");
+
+say("Under the lungs sits the diaphragm, a dome shaped muscle. When you breathe in, it tightens and flattens, pulling the lungs down and making them bigger.");
+label(reveal(l, "diaphragm"), "Diaphragm");
+
+say("At the very end of the thinnest tubes are tiny air sacs called alveoli, wrapped in blood vessels. Oxygen passes into the blood, and carbon dioxide passes out.");
+label(reveal(l, "alveoli"), "Alveoli");
+
 say("So breathing is a loop: the diaphragm pulls, air flows in through the trachea and bronchi, the alveoli trade gases, and the air flows out again.");
-highlight(diaphragm);
+highlight(reveal(l, "diaphragm"));

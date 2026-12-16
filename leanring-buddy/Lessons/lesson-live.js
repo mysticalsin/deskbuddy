@@ -943,8 +943,9 @@
     var cellSize = Math.max(wantedCell, Math.cbrt(volumeEstimate / (SCULPT_MAX_SAMPLES * detail * detail * detail)), 0.004) / detail;
     // slice: take the front part of the form away with a flat cut so what is inside shows (the organ equivalent of an open housing).
     var slice = typeof settings.slice === "number" && isFinite(settings.slice) ? clampNumber(settings.slice, 0, 0.9) : 0;
+    var cutPlaneZ = null;
     if (slice > 0.03) {
-      var cutPlaneZ = maximum[2] - slice * (maximum[2] - minimum[2]), reachOfCutter = 20;
+      cutPlaneZ = maximum[2] - slice * (maximum[2] - minimum[2]); var reachOfCutter = 20;
       primitives.push(normalizeSculptPrimitive({ shape: "box", at: [(minimum[0] + maximum[0]) / 2, (minimum[1] + maximum[1]) / 2, cutPlaneZ + reachOfCutter / 2], size: [reachOfCutter, reachOfCutter, reachOfCutter], op: "subtract", blend: 0, round: 0 }, defaultBlend));
     }
     var field = createSculptField(primitives);
@@ -984,7 +985,7 @@
     var middleX = (bounds.min.x + bounds.max.x) / 2, middleZ = (bounds.min.z + bounds.max.z) / 2;
     if (!anchors.top) { anchors.top = [middleX, bounds.max.y, middleZ]; }
     if (!anchors.bottom) { anchors.bottom = [middleX, bounds.min.y, middleZ]; }
-    return { geometry: geometry, anchors: anchors, cellSize: cellSize, triangles: mesh.indices.length / 3 };
+    return { geometry: geometry, anchors: anchors, cellSize: cellSize, triangles: mesh.indices.length / 3, cutPlaneZ: cutPlaneZ };
   }
 
   function sculptShape(rawPrimitives, options, role) {
@@ -992,6 +993,21 @@
     var built = sculptGeometry(rawPrimitives, options);
     var mesh = new THREE.Mesh(built.geometry, makeMaterial(ROLES[role] ? role : "organic"));
     mesh.userData.isSculptSurface = true;
+    // A sliced organ's flat cut face shows darker tissue: the skin stays white and the face is tinted by vertex colour (the
+    // tissue colour as a share of the skin colour), so the one mesh needs no second material.
+    if (built.cutPlaneZ !== null && (!ROLES[role] || role === "organic")) {
+      var skinColor = new THREE.Color(ROLES.organic.color), tissueColor = new THREE.Color(ROLES.tissue.color);
+      var positions = built.geometry.attributes.position, vertexColors = new Float32Array(positions.count * 3);
+      for (var vertexIndex = 0; vertexIndex < positions.count; vertexIndex += 1) {
+        var distanceToCut = Math.abs(positions.getZ(vertexIndex) - built.cutPlaneZ);
+        var onCutFace = 1 - clampNumber((distanceToCut - built.cellSize * 0.4) / (built.cellSize * 0.9), 0, 1);
+        vertexColors[vertexIndex * 3] = 1 + (tissueColor.r / skinColor.r - 1) * onCutFace;
+        vertexColors[vertexIndex * 3 + 1] = 1 + (tissueColor.g / skinColor.g - 1) * onCutFace;
+        vertexColors[vertexIndex * 3 + 2] = 1 + (tissueColor.b / skinColor.b - 1) * onCutFace;
+      }
+      built.geometry.setAttribute("color", new THREE.BufferAttribute(vertexColors, 3));
+      mesh.material.vertexColors = true;
+    }
     // Flesh cut open shows darker tissue; every other sculpt (a bone, a shell, fruit) keeps the neutral cut colour.
     if (!ROLES[role] || role === "organic") { mesh.userData.capRole = "tissue"; }
     var root = wrapMesh(mesh, "sculpt", role, true);
@@ -1554,6 +1570,18 @@
       }
     }
     return firstOwnHit || centre;
+  }
+
+  // Where a label points: an anchor is its own position; a whole part is the middle of its bounds, not its origin
+  // (a part built off to one side has its origin in empty space).
+  var referenceBox = null;
+  function labelReferencePoint(object) {
+    object.updateWorldMatrix(true, false);
+    if (!(object.userData && object.userData.kind)) { return new THREE.Vector3().setFromMatrixPosition(object.matrixWorld); }
+    referenceBox = referenceBox || new THREE.Box3();
+    object.updateMatrixWorld(true);
+    referenceBox.setFromObject(object);
+    return referenceBox.isEmpty() ? new THREE.Vector3().setFromMatrixPosition(object.matrixWorld) : referenceBox.getCenter(new THREE.Vector3());
   }
 
   // Normalized (-1..1) screen box of every mesh of the given parts, as the camera sees them now.
@@ -3474,7 +3502,7 @@
     cutaway: cutaway, applyGhost: applyGhost, clearGhost: clearGhost, applyMotion: applyMotion, createFlow: createFlow, flowMedia: FLOW_MEDIA, createWorld: createWorld,
     ownMeshes: ownMeshes, owningPart: outermostPartOf, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR,
     fitCamera: fitCamera, fitOrthographic: fitOrthographic, HERO_VIEW_DIRECTION: HERO_VIEW_DIRECTION, ORTHOGRAPHIC_FRUSTUM_HEIGHT: ORTHOGRAPHIC_FRUSTUM_HEIGHT, projectedBounds: projectedBounds, floatingParts: floatingParts, attach: attach, partBounds: partBounds, triangleCount: triangleCount,
-    frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, pointerZoneAt: pointerZoneAt, surfaceAnchorNdc: surfaceAnchorNdc, fillFraction: fillFraction, solidFill: solidFill, solidPartsOf: solidPartsOf, flowSphereMarkers: flowSphereMarkers, contrastProbe: contrastProbe, darkPixelShare: darkPixelShare, labelDotOwnership: labelDotOwnership, escapingParts: escapingParts, inside: inside, snapshotMotion: snapshotMotion, changedParts: changedParts, motionParts: motionParts, glassEnclosures: glassEnclosures, edgeSourceGeometry: edgeSourceGeometry, openShell: openShell, airfoilBladeGeometry: airfoilBladeGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
+    frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, pointerZoneAt: pointerZoneAt, surfaceAnchorNdc: surfaceAnchorNdc, labelReferencePoint: labelReferencePoint, fillFraction: fillFraction, solidFill: solidFill, solidPartsOf: solidPartsOf, flowSphereMarkers: flowSphereMarkers, contrastProbe: contrastProbe, darkPixelShare: darkPixelShare, labelDotOwnership: labelDotOwnership, escapingParts: escapingParts, inside: inside, snapshotMotion: snapshotMotion, changedParts: changedParts, motionParts: motionParts, glassEnclosures: glassEnclosures, edgeSourceGeometry: edgeSourceGeometry, openShell: openShell, airfoilBladeGeometry: airfoilBladeGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
   };
 })(typeof window !== "undefined" ? window : globalThis);
 
@@ -3661,7 +3689,7 @@
       var definition = RECIPES[recipe.name];
       if (!definition.builders[stageName]) { throw new Error(recipe.name + " has no stage \"" + stageName + "\"; stages: " + definition.stageOrder.join(", ")); }
       if (!recipe.stages[stageName]) {
-        recipe.stages[stageName] = definition.builders[stageName](function (point) { return [point[0] + recipe.origin[0], point[1] + recipe.origin[1], point[2] + recipe.origin[2]]; });
+        recipe.stages[stageName] = definition.builders[stageName](function (point) { return [point[0] + recipe.origin[0], point[1] + recipe.origin[1], point[2] + recipe.origin[2]]; }, recipe, holder);
       }
       return recipe.stages[stageName];
     }
@@ -3708,6 +3736,116 @@
       }
     });
     api.turbofan = function (options) { return startRecipe("turbofan", options); };
+
+    // A refrigerator as a section: a 2.2 x 4.4 x 1.8 cabinet open at the front, two shelves and a freezer divider, the
+    // evaporator on the upper back wall, a machine bay inside the footprint at the bottom rear holding the compressor,
+    // the condenser flat on the right side, an expansion valve, and a closed refrigerant loop whose pipes change colour
+    // with the state of the fluid (hot gas, warm liquid, cold liquid, cold gas).
+    defineRecipe("fridge", ["cabinet", "shelves", "evaporator", "compressor", "condenser", "valve", "loop"], {
+      cabinet: function (at) { return api.chamber({ width: 2.2, height: 4.4, depth: 1.8, wall: 0.16, role: "shell", at: at([0, 0, 0]) }); },
+      shelves: function (at) {
+        // Two shelves in the fresh-food space and the freezer divider above them, all inside the walls.
+        // The shelves stop short of the back wall and stay above the machine bay, so the compressor is never hidden under one.
+        [0.05, -0.55].forEach(function (shelfHeight) { api.box(1.9, 0.05, 1.1, { role: "body", at: at([0, shelfHeight, 0.3]) }); });
+        return api.box(1.92, 0.09, 1.52, { role: "metal", at: at([0, 0.95, 0.05]) });
+      },
+      evaporator: function (at) { return api.coil({ passes: 4, width: 1.5, radius: 0.05, fins: true, role: "cold", at: at([0, 1.55, -0.4]) }); },
+      compressor: function (at) {
+        // The machine bay: a low shelf at the bottom rear, with the compressor dome standing on it.
+        api.box(1.9, 0.06, 0.9, { role: "body", at: at([0, -1.78, -0.4]) });
+        return api.compressor({ radius: 0.36, height: 0.7, style: "scroll", at: at([0.45, -1.4, -0.4]) });
+      },
+      condenser: function (at) { return api.coil({ passes: 6, width: 1.4, radius: 0.05, fins: true, role: "hot", rot: [0, Math.PI / 2, 0], at: at([1.55, -0.4, 0]) }); },
+      valve: function (at) { return api.valve({ style: "poppet", diameter: 0.3, at: at([0.85, -1.15, -0.55]) }); },
+      loop: function (at, recipe, holder) {
+        // The loop joins four stages, so it builds any that are not there yet.
+        var compressorPart = revealStage(holder, "compressor"), evaporatorPart = revealStage(holder, "evaporator"), condenserPart = revealStage(holder, "condenser"), valvePart = revealStage(holder, "valve");
+        var pos = api.pos;
+        // An L-shaped route between two points (up or down first, then across), without repeating a point.
+        function route(from, to) {
+          var corner = [from[0], to[1], from[2]], elbow = [to[0], to[1], from[2]];
+          return [from, corner, elbow, to].filter(function (point, index, all) { return index === 0 || Math.hypot(point[0] - all[index - 1][0], point[1] - all[index - 1][1], point[2] - all[index - 1][2]) > 0.01; });
+        }
+        var hotGas = api.pipe({ path: route(pos(compressorPart.anchor("outlet")), pos(condenserPart.anchor("inlet"))), radius: 0.05, flanges: false, role: "hot" });
+        var liquid = api.pipe({ path: route(pos(condenserPart.anchor("outlet")), pos(valvePart.anchor("body"))), radius: 0.05, flanges: false, role: "fluid" });
+        var coldLiquid = api.pipe({ path: route(pos(valvePart.anchor("body")), pos(evaporatorPart.anchor("inlet"))), radius: 0.05, flanges: false, role: "cold" });
+        var coldGas = api.pipe({ path: route(pos(evaporatorPart.anchor("outlet")), pos(compressorPart.anchor("inlet"))), radius: 0.05, flanges: false, role: "cold" });
+        // The loop, in order, for the closure check: each element ends where the next one starts, and the last ends at the first's start.
+        recipe.loop = [
+          { part: compressorPart, from: "inlet", to: "outlet" }, { part: hotGas, from: "start", to: "end" },
+          { part: condenserPart, from: "inlet", to: "outlet" }, { part: liquid, from: "start", to: "end" },
+          { part: coldLiquid, from: "start", to: "end" }, { part: evaporatorPart, from: "inlet", to: "outlet" }, { part: coldGas, from: "start", to: "end" }
+        ];
+        return hotGas;
+      }
+    });
+    api.fridge = function (options) { return startRecipe("fridge", options); };
+
+    // Lungs: the trachea with eight cartilage rings, a right lung with three lobes and a left lung with two and a cardiac
+    // notch (fissure grooves cut into both, front slice open), a three-generation bronchial tree inside, the diaphragm
+    // dome that flattens in phase with the breathing lungs, and an alveoli inset: seven air sacs wrapped in red and blue
+    // capillaries. Breathing is one slow pulse shared by the lungs and the diaphragm, and the air is an airflow volume.
+    defineRecipe("lungs", ["trachea", "lungs", "bronchi", "diaphragm", "alveoli"], {
+      trachea: function (at) {
+        var windpipe = api.pipe({ path: [at([0, 3.3, 0]), at([0, 1.65, 0])], radius: 0.2, flanges: false, role: "shell" });
+        for (var ringIndex = 0; ringIndex < 8; ringIndex += 1) { api.torus(0.215, 0.035, { role: "metal", rot: [Math.PI / 2, 0, 0], at: at([0, 3.15 - ringIndex * 0.19, 0]) }); }
+        api.airflow({ axis: "y", length: 1.5, radius: 0.16, hollow: 0.2, color: "cold", at: at([0, 2.4, 0]) });
+        return windpipe;
+      },
+      lungs: function (at) {
+        function lung(side, lobes) {
+          var centreX = side * 1.5;
+          var shapes = [{ shape: "ellipsoid", at: [centreX, 0.8, 0], radii: [0.95, 1.0, 0.85], name: "upper_lobe" }];
+          if (lobes === 3) { shapes.push({ shape: "ellipsoid", at: [centreX + side * 0.05, -0.3, 0.02], radii: [1.0, 0.7, 0.85], name: "middle_lobe" }); }
+          shapes.push({ shape: "ellipsoid", at: [centreX + side * 0.05, -1.05, -0.05], radii: [1.1, 0.85, 0.9], name: "lower_lobe" });
+          // Fissure grooves between the lobes, and the left lung's cardiac notch where the heart sits.
+          shapes.push({ shape: "box", at: [centreX, lobes === 3 ? 0.15 : -0.2, 0.3], size: [2.8, 0.06, 2.4], rot: [0, 0, side * 0.35], op: "subtract", blend: 0.04 });
+          if (lobes === 3) { shapes.push({ shape: "box", at: [centreX, -0.72, 0.3], size: [2.8, 0.06, 2.4], rot: [0, 0, side * -0.2], op: "subtract", blend: 0.04 }); }
+          else { shapes.push({ shape: "sphere", at: [centreX - 0.85, -0.55, 0.2], radius: 0.55, op: "subtract", blend: 0.2 }); }
+          // Both lungs hold a hollow (the root, where the bronchus enters), so the bronchial tree shows through the slice.
+          return api.sculpt(shapes, { blend: 0.22, role: "organic", slice: 0.5 });
+        }
+        var rightLung = lung(1, 3), leftLung = lung(-1, 2);
+        // Breathing: both lungs swell and relax together on one slow beat.
+        api.animate(rightLung, "pulse", { speed: 0.5 }); api.animate(leftLung, "pulse", { speed: 0.5 });
+        return rightLung;
+      },
+      bronchi: function (at) {
+        // Three generations: the two main bronchi, two branches in each, and two twigs on each branch.
+        var main = null;
+        [1, -1].forEach(function (side) {
+          var root = [0, 1.65, 0], carina = [side * 0.35, 1.2, 0], lobeJoint = [side * 1.0, 0.7, 0];
+          var bronchus = api.pipe({ path: [at(root), at(carina), at(lobeJoint)], radius: 0.13, flanges: false, role: "body" });
+          if (!main) { main = bronchus; }
+          [[1.5, 1.2], [1.35, -0.1], [1.45, -1.1]].forEach(function (branchEnd) {
+            api.pipe({ path: [at(lobeJoint), at([side * branchEnd[0], branchEnd[1], 0.02])], radius: 0.07, flanges: false, role: "body" });
+          });
+          [[1.8, 1.45], [1.75, 0.5], [1.7, -0.5], [1.85, -1.4]].forEach(function (twigEnd) {
+            api.pipe({ path: [at([side * 1.4, twigEnd[1] > 0 ? 1.0 : -0.4, 0.02]), at([side * twigEnd[0], twigEnd[1], 0.02])], radius: 0.035, flanges: false, role: "body" });
+          });
+        });
+        return main;
+      },
+      diaphragm: function (at) {
+        // A thin dome under the lungs; it flattens (moves down) as they fill, on the same beat.
+        var dome = api.sculpt([{ shape: "ellipsoid", at: at([0, -2.4, 0]), radii: [2.9, 0.55, 1.1], name: "muscle" }], { blend: 0.2, role: "body" });
+        api.animate(dome, "oscillate", { speed: 0.5 });
+        return dome;
+      },
+      alveoli: function (at) {
+        // An inset below the right lung: a terminal bronchiole ending in seven sacs, wrapped in red and blue capillaries.
+        var origin = [3.4, -0.2, 0.4], sacRadius = 0.17, sacs = [];
+        var stalk = api.pipe({ path: [at([origin[0], origin[1] + 0.7, origin[2]]), at([origin[0], origin[1] + 0.2, origin[2]])], radius: 0.05, flanges: false, role: "body" });
+        for (var sacIndex = 0; sacIndex < 7; sacIndex += 1) {
+          var angle = sacIndex / 7 * Math.PI * 2, ring = sacIndex === 0 ? 0 : 0.3;
+          sacs.push(api.sphere(sacRadius, { role: "accent", at: at([origin[0] + Math.cos(angle) * ring, origin[1] + Math.sin(angle) * ring * 0.9, origin[2] + (sacIndex % 2) * 0.08]) }));
+        }
+        api.tube([at([origin[0] - 0.55, origin[1] - 0.2, origin[2]]), at([origin[0] - 0.2, origin[1] + 0.05, origin[2] + 0.2]), at([origin[0] + 0.25, origin[1] - 0.05, origin[2] + 0.2]), at([origin[0] + 0.55, origin[1] - 0.25, origin[2]])], 0.03, { role: "artery" });
+        api.tube([at([origin[0] - 0.55, origin[1] + 0.25, origin[2]]), at([origin[0] - 0.2, origin[1] - 0.2, origin[2] + 0.2]), at([origin[0] + 0.25, origin[1] + 0.15, origin[2] + 0.2]), at([origin[0] + 0.55, origin[1] + 0.3, origin[2]])], 0.03, { role: "vein" });
+        return sacs[0];
+      }
+    });
+    api.lungs = function (options) { return startRecipe("lungs", options); };
 
 
     function updateFlows(nowMilliseconds) {
@@ -4020,7 +4158,7 @@
   var scratchVector = null;
   function projectToScreen(object) {
     scratchVector = scratchVector || new THREE.Vector3();
-    object.getWorldPosition(scratchVector);
+    scratchVector.copy(Parts.labelReferencePoint(object));
     scratchVector.project(camera);
     var width = canvas.clientWidth || window.innerWidth;
     var height = canvas.clientHeight || window.innerHeight;

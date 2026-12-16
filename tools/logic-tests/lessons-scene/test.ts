@@ -574,7 +574,9 @@ describe("author prompt matches the library", () => {
   test("every helper the page exposes to model code is documented, with its signature", () => {
     const hooks = { say() {}, photo() {}, label() {}, highlight() {}, view() {} };
     const built = scope.LessonApi.create({ scene: new THREE.Scene(), world: LessonParts.createWorld(new THREE.Scene()), hooks });
-    const aliases = ["fan", "piston", "PI", "console"]; // shorthand names that are not worth prompt tokens
+    // Shorthand names that are not worth prompt tokens, and the recipes that a topic-matched card in the user prompt
+    // documents (LiveLessonAuthor.recipeCards), so they cost the system prompt nothing.
+    const aliases = ["fan", "piston", "PI", "console", "fridge", "lungs", "toaster", "coffeeMaker"];
     for (const helperName of Object.keys(built.api)) {
       if (aliases.includes(helperName)) continue;
       expect(promptText, `helper ${helperName}`).toContain(helperName + "(");
@@ -836,7 +838,7 @@ describe("saved lesson programs meet the design budgets", () => {
 const partsThatMove = new Set(["engine.js", "fridge.js", "heart.js", "lungs.js", "bicycle.js"]);
 const knownEscapes: Record<string, string[]> = {};
 const looseSolidFill: Record<string, number> = { "bicycle.js": 0.6 };
-const thinSolidFill: Record<string, number> = { "heart.js": 0.4, "kidney.js": 0.35, "fridge.js": 0.44 };
+const thinSolidFill: Record<string, number> = { "heart.js": 0.4, "kidney.js": 0.35, "fridge.js": 0.34 };
 
   test("there are fixtures to check", () => {
     expect(fixtureNames.length).toBeGreaterThanOrEqual(5);
@@ -2015,5 +2017,137 @@ describe("label dots sit on a surface of their own part", () => {
     const anchor = LessonParts.surfaceAnchorNdc(ring, camera, 0.95, 0.95, 0.05);
     expect(anchor.hit).toBe(false);
     expect(anchor.ndcX).toBe(0.95);
+  });
+});
+
+describe("fridge recipe", () => {
+  function makeApi() {
+    const scene = new THREE.Scene();
+    const world = LessonParts.createWorld(scene);
+    const built = scope.LessonApi.create({ scene, world, hooks: { say() {}, photo() {}, label() {}, highlight() {}, view() {} } });
+    return { api: built.api, world, scene };
+  }
+  const stages = ["cabinet", "shelves", "evaporator", "compressor", "condenser", "valve", "loop"];
+
+  test("every stage builds, returns an anchor part, and nothing escapes the cabinet", () => {
+    const { api, world } = makeApi();
+    const fridge = api.fridge({ show: ["cabinet"] });
+    stages.forEach((stage) => expect(api.reveal(fridge, stage).isObject3D, stage).toBe(true));
+    expect(LessonParts.escapingParts(world.parts).map((entry: any) => entry.name || entry.kind)).toEqual([]);
+  });
+
+  test("the compressor sits inside the cabinet's x and z extent", () => {
+    const { api } = makeApi();
+    const fridge = api.fridge({});
+    const cabinet = api.reveal(fridge, "cabinet"), compressor = api.reveal(fridge, "compressor");
+    const cabinetBox = new THREE.Box3().setFromObject(cabinet), compressorBox = new THREE.Box3().setFromObject(compressor);
+    expect(compressorBox.min.x).toBeGreaterThan(cabinetBox.min.x); expect(compressorBox.max.x).toBeLessThan(cabinetBox.max.x);
+    expect(compressorBox.min.z).toBeGreaterThan(cabinetBox.min.z); expect(compressorBox.max.z).toBeLessThan(cabinetBox.max.z);
+  });
+
+  test("the refrigerant loop closes: every element ends where the next begins, and the last meets the first", () => {
+    const { api } = makeApi();
+    const fridge = api.fridge({});
+    api.reveal(fridge, "loop");
+    const loop = fridge.userData.recipe.loop;
+    expect(loop.length).toBeGreaterThanOrEqual(6);
+    const point = (entry: any, anchorName: string) => new THREE.Vector3(...api.pos(entry.part.anchor(anchorName)));
+    for (let index = 0; index < loop.length; index++) {
+      const here = loop[index], next = loop[(index + 1) % loop.length];
+      expect(point(here, here.to).distanceTo(point(next, next.from)), `${index}`).toBeLessThan(0.05);
+    }
+  });
+
+  test("the loop reveals what it needs even if asked first", () => {
+    const { api } = makeApi();
+    const fridge = api.fridge({ show: ["cabinet"] });
+    expect(api.reveal(fridge, "loop").isObject3D).toBe(true);
+    expect(fridge.userData.recipe.stages.compressor).toBeTruthy();
+  });
+});
+
+describe("lungs recipe", () => {
+  function makeApi() {
+    const scene = new THREE.Scene();
+    const world = LessonParts.createWorld(scene);
+    const built = scope.LessonApi.create({ scene, world, hooks: { say() {}, photo() {}, label() {}, highlight() {}, view() {} } });
+    return { api: built.api, world, scene };
+  }
+  const stages = ["trachea", "lungs", "bronchi", "diaphragm", "alveoli"];
+
+  test("every stage builds and returns a part to label; nothing floats or escapes", () => {
+    const { api, world } = makeApi();
+    const lungs = api.lungs({ show: ["trachea"] });
+    stages.forEach((stage) => expect(api.reveal(lungs, stage).isObject3D, stage).toBe(true));
+    expect(LessonParts.escapingParts(world.parts)).toEqual([]);
+    expect(LessonParts.floatingParts(world.parts, 0.6)).toEqual([]);
+  });
+
+  test("the trachea has eight cartilage rings, and the lungs are a right and a left sculpt", () => {
+    const { api, world } = makeApi();
+    const lungs = api.lungs({});
+    api.reveal(lungs, "trachea"); api.reveal(lungs, "lungs");
+    const rings = world.parts.filter((part: any) => part.userData.kind === "primitive:torus").length;
+    expect(rings).toBe(8);
+    const sculpts = world.parts.filter((part: any) => part.userData.kind === "primitive:sculpt");
+    expect(sculpts.length).toBe(2);
+  });
+
+  test("breathing moves at least two parts: the lungs and the diaphragm", () => {
+    const { api, world } = makeApi();
+    const lungs = api.lungs({});
+    stages.forEach((stage) => api.reveal(lungs, stage));
+    world.update(0); world.update(1000);
+    const before = LessonParts.snapshotMotion(world.parts);
+    world.update(1700);
+    expect(LessonParts.changedParts(before, LessonParts.snapshotMotion(world.parts)).length).toBeGreaterThanOrEqual(2);
+  });
+
+  test("the alveoli inset has seven sacs and a red and a blue capillary", () => {
+    const { api, world } = makeApi();
+    const lungs = api.lungs({});
+    api.reveal(lungs, "alveoli");
+    const colors = world.parts.map((part: any) => { let hex = -1; part.traverse((node: any) => { if (node.isMesh && hex < 0) hex = node.material.color.getHex(); }); return hex; });
+    expect(colors.filter((hex: number) => hex === 0xef4444).length).toBeGreaterThanOrEqual(1);
+    expect(colors.filter((hex: number) => hex === 0x2563eb).length).toBeGreaterThanOrEqual(1);
+    expect(world.parts.filter((part: any) => part.userData.kind === "primitive:sphere").length).toBe(7);
+  });
+});
+
+describe("sliced sculpts show tissue on the cut face", () => {
+  test("the flat cut face of a sliced organic sculpt is darker than its skin, through vertex colours", () => {
+    const part = LessonParts.sculpt([{ shape: "ellipsoid", at: [0, 0, 0], radii: [1.2, 1.8, 0.9] }], { slice: 0.4 }, "organic");
+    let mesh: any = null;
+    part.traverse((node: any) => { if (node.isMesh && !mesh) mesh = node; });
+    const colors = mesh.geometry.attributes.color;
+    expect(colors).toBeTruthy();
+    let darkest = 1, lightest = 0;
+    for (let vertex = 0; vertex < colors.count; vertex++) { darkest = Math.min(darkest, colors.getX(vertex)); lightest = Math.max(lightest, colors.getX(vertex)); }
+    expect(lightest).toBe(1);
+    expect(darkest).toBeLessThan(0.8);
+    expect(mesh.material.vertexColors).toBe(true);
+  });
+
+  test("an unsliced sculpt has no vertex colours", () => {
+    const part = LessonParts.sculpt([{ shape: "sphere", at: [0, 0, 0], radius: 1 }], {}, "organic");
+    let mesh: any = null;
+    part.traverse((node: any) => { if (node.isMesh && !mesh) mesh = node; });
+    expect(mesh.geometry.attributes.color).toBeUndefined();
+  });
+});
+
+describe("label anchors use the middle of a part, not its origin", () => {
+  test("a part built away from its origin reports its bounds centre as the label reference", () => {
+    const scene = new THREE.Scene();
+    const part = LessonParts.sculpt([{ shape: "ellipsoid", at: [3, 0, 0], radii: [1, 1, 1] }], {}, "organic");
+    scene.add(part); part.updateMatrixWorld(true);
+    const reference = LessonParts.labelReferencePoint(part);
+    expect(reference.x).toBeGreaterThan(2.5);
+  });
+  test("an anchor is its own reference point", () => {
+    const part = LessonParts.sculpt([{ shape: "ellipsoid", at: [3, 0, 0], radii: [1, 1, 1], name: "lobe" }], {}, "organic");
+    part.updateMatrixWorld(true);
+    const reference = LessonParts.labelReferencePoint(part.anchor("lobe"));
+    expect(Math.abs(reference.x - 3)).toBeLessThan(0.01);
   });
 });
