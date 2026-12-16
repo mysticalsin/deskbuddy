@@ -1461,9 +1461,12 @@
   // For each label ({text, object, ndcX, ndcY}): what the camera ray through the dot hits first, and whether that is
   // the part the label names. Glass, ghosted and shader volumes do not block the ray (you see through them).
   var labelRaycaster = null;
-  function owningPart(node) {
-    for (var current = node; current; current = current.parent) { if (current.userData && current.userData.kind) { return current; } }
-    return null;
+  // The whole part a node belongs to: the outermost ancestor that is a part, so the vessels and chambers built into a
+  // heart count as the heart.
+  function outermostPartOf(node) {
+    var outermost = null;
+    for (var current = node; current; current = current.parent) { if (current.userData && current.userData.kind) { outermost = current; } }
+    return outermost;
   }
   function labelDotOwnership(entries, camera, parts) {
     labelRaycaster = labelRaycaster || new THREE.Raycaster();
@@ -1479,7 +1482,7 @@
     camera.updateMatrixWorld(true);
     return entries.map(function (entry) {
       labelRaycaster.setFromCamera({ x: entry.ndcX, y: entry.ndcY }, camera);
-      var namedPart = owningPart(entry.object);
+      var namedPart = outermostPartOf(entry.object);
       // A label on a volume of air, fire or plume sits on it when the ray passes through that volume.
       if (namedPart && NON_SOLID_KINDS[namedPart.userData.kind]) {
         namedPart.updateMatrixWorld(true);
@@ -1487,7 +1490,7 @@
         return { text: entry.text, owned: throughVolume, hitKind: throughVolume ? namedPart.userData.kind : null, namedKind: namedPart.userData.kind };
       }
       var hit = labelRaycaster.intersectObjects(blockers, false)[0];
-      var hitPart = hit ? owningPart(hit.object) : null;
+      var hitPart = hit ? outermostPartOf(hit.object) : null;
       return { text: entry.text, owned: !!hitPart && hitPart === namedPart, hitKind: hitPart ? hitPart.userData.kind : null, namedKind: namedPart ? namedPart.userData.kind : null };
     });
   }
@@ -1497,9 +1500,9 @@
   // does (a ring, a casing or a tube is hollow at its centre, and a dot floating there belongs to nothing). Volumes of air,
   // fire and plume, and parts that cannot be hit near the centre, keep the centre. NDC in, NDC out.
   var surfaceAnchorRaycaster = null;
-  function surfaceAnchorNdc(object, camera, ndcX, ndcY, reachNdc) {
+  function surfaceAnchorNdc(object, camera, ndcX, ndcY, reachNdc, allParts) {
     var centre = { ndcX: ndcX, ndcY: ndcY, hit: false };
-    var part = owningPart(object) || object;
+    var part = outermostPartOf(object) || object;
     if (NON_SOLID_KINDS[part.userData && part.userData.kind]) { return centre; }
     surfaceAnchorRaycaster = surfaceAnchorRaycaster || new THREE.Raycaster();
     part.updateMatrixWorld(true);
@@ -1511,17 +1514,46 @@
       surfaceAnchorRaycaster.setFromCamera({ x: x, y: y }, camera);
       return surfaceAnchorRaycaster.intersectObjects(meshes, false).length > 0;
     }
-    if (hitsAt(ndcX, ndcY)) { centre.hit = true; return centre; }
-    var rings = 6, spokes = 12;
+    // With every part given, a candidate also has to be what the camera sees first there (nothing in front of it).
+    var blockers = null;
+    if (allParts) {
+      blockers = [];
+      allParts.forEach(function (other) {
+        other.updateMatrixWorld(true);
+        ownMeshes(other).forEach(function (mesh) {
+          var material = mesh.material;
+          if (mesh.visible && !(material && (material.isShaderMaterial || material.transparent && material.opacity < 0.5))) { blockers.push(mesh); }
+        });
+      });
+    }
+    function isSeenFirst(x, y) {
+      if (!blockers) { return true; }
+      surfaceAnchorRaycaster.setFromCamera({ x: x, y: y }, camera);
+      var first = surfaceAnchorRaycaster.intersectObjects(blockers, false)[0];
+      return !!first && outermostPartOf(first.object) === part;
+    }
+    var firstOwnHit = null;
+    if (hitsAt(ndcX, ndcY)) {
+      centre.hit = true;
+      if (isSeenFirst(ndcX, ndcY)) { return centre; }
+      firstOwnHit = centre;
+    }
+    var rings = 6, spokes = 12, verifications = 0;
     for (var ring = 1; ring <= rings; ring += 1) {
       var radius = reachNdc * ring / rings;
       for (var spoke = 0; spoke < spokes; spoke += 1) {
         var angle = (spoke + (ring % 2) * 0.5) / spokes * Math.PI * 2;
         var candidateX = ndcX + Math.cos(angle) * radius, candidateY = ndcY + Math.sin(angle) * radius;
-        if (hitsAt(candidateX, candidateY)) { return { ndcX: candidateX, ndcY: candidateY, hit: true }; }
+        if (!hitsAt(candidateX, candidateY)) { continue; }
+        var candidate = { ndcX: candidateX, ndcY: candidateY, hit: true };
+        if (!firstOwnHit) { firstOwnHit = candidate; }
+        // Checking against every part costs a full raycast: only a few candidates are tried.
+        verifications += 1;
+        if (isSeenFirst(candidateX, candidateY)) { return candidate; }
+        if (verifications >= 6) { return firstOwnHit; }
       }
     }
-    return centre;
+    return firstOwnHit || centre;
   }
 
   // Normalized (-1..1) screen box of every mesh of the given parts, as the camera sees them now.
@@ -3440,7 +3472,7 @@
     kinds: kinds, roles: ROLE_NAMES, build: build, clampParams: clampParams, describe: describe, isPaletteMaterial: isPaletteMaterial,
     primitive: primitive, sculpt: sculptShape, sculptGeometry: sculptGeometry, sculptLog: sculptLog, lathe: latheShape, extrude: extrudeShape, tube: tubeShape, sweep: sweepShape, surface: surfaceShape, subtract: subtract,
     cutaway: cutaway, applyGhost: applyGhost, clearGhost: clearGhost, applyMotion: applyMotion, createFlow: createFlow, flowMedia: FLOW_MEDIA, createWorld: createWorld,
-    ownMeshes: ownMeshes, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR,
+    ownMeshes: ownMeshes, owningPart: outermostPartOf, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR,
     fitCamera: fitCamera, fitOrthographic: fitOrthographic, HERO_VIEW_DIRECTION: HERO_VIEW_DIRECTION, ORTHOGRAPHIC_FRUSTUM_HEIGHT: ORTHOGRAPHIC_FRUSTUM_HEIGHT, projectedBounds: projectedBounds, floatingParts: floatingParts, attach: attach, partBounds: partBounds, triangleCount: triangleCount,
     frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, pointerZoneAt: pointerZoneAt, surfaceAnchorNdc: surfaceAnchorNdc, fillFraction: fillFraction, solidFill: solidFill, solidPartsOf: solidPartsOf, flowSphereMarkers: flowSphereMarkers, contrastProbe: contrastProbe, darkPixelShare: darkPixelShare, labelDotOwnership: labelDotOwnership, escapingParts: escapingParts, inside: inside, snapshotMotion: snapshotMotion, changedParts: changedParts, motionParts: motionParts, glassEnclosures: glassEnclosures, edgeSourceGeometry: edgeSourceGeometry, openShell: openShell, airfoilBladeGeometry: airfoilBladeGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
   };
@@ -4006,7 +4038,7 @@
     if (moved && surfaceAnchorsRefreshedThisFrame < 2) {
       surfaceAnchorsRefreshedThisFrame += 1;
       var width = canvas.clientWidth || window.innerWidth, height = canvas.clientHeight || window.innerHeight;
-      var found = Parts.surfaceAnchorNdc(label.object, camera, (centre.x / width) * 2 - 1, 1 - (centre.y / height) * 2, 0.35);
+      var found = Parts.surfaceAnchorNdc(label.object, camera, (centre.x / width) * 2 - 1, 1 - (centre.y / height) * 2, 0.35, world.parts);
       label.surfaceAnchor = { centreX: centre.x, centreY: centre.y, x: (found.ndcX * 0.5 + 0.5) * width, y: (-found.ndcY * 0.5 + 0.5) * height };
       cached = label.surfaceAnchor;
     }

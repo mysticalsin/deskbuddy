@@ -1976,7 +1976,7 @@ describe("label dots sit on a surface of their own part", () => {
     const ring = built.api.torus(2, 0.5, { at: [0, 0, 0] });
     const camera = new THREE.OrthographicCamera(-3.2, 3.2, 3.2, -3.2, 0.1, 100);
     camera.position.set(0, 0, 10); camera.lookAt(0, 0, 0); camera.updateMatrixWorld(true); camera.updateProjectionMatrix();
-    return { ring, camera };
+    return { ring, camera, world, built };
   }
 
   test("a label whose centre ray passes through the hole of a ring moves to the first hit on the ring", () => {
@@ -1995,6 +1995,19 @@ describe("label dots sit on a surface of their own part", () => {
     expect(anchor.hit).toBe(true);
     expect(anchor.ndcX).toBe(0.6);
     expect(anchor.ndcY).toBe(0);
+  });
+
+  test("a dot is not placed where another part is in front of its own part", () => {
+    const { ring, camera, world, built } = sceneWithTorus() as any;
+    built.api.box(2, 2, 1, { at: [2, 0, 3], role: "body" }); // right in front of the ring's +x side
+    const anchor = LessonParts.surfaceAnchorNdc(ring, camera, 0, 0, 0.9, world.parts);
+    expect(anchor.hit).toBe(true);
+    const raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera({ x: anchor.ndcX, y: anchor.ndcY }, camera);
+    const meshes: any[] = [];
+    world.parts.forEach((part: any) => LessonParts.ownMeshes(part).forEach((mesh: any) => meshes.push(mesh)));
+    const first = raycaster.intersectObjects(meshes, false)[0];
+    expect(LessonParts.owningPart(first.object)).toBe(ring);
   });
 
   test("a part that cannot be hit near the centre reports no hit and keeps the centre", () => {
