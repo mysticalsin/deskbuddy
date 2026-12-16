@@ -1492,6 +1492,38 @@
     });
   }
 
+  // Where a label's dot goes: the point under the part's projected centre if the camera ray there hits the part (a solid
+  // part's centre usually does), otherwise the nearest screen point, searched in rings out to reachNdc, whose camera ray
+  // does (a ring, a casing or a tube is hollow at its centre, and a dot floating there belongs to nothing). Volumes of air,
+  // fire and plume, and parts that cannot be hit near the centre, keep the centre. NDC in, NDC out.
+  var surfaceAnchorRaycaster = null;
+  function surfaceAnchorNdc(object, camera, ndcX, ndcY, reachNdc) {
+    var centre = { ndcX: ndcX, ndcY: ndcY, hit: false };
+    var part = owningPart(object) || object;
+    if (NON_SOLID_KINDS[part.userData && part.userData.kind]) { return centre; }
+    surfaceAnchorRaycaster = surfaceAnchorRaycaster || new THREE.Raycaster();
+    part.updateMatrixWorld(true);
+    camera.updateMatrixWorld(true);
+    var meshes = ownMeshes(part).filter(function (mesh) { return mesh.visible && !(mesh.material && mesh.material.isShaderMaterial); });
+    if (!meshes.length) { return centre; }
+    function hitsAt(x, y) {
+      if (Math.abs(x) > 1 || Math.abs(y) > 1) { return false; }
+      surfaceAnchorRaycaster.setFromCamera({ x: x, y: y }, camera);
+      return surfaceAnchorRaycaster.intersectObjects(meshes, false).length > 0;
+    }
+    if (hitsAt(ndcX, ndcY)) { centre.hit = true; return centre; }
+    var rings = 6, spokes = 12;
+    for (var ring = 1; ring <= rings; ring += 1) {
+      var radius = reachNdc * ring / rings;
+      for (var spoke = 0; spoke < spokes; spoke += 1) {
+        var angle = (spoke + (ring % 2) * 0.5) / spokes * Math.PI * 2;
+        var candidateX = ndcX + Math.cos(angle) * radius, candidateY = ndcY + Math.sin(angle) * radius;
+        if (hitsAt(candidateX, candidateY)) { return { ndcX: candidateX, ndcY: candidateY, hit: true }; }
+      }
+    }
+    return centre;
+  }
+
   // Normalized (-1..1) screen box of every mesh of the given parts, as the camera sees them now.
   function projectedBounds(parts, camera) {
     camera.updateMatrixWorld(true);
@@ -3410,7 +3442,7 @@
     cutaway: cutaway, applyGhost: applyGhost, clearGhost: clearGhost, applyMotion: applyMotion, createFlow: createFlow, flowMedia: FLOW_MEDIA, createWorld: createWorld,
     ownMeshes: ownMeshes, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR,
     fitCamera: fitCamera, fitOrthographic: fitOrthographic, HERO_VIEW_DIRECTION: HERO_VIEW_DIRECTION, ORTHOGRAPHIC_FRUSTUM_HEIGHT: ORTHOGRAPHIC_FRUSTUM_HEIGHT, projectedBounds: projectedBounds, floatingParts: floatingParts, attach: attach, partBounds: partBounds, triangleCount: triangleCount,
-    frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, pointerZoneAt: pointerZoneAt, fillFraction: fillFraction, solidFill: solidFill, solidPartsOf: solidPartsOf, flowSphereMarkers: flowSphereMarkers, contrastProbe: contrastProbe, darkPixelShare: darkPixelShare, labelDotOwnership: labelDotOwnership, escapingParts: escapingParts, inside: inside, snapshotMotion: snapshotMotion, changedParts: changedParts, motionParts: motionParts, glassEnclosures: glassEnclosures, edgeSourceGeometry: edgeSourceGeometry, openShell: openShell, airfoilBladeGeometry: airfoilBladeGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
+    frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, pointerZoneAt: pointerZoneAt, surfaceAnchorNdc: surfaceAnchorNdc, fillFraction: fillFraction, solidFill: solidFill, solidPartsOf: solidPartsOf, flowSphereMarkers: flowSphereMarkers, contrastProbe: contrastProbe, darkPixelShare: darkPixelShare, labelDotOwnership: labelDotOwnership, escapingParts: escapingParts, inside: inside, snapshotMotion: snapshotMotion, changedParts: changedParts, motionParts: motionParts, glassEnclosures: glassEnclosures, edgeSourceGeometry: edgeSourceGeometry, openShell: openShell, airfoilBladeGeometry: airfoilBladeGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
   };
 })(typeof window !== "undefined" ? window : globalThis);
 
@@ -3963,6 +3995,26 @@
     return { x: (scratchVector.x * 0.5 + 0.5) * width, y: (-scratchVector.y * 0.5 + 0.5) * height, inFront: scratchVector.z > -1 && scratchVector.z < 1 };
   }
 
+  // The label's dot on its part's surface (see Parts.surfaceAnchorNdc). The raycast runs only when the part's projected
+  // centre moved (an orbit, a motion), at most twice a frame, so a still scene costs nothing.
+  var surfaceAnchorsRefreshedThisFrame = 0;
+  function surfaceAnchorOf(label) {
+    var centre = projectToScreen(label.object);
+    if (!centre.inFront) { return centre; }
+    var cached = label.surfaceAnchor;
+    var moved = !cached || Math.abs(cached.centreX - centre.x) > 1 || Math.abs(cached.centreY - centre.y) > 1;
+    if (moved && surfaceAnchorsRefreshedThisFrame < 2) {
+      surfaceAnchorsRefreshedThisFrame += 1;
+      var width = canvas.clientWidth || window.innerWidth, height = canvas.clientHeight || window.innerHeight;
+      var found = Parts.surfaceAnchorNdc(label.object, camera, (centre.x / width) * 2 - 1, 1 - (centre.y / height) * 2, 0.35);
+      label.surfaceAnchor = { centreX: centre.x, centreY: centre.y, x: (found.ndcX * 0.5 + 0.5) * width, y: (-found.ndcY * 0.5 + 0.5) * height };
+      cached = label.surfaceAnchor;
+    }
+    if (!cached) { return centre; }
+    // between refreshes the dot keeps its offset from the centre, so it follows the part smoothly
+    return { x: cached.x + (centre.x - cached.centreX), y: cached.y + (centre.y - cached.centreY), inFront: centre.inFront };
+  }
+
   // Chip beside its part, leader line from the part to the chip's nearest edge,
   // like the director: recomputed every frame, so labels follow the part when
   // the object rotates, moves or animates.
@@ -3971,8 +4023,9 @@
     var viewportHeight = window.innerHeight;
     var margin = 12;
     var placedBoxes = [];
+    surfaceAnchorsRefreshedThisFrame = 0;
     labels.forEach(function (label) {
-      var anchor = projectToScreen(label.object);
+      var anchor = surfaceAnchorOf(label);
       var onScreen = anchor.inFront && anchor.x > -30 && anchor.x < viewportWidth + 30 && anchor.y > -30 && anchor.y < viewportHeight + 30;
       if (!onScreen) {
         label.chip.setAttribute("data-visible", "false");

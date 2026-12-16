@@ -1967,3 +1967,40 @@ describe("pointer zones for moving the panel", () => {
     expect(LessonParts.pointerZoneAt(world.parts, camera, 0, 0, 0.1)).toBe("outside");
   });
 });
+
+describe("label dots sit on a surface of their own part", () => {
+  function sceneWithTorus() {
+    const scene = new THREE.Scene();
+    const world = LessonParts.createWorld(scene);
+    const built = scope.LessonApi.create({ scene, world, hooks: { say() {}, photo() {}, label() {}, highlight() {}, view() {} } });
+    const ring = built.api.torus(2, 0.5, { at: [0, 0, 0] });
+    const camera = new THREE.OrthographicCamera(-3.2, 3.2, 3.2, -3.2, 0.1, 100);
+    camera.position.set(0, 0, 10); camera.lookAt(0, 0, 0); camera.updateMatrixWorld(true); camera.updateProjectionMatrix();
+    return { ring, camera };
+  }
+
+  test("a label whose centre ray passes through the hole of a ring moves to the first hit on the ring", () => {
+    const { ring, camera } = sceneWithTorus();
+    const anchor = LessonParts.surfaceAnchorNdc(ring, camera, 0, 0, 0.9);
+    expect(anchor.hit).toBe(true);
+    // the ring's tube spans radius 1.5 to 2.5 units (0.47 to 0.78 NDC) around the centre
+    const radiusNdc = Math.hypot(anchor.ndcX, anchor.ndcY);
+    expect(radiusNdc).toBeGreaterThan(0.45);
+    expect(radiusNdc).toBeLessThan(0.8);
+  });
+
+  test("a label whose centre ray already hits the part keeps the centre", () => {
+    const { ring, camera } = sceneWithTorus();
+    const anchor = LessonParts.surfaceAnchorNdc(ring, camera, 0.6, 0, 0.9);
+    expect(anchor.hit).toBe(true);
+    expect(anchor.ndcX).toBe(0.6);
+    expect(anchor.ndcY).toBe(0);
+  });
+
+  test("a part that cannot be hit near the centre reports no hit and keeps the centre", () => {
+    const { ring, camera } = sceneWithTorus();
+    const anchor = LessonParts.surfaceAnchorNdc(ring, camera, 0.95, 0.95, 0.05);
+    expect(anchor.hit).toBe(false);
+    expect(anchor.ndcX).toBe(0.95);
+  });
+});
