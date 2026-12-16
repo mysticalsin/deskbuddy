@@ -1619,6 +1619,12 @@
     var boxes = new Map();
     parts.forEach(function (part) { part.updateMatrixWorld(true); boxes.set(part, closedBoxOf(part)); });
     var escaping = [];
+    // Casing segments laid end to end (a recipe's nacelle or core) are one housing: a part may sit across their joints.
+    var segmentBoxes = {};
+    parts.forEach(function (part) {
+      var group = part.userData.segmentGroup;
+      if (group) { segmentBoxes[group] = (segmentBoxes[group] || new THREE.Box3()).union(boxes.get(part)); }
+    });
     parts.forEach(function (part) {
       if (LEAVES_HOUSING_BY_DESIGN[part.userData.kind] || String(part.userData.kind).indexOf("primitive:") === 0 && part.userData.seeThrough) { return; }
       var partBox = boxes.get(part);
@@ -1626,7 +1632,7 @@
       var middle = partBox.getCenter(new THREE.Vector3());
       var escapes = parts.some(function (housing) {
         if (housing === part || !housing.userData.enclosure) { return false; }
-        var housingBox = boxes.get(housing);
+        var housingBox = housing.userData.segmentGroup ? segmentBoxes[housing.userData.segmentGroup] : boxes.get(housing);
         if (housingBox.isEmpty()) { return false; }
         if (part.userData.attachedTo !== housing && !housingBox.containsPoint(middle)) { return false; }
         var housingSize = housingBox.getSize(new THREE.Vector3()), partSize = partBox.getSize(new THREE.Vector3());
@@ -2210,14 +2216,14 @@
 
   define("bladeRing", {
     axis: "z", defaultMotion: "spin", anchors: ["hub", "blade", "tip"],
-    params: { blades: integer(12, 2, 40), radius: number(1.2, 0.4, 3), twist: number(0.6, 0, 1.2), hub: number(0.22, 0.1, 0.5), nose: flag(false), shroud: flag(false) },
+    params: { blades: integer(12, 2, 40), radius: number(1.2, 0.4, 3), twist: number(0.6, 0, 1.2), hub: number(0.22, 0.1, 0.5), nose: flag(false), shroud: flag(false), tone: choice("shell", ["shell", "body", "metal", "dark"]), hubTone: choice("dark", ["shell", "body", "metal", "dark"]) },
     build: function (c, p) {
       var rotor = c.spinner(1);
       var hubRadius = p.radius * p.hub, span = p.radius - hubRadius * 0.9;
       // Real airfoil blades (twisted, tapered, pitched), as many as the count asks for, merged into one mesh.
       var chord = Math.min(span * 0.45, TAU * (hubRadius + span * 0.5) / p.blades * 1.1);
       var hubLength = Math.max(chord * 1.1, p.radius * 0.2);
-      rotor.add(cylinderMesh(hubRadius, hubRadius, hubLength, c.m("dark"), 32));
+      rotor.add(cylinderMesh(hubRadius, hubRadius, hubLength, c.m(p.hubTone), 32));
       if (p.nose) {
         // On axis x the air flows toward +x, so the spinner points upstream (-x); on the other axes it points along +y.
         var noseLength = Math.max(hubRadius * 1.6, p.radius * 0.5), noseSide = p.axis === "x" ? -1 : 1, ogive = [];
@@ -2227,7 +2233,7 @@
       var bladeGeometry = airfoilBladeGeometry(hubRadius * 0.9, p.radius, chord, chord * 0.13, 24, p.twist * 50);
       var placements = [];
       for (var index = 0; index < p.blades; index += 1) { placements.push(new THREE.Matrix4().makeRotationY(index / p.blades * TAU)); }
-      rotor.add(mergeCopies(bladeGeometry, placements, c.main("shell")));
+      rotor.add(mergeCopies(bladeGeometry, placements, c.main(p.tone)));
       if (p.shroud) { c.body.add(c.openShell(ringProfile(p.radius * 1.05, p.radius * 1.12, Math.max(chord * 0.6, p.radius * 0.14)), c.m("body"), 56)); }
       c.anchor("hub", 0, 0, 0, rotor); c.anchor("blade", hubRadius + span * 0.5, 0, 0, rotor); c.anchor("tip", p.radius, 0, 0, rotor);
     }
@@ -2260,7 +2266,7 @@
     build: function (c, p) {
       var L = p.length, r = p.radius;
       var rotor = c.spinner(1);
-      rotor.add(latheMesh([[0, -L / 2], [r * 0.85, -L / 2], [r, -L / 2 + r * 0.15], [r, L / 2 - r * 0.15], [r * 0.85, L / 2], [0, L / 2]], c.main("metal"), 28));
+      rotor.add(latheMesh([[0, -L / 2], [r * 0.85, -L / 2], [r, -L / 2 + r * 0.15], [r, L / 2 - r * 0.15], [r * 0.85, L / 2], [0, L / 2]], c.main("dark"), 28));
       for (var index = 0; index < p.collars; index += 1) {
         rotor.add(place(latheMesh(ringProfile(r * 0.9, r * 1.5, 0.06), c.m("dark"), 28), 0, -L / 2 + L * (index + 1) / (p.collars + 1), 0));
       }
@@ -3514,6 +3520,81 @@
     });
     api.fan = api.bladeRing;
     api.piston = api.pistonCylinder;
+
+    // ---- Recipes: a whole machine from one call, revealed a stage at a time ----------------------------------------
+    // A recipe is deterministic (the numbers are tuned once, here) so the model only chooses the order of the stages:
+    // `const e = turbofan({show: ["nacelle"]})` and then `reveal(e, "fan")` once per beat. The recipe object is a plain
+    // holder; reveal() returns the stage's main part, which is what label() and attach() take.
+    var RECIPES = {};
+    var segmentGroupCounter = 0;
+    // Tags casing segments of one recipe stage so the escape check treats them as a single housing.
+    function segments(parts) {
+      segmentGroupCounter += 1;
+      parts.forEach(function (part) { part.userData.segmentGroup = "segments" + segmentGroupCounter; });
+      return parts[0];
+    }
+    function defineRecipe(name, stageOrder, stageBuilders) { RECIPES[name] = { stageOrder: stageOrder, builders: stageBuilders }; }
+    function startRecipe(name, options) {
+      var definition = RECIPES[name], holder = new THREE.Group();
+      var origin = vectorOption(options && options.at, [0, 0, 0]);
+      holder.userData.recipe = { name: name, origin: origin, stages: {} };
+      var shown = options && Array.isArray(options.show) ? options.show : [];
+      shown.slice(0, definition.stageOrder.length).forEach(function (stageName) { revealStage(holder, stageName); });
+      return holder;
+    }
+    function revealStage(holder, stageName) {
+      var recipe = holder && holder.userData && holder.userData.recipe;
+      if (!recipe) { throw new Error("reveal needs a recipe such as turbofan(...)"); }
+      var definition = RECIPES[recipe.name];
+      if (!definition.builders[stageName]) { throw new Error(recipe.name + " has no stage \"" + stageName + "\"; stages: " + definition.stageOrder.join(", ")); }
+      if (!recipe.stages[stageName]) {
+        recipe.stages[stageName] = definition.builders[stageName](function (point) { return [point[0] + recipe.origin[0], point[1] + recipe.origin[1], point[2] + recipe.origin[2]]; });
+      }
+      return recipe.stages[stageName];
+    }
+    api.reveal = function (recipe, stageName) { return revealStage(recipe, String(stageName)); };
+
+    // A high-bypass turbofan seen from the upstream side: three casing segments, the fan, the bypass air, four
+    // compressor rows, the burners, two turbine rows, the core casing with its shaft, and the exhaust with its plume.
+    defineRecipe("turbofan", ["nacelle", "fan", "bypass", "compressor", "combustor", "turbine", "core", "exhaust"], {
+      nacelle: function (at) {
+        return segments([
+          api.cutawayShell({ axis: "x", length: 1.97, radius: 1.84, endRadius: 1.78, wall: 0.18, openDeg: 148, role: "shell", at: at([-1.97, 0, 0]) }),
+          api.cutawayShell({ axis: "x", length: 1.97, radius: 1.78, endRadius: 1.66, wall: 0.18, openDeg: 148, role: "body", at: at([0, 0, 0]) }),
+          api.cutawayShell({ axis: "x", length: 1.97, radius: 1.66, endRadius: 1.5, wall: 0.18, openDeg: 148, role: "body", at: at([1.97, 0, 0]) })
+        ]);
+      },
+      fan: function (at) { return api.bladeRing({ axis: "x", blades: 18, radius: 1.56, hub: 0.28, nose: true, twist: 0.8, tone: "shell", at: at([-2.14, 0, 0]) }); },
+      bypass: function (at) { return api.airflow({ axis: "x", length: 7, radius: 1.56, hollow: 0.62, endRadius: 0.8, color: "cold", at: at([0, 0, 0]) }); },
+      compressor: function (at) {
+        var rows = [[-1.05, 24, 0.74, 0.35], [-0.7, 26, 0.71, 0.4], [-0.35, 30, 0.67, 0.5], [0, 34, 0.63, 0.59]], made = [];
+        rows.forEach(function (row) { made.push(api.bladeRing({ axis: "x", blades: row[1], radius: row[2], hub: row[3], twist: 0.5, tone: "body", at: at([row[0], 0, 0]) })); });
+        return made[1];
+      },
+      combustor: function (at) { return api.combustor({ axis: "x", radius: 0.64, length: 0.72, cans: 10, at: at([0.78, 0, 0]) }); },
+      turbine: function (at) {
+        var first = api.bladeRing({ axis: "x", blades: 26, radius: 0.6, hub: 0.45, twist: -0.5, tone: "metal", at: at([1.46, 0, 0]) });
+        api.bladeRing({ axis: "x", blades: 22, radius: 0.63, hub: 0.4, twist: -0.5, tone: "metal", at: at([1.84, 0, 0]) });
+        return first;
+      },
+      core: function (at) {
+        var spool = api.shaft({ axis: "x", length: 4.2, radius: 0.145, collars: 4, at: at([-0.1, 0, 0]) });
+        // Four tapering casing segments, light clay at the front running to graphite at the nozzle.
+        segments([[-1.05, 0.94, 0.9, "body"], [0.1, 0.9, 0.78, "body"], [1.25, 0.78, 0.64, "metal"], [2.4, 0.64, 0.5, "dark"]].map(function (segment) {
+          return api.cutawayShell({ axis: "x", length: 1.15, radius: segment[1], endRadius: segment[2], wall: 0.12, openDeg: 148, role: segment[3], at: at([segment[0], 0, 0]) });
+        }));
+        // Struts tie the core to the nacelle behind the opening.
+        [[0.9, 1.27, 0, 0.1, 0.66, 0.14], [0.9, -1.27, 0, 0.1, 0.66, 0.14], [0.9, 0, -1.27, 0.1, 0.14, 0.66]].forEach(function (strut) {
+          api.box(strut[3], strut[4], strut[5], { role: "body", at: at([strut[0], strut[1], strut[2]]) });
+        });
+        return spool;
+      },
+      exhaust: function (at) {
+        api.cone(0.28, 1.1, { role: "dark", rot: [0, 0, -Math.PI / 2], at: at([2.42, 0, 0]) });
+        return api.jetPlume({ axis: "x", length: 2.8, radius: 0.5, at: at([3.5, 0, 0]) });
+      }
+    });
+    api.turbofan = function (options) { return startRecipe("turbofan", options); };
 
 
     function updateFlows(nowMilliseconds) {

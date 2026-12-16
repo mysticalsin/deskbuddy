@@ -139,7 +139,15 @@ do {
 do {
     let prompt = LiveLessonAuthor.systemPrompt
     check(prompt.contains("say(\"") && prompt.contains("ONE JavaScript program"), "system prompt asks for one JavaScript program with say() beats")
-    check(prompt.count < 14_000, "system prompt stays well under about 4k tokens (\(prompt.count) characters)")
+    check(prompt.count <= 13_000, "system prompt is at most 13,000 characters (\(prompt.count))")
+    check(prompt.contains("reveal(") && prompt.contains("turbofan("), "system prompt documents recipes and reveal()")
+    check(!prompt.contains("how a jet engine works"), "the jet-engine example is gone from the system prompt (the recipe card replaces it)")
+    let jetCard = LiveLessonAuthor.recipeCard(forTopic: "How does a Jet Engine work?")
+    check(jetCard != nil && jetCard!.count < 500 && jetCard!.contains("turbofan("), "a jet engine topic gets the turbofan card, under 500 characters (\(jetCard?.count ?? 0))")
+    check(LiveLessonAuthor.recipeCard(forTopic: "turbofan") != nil, "turbofan is matched by keyword")
+    check(LiveLessonAuthor.recipeCard(forTopic: "how a car engine works") == nil, "a car engine gets no jet card")
+    check(LiveLessonAuthor.userPrompt(forTopic: "jet engine").contains("Recipe card:"), "the jet engine request carries its card")
+    check(!LiveLessonAuthor.userPrompt(forTopic: "how a kidney filters blood").contains("Recipe card:"), "a topic without a recipe carries no card")
     let helperNames = [
         "gear", "bladeRing", "turbineDisc", "shaft", "bearing", "spring", "pistonCylinder", "crank", "valve", "pipe", "coil",
         "compressor", "motor", "pump", "chainDrive", "beltDrive", "wheel", "battery", "capacitor", "wire", "chip", "led",

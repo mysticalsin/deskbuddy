@@ -1754,3 +1754,75 @@ describe("orthographic hero camera", () => {
     expect(new THREE.Vector3(...lying.userData.facing).dot(LessonParts.HERO_VIEW_DIRECTION)).toBeGreaterThan(0.44); // the best an axis-z opening can do
   });
 });
+
+// ---------------------------------------------------------------------------
+// Round 5 items 5 and 6: the turbofan recipe and reveal()
+// ---------------------------------------------------------------------------
+
+describe("turbofan recipe and reveal()", () => {
+  function makeApi() {
+    const scene = new THREE.Scene();
+    const world = LessonParts.createWorld(scene);
+    const labelled: string[] = [];
+    const built = scope.LessonApi.create({ scene, world, hooks: { say() {}, photo() {}, label(_object: any, text: string) { labelled.push(text); }, highlight() {}, view() {} } });
+    return { api: built.api, world, labelled };
+  }
+  const stageNames = ["nacelle", "fan", "bypass", "compressor", "combustor", "turbine", "core", "exhaust"];
+
+  test("turbofan({show}) builds only the shown stages; reveal adds one stage and returns its main part", () => {
+    const { api, world } = makeApi();
+    const engine = api.turbofan({ show: ["nacelle"] });
+    expect(engine.isObject3D).toBe(true);
+    const afterNacelle = world.parts.length;
+    expect(afterNacelle).toBe(3); // three casing segments
+    const fan = api.reveal(engine, "fan");
+    expect(fan.isObject3D).toBe(true);
+    expect(fan.userData.kind).toBe("bladeRing");
+    expect(world.parts.length).toBe(afterNacelle + 1);
+    expect(api.reveal(engine, "fan")).toBe(fan); // revealing twice does not build twice
+    expect(world.parts.length).toBe(afterNacelle + 1);
+  });
+
+  test("every stage can be revealed, each returns a label anchor, and the whole engine stays inside its budgets", () => {
+    const { api, world, labelled } = makeApi();
+    const engine = api.turbofan({});
+    expect(world.parts.length).toBe(0);
+    for (const stageName of stageNames) {
+      const main = api.reveal(engine, stageName);
+      expect(main && main.isObject3D, stageName).toBe(true);
+      api.label(main, stageName);
+    }
+    expect(labelled.length).toBe(stageNames.length);
+    expect(world.parts.length).toBeGreaterThanOrEqual(20);
+    expect(LessonParts.triangleCount(world.parts)).toBeLessThanOrEqual(80000);
+    world.checkHousings();
+    expect(LessonParts.floatingParts(world.parts).map((part: any) => part.userData.kind)).toEqual([]);
+    expect(LessonParts.escapingParts(world.parts).map((part: any) => part.userData.kind)).toEqual([]);
+  });
+
+  test("an unknown stage names the stages that exist", () => {
+    const { api } = makeApi();
+    const engine = api.turbofan({});
+    expect(() => api.reveal(engine, "wings")).toThrow(/nacelle/);
+    expect(() => api.reveal({}, "fan")).toThrow();
+  });
+
+  test("the shaft and the spinner read as graphite, the nacelle as light clay (contrast at least 5:1)", () => {
+    const { api, world } = makeApi();
+    const engine = api.turbofan({});
+    for (const stageName of stageNames) api.reveal(engine, stageName);
+    expect(LessonParts.contrastProbe(world.parts).ratio).toBeGreaterThanOrEqual(5);
+    const shaftPart = world.parts.find((part: any) => part.userData.kind === "shaft");
+    let shaftColor = 0;
+    shaftPart.traverse((node: any) => { if (node.isMesh && !shaftColor) shaftColor = node.material.color.getHex(); });
+    expect(shaftColor).toBe(0x4b4e54);
+  });
+
+  test("bladeRing takes a tone for its blades", () => {
+    const light = LessonParts.build("bladeRing", {}, null);
+    const dark = LessonParts.build("bladeRing", { tone: "dark" }, null);
+    function bladeColor(part: any) { let best = 0, found = 0; part.traverse((node: any) => { if (node.isMesh) { const count = node.geometry.attributes.position.count; if (count > best) { best = count; found = node.material.color.getHex(); } } }); return found; }
+    expect(bladeColor(dark)).toBe(0x4b4e54);
+    expect(bladeColor(light)).not.toBe(0x4b4e54);
+  });
+});
