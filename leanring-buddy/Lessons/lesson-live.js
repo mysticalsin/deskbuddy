@@ -4141,7 +4141,7 @@
           var nearestGroove = Math.min.apply(null, grooveAngles.map(function (angle) { var delta = Math.abs(((angleDegrees - angle + 540) % 360) - 180); return delta; }));
           var thickness = 0.012 + 0.045 * Math.max(0, 1 - nearestGroove / 28);
           var jitterSize = 0.8 + 0.6 * hashUnit(lobuleIndex, 7, 11);
-          lobule(hit.clone().addScaledVector(outward, thickness * 0.3), outward, (0.035 + thickness * 0.75) * jitterSize, lobuleIndex + 3);
+          lobule(hit.clone().addScaledVector(outward, thickness * 0.3), outward, (0.03 + thickness * 0.6) * jitterSize, lobuleIndex + 3);
           if (nearestGroove < 20) { lobule(hit.clone().addScaledVector(outward, thickness * 0.5), outward, 0.055 * jitterSize, lobuleIndex + 91); }
           if (nearestGroove < 10 && lobuleIndex % 3 === 0) { sectionContrast.push({ at: hit.clone().addScaledVector(outward, 0.04), outward: outward, index: lobuleIndex }); }
         }
@@ -4149,9 +4149,9 @@
       if (fatBlobs.length > 150) { fatBlobs.length = 150; }
       function fatColorizer(x, y, z) {
         var yellowness = 0.5 + 0.5 * fractalNoise3(x * 9 + 2, y * 9, z * 9, 2);
-        return [1.0 + 0.03 * yellowness, 0.9 + 0.12 * (1 - yellowness), 0.62 + 0.3 * (1 - yellowness)];
+        return [0.98 + 0.06 * yellowness, 0.8 + 0.28 * (1 - yellowness), 0.5 + 0.5 * (1 - yellowness)]; // cream to deep yellow
       }
-      var fatOptions = { blend: 0.09, noise: { amp: 0.022, freq: 10, octaves: 2 }, colorizer: fatColorizer };
+      var fatOptions = { blend: 0.1, noise: { amp: 0.014, freq: 8, octaves: 2 }, colorizer: fatColorizer };
       if (view === "section") { fatOptions.cutAtZ = SECTION_Z; }
       c.body.add(sculptShape(fatBlobs, fatOptions, "fat"));
       // Coronary vessels cut across, lying in the fat on the section: a pale wall ring around a dark red (or blue) lumen.
