@@ -408,6 +408,7 @@
       shader.uniforms.uMicroFrequency = { value: patch.micro };
       shader.uniforms.uMicroStrength = { value: patch.strength * 0.003 };
       shader.uniforms.uFibre = { value: patch.fibre || 0 };
+      shader.uniforms.uCutStyle = { value: material.userData.cutStyle === "sponge" ? 2 : 1 };
       shader.uniforms.uCutPlaneZ = { value: typeof material.userData.cutPlaneZ === "number" ? material.userData.cutPlaneZ : 1e9 };
       // The heart's own contraction (atria, ventricles), 0 for everything else: with 0 the displacement below is the identity.
       shader.uniforms.uHeartContraction = material.userData.heartContraction || { value: new THREE.Vector2(0, 0) };
@@ -419,7 +420,7 @@
       shader.fragmentShader = shader.fragmentShader
         .replace("#include <common>", [
           "#include <common>",
-          "varying vec3 vObjectPosition; varying vec3 vObjectAxisX; varying vec3 vObjectAxisY; varying vec3 vObjectAxisZ; uniform float uMicroFrequency; uniform float uMicroStrength; uniform float uFibre; uniform float uCutPlaneZ; uniform vec3 uTerminatorColor; uniform float uTerminatorStrength;",
+          "varying vec3 vObjectPosition; varying vec3 vObjectAxisX; varying vec3 vObjectAxisY; varying vec3 vObjectAxisZ; uniform float uMicroFrequency; uniform float uMicroStrength; uniform float uFibre; uniform float uCutPlaneZ; uniform float uCutStyle; uniform vec3 uTerminatorColor; uniform float uTerminatorStrength;",
           "float hashThree(vec3 p) { p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }",
           "float valueNoiseThree(vec3 p) {",
           "  vec3 cell = floor(p), local = fract(p); local = local * local * (3.0 - 2.0 * local);",
@@ -437,7 +438,11 @@
           "  float fibreCoordinate = vObjectPosition.x * 0.62 - vObjectPosition.y * 0.78;",
           "  float stripes = 0.5 + 0.5 * sin(fibreCoordinate * 150.0 + 4.0 * valueNoiseThree(vec3(vObjectPosition.xy * 9.0, 1.7)));",
           "  float grain = valueNoiseThree(vec3(vObjectPosition.xy * 60.0, 3.1));",
-          "  diffuseColor.rgb *= mix(1.0, 0.78 + 0.3 * stripes + 0.12 * grain, onCut);",
+          "  // sponge (lung parenchyma): a pale pink cut face pitted with small airspaces of varied size, instead of muscle stripes",
+          "  float airspaceCells = valueNoiseThree(vec3(vObjectPosition.xy * 34.0, 5.3)) * 0.65 + valueNoiseThree(vec3(vObjectPosition.xy * 75.0, 9.1)) * 0.35;",
+          "  float airspace = smoothstep(0.58, 0.66, airspaceCells);",
+          "  vec3 spongeColor = vec3(0.8, 0.46, 0.44) * (1.0 - 0.34 * airspace) * (0.9 + 0.2 * grain);",
+          "  diffuseColor.rgb = mix(diffuseColor.rgb, mix(diffuseColor.rgb * (0.78 + 0.3 * stripes + 0.12 * grain), spongeColor, step(1.5, uCutStyle)), onCut);",
           "}"
         ].join("\n"))
         .replace("#include <normal_fragment_maps>", [
@@ -464,7 +469,7 @@
           "#include <opaque_fragment>"
         ].join("\n"));
     };
-    material.customProgramCacheKey = function () { return "tissue-patch-v5"; };
+    material.customProgramCacheKey = function () { return "tissue-patch-v6"; };
   }
 
   function makeMaterial(role) {
@@ -1405,13 +1410,15 @@
   }
 
   // A tube whose radius changes along the path: radii is [r0, r1, ...] spread evenly along it.
-  function sweepShape(rawPath, rawRadii, role) {
+  function sweepShape(rawPath, rawRadii, role, segmentsAround) {
     var vectors = vectorsFrom((Array.isArray(rawPath) ? rawPath : []).map(cleanPoint).filter(Boolean).slice(0, 16));
     var radii = (Array.isArray(rawRadii) ? rawRadii : [0.1]).filter(function (value) { return typeof value === "number" && isFinite(value); }).slice(0, 16).map(function (value) { return clampNumber(Math.abs(value), 0.005, 4); });
     if (!radii.length) { radii = [0.1]; }
     var curve = new THREE.CatmullRomCurve3(vectors, false, "catmullrom", 0.5);
-    var rings = Math.min(120, Math.max(10, Math.ceil(curve.getLength() * 14)));
-    var around = 20;
+    var thin = typeof segmentsAround === "number" && segmentsAround < 20;
+    var rings = Math.min(120, Math.max(thin ? 6 : 10, Math.ceil(curve.getLength() * (thin ? 8 : 14))));
+    // segmentsAround: fewer sides for thin companion tubes that are never seen close up (default 20).
+    var around = typeof segmentsAround === "number" && segmentsAround >= 6 && segmentsAround <= 20 ? Math.floor(segmentsAround) : 20;
     var positions = [], indices = [];
     var tangent = new THREE.Vector3(), normal = new THREE.Vector3(), binormal = new THREE.Vector3(), reference = new THREE.Vector3(0, 1, 0);
     curve.getTangentAt(0, tangent).normalize();
@@ -4408,7 +4415,7 @@
 
   global.LessonParts = {
     kinds: kinds, roles: ROLE_NAMES, build: build, clampParams: clampParams, describe: describe, isPaletteMaterial: isPaletteMaterial,
-    heartBodyBlobs: heartBodyBlobs, heartOpenings: heartOpenings, primitive: primitive, sculpt: sculptShape, sculptField: function (raw, options) { return prepareSculpt(raw, options, "draft").field; }, sculptGeometry: sculptGeometry, sculptBuildSlices: sculptBuildSlices, pendingSculptRefinements: pendingSculptRefinements, runSculptRefinements: runSculptRefinements, finishSculptRefinements: finishSculptRefinements, sculptLog: sculptLog, lathe: latheShape, extrude: extrudeShape, tube: tubeShape, sweep: sweepShape, surface: surfaceShape, subtract: subtract,
+    fractalNoise: fractalNoise3, heartBodyBlobs: heartBodyBlobs, heartOpenings: heartOpenings, primitive: primitive, sculpt: sculptShape, sculptField: function (raw, options) { return prepareSculpt(raw, options, "draft").field; }, sculptGeometry: sculptGeometry, sculptBuildSlices: sculptBuildSlices, pendingSculptRefinements: pendingSculptRefinements, runSculptRefinements: runSculptRefinements, finishSculptRefinements: finishSculptRefinements, sculptLog: sculptLog, lathe: latheShape, extrude: extrudeShape, tube: tubeShape, sweep: sweepShape, surface: surfaceShape, subtract: subtract,
     cutaway: cutaway, applyGhost: applyGhost, clearGhost: clearGhost, applyMotion: applyMotion, createFlow: createFlow, flowMedia: FLOW_MEDIA, createWorld: createWorld,
     ownMeshes: ownMeshes, owningPart: outermostPartOf, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR,
     fitCamera: fitCamera, fitOrthographic: fitOrthographic, HERO_VIEW_DIRECTION: HERO_VIEW_DIRECTION, ORTHOGRAPHIC_FRUSTUM_HEIGHT: ORTHOGRAPHIC_FRUSTUM_HEIGHT, projectedBounds: projectedBounds, floatingParts: floatingParts, attach: attach, partBounds: partBounds, triangleCount: triangleCount,
@@ -4755,7 +4762,19 @@
           if (lobes === 3) { shapes.push({ shape: "box", at: [centreX, -0.72, 0.55], size: [2.8, 0.07, 1.6], rot: [0, 0, side * -0.2], op: "subtract", blend: 0.06 }); }
           else { shapes.push({ shape: "sphere", at: [centreX - 0.95, -0.55, 0.25], radius: 0.55, op: "subtract", blend: 0.2 }); }
           shapes.push({ shape: "sphere", at: [side * 0.98, 0.62, 0.05], radius: 0.3, op: "subtract", blend: 0.15 });
-          return api.sculpt(shapes, { blend: 0.2, role: "organic", slice: 0.5, noise: { amp: 0.02, freq: 2.6, octaves: 3 } });
+          // Lung colour: pleural pink (the organic preset is a muscle red, so it is lifted), mottled dusky grey-blue where carbon and
+          // blood show through, with darker polygonal lines where the lobules meet (the interlobular septa).
+          function lungColorizer(x, y, z) {
+            var mottle = Parts.fractalNoise(x * 2.3 + side * 5, y * 2.3, z * 2.3, 3);
+            var lobules = Math.abs(Parts.fractalNoise(x * 6.5 + 11, y * 6.5, z * 6.5 + side * 3, 2));
+            var septum = 1 - 0.2 * (1 - Math.min(1, lobules / 0.06));
+            var dusk = Math.max(0, mottle - 0.1) * 0.5;
+            return [(1.1 - dusk * 0.2) * septum, (1.5 - dusk * 0.4) * septum, (1.62 - dusk * 0.1) * septum];
+          }
+          // cutAtZ (not slice): both lungs, the diaphragm and the bronchi share one cut plane, z = 0, so the tree lies in the cut face.
+          var lungMesh = api.sculpt(shapes, { blend: 0.2, role: "organic", cutAtZ: 0, noise: { amp: 0.02, freq: 2.6, octaves: 3 }, colorizer: lungColorizer });
+          lungMesh.traverse(function (node) { if (node.isMesh && node.userData.isSculptSurface) { node.material.userData.cutPlaneZ = 0; node.material.userData.cutStyle = "sponge"; } });
+          return lungMesh;
         }
         var rightLung = lung(1, 3), leftLung = lung(-1, 2);
         // Breathing: both lungs swell and relax together on one slow beat.
@@ -4802,6 +4821,24 @@
             growChildren(3, lobarIndex, side, 0.5, 0.05, 0.034);
           });
         });
+        // The pulmonary artery (dusky blue, carrying blood that needs oxygen) and vein (red) run beside every bronchus of the first
+        // three generations, thinner than it, on opposite sides: the bronchus, artery and vein travel together in the lung.
+        var companionVessels = [];
+        tree.forEach(function (branch) {
+          if (branch.generation > 3) { return; }
+          var directionX = branch.end.x - branch.start.x, directionY = branch.end.y - branch.start.y, length = Math.hypot(directionX, directionY) || 1;
+          var normalX = -directionY / length, normalY = directionX / length, gap = branch.startRadius + 0.045;
+          [["vein", 1], ["artery", -1]].forEach(function (entry) {
+            var role = entry[0], side = entry[1], radius = Math.max(0.018, branch.startRadius * 0.5), endRadius = Math.max(0.012, branch.endRadius * 0.5);
+            function offsetPoint(point, along) { return [point.x + normalX * gap * side + directionX / length * along, point.y + normalY * gap * side + directionY / length * along, 0.06]; }
+            var middle = { x: (branch.start.x + branch.end.x) / 2, y: (branch.start.y + branch.end.y) / 2 };
+            var vesselPart = Parts.sweep([at(offsetPoint(branch.start, 0)), at(offsetPoint(middle, 0)), at(offsetPoint(branch.end, -0.03))], [radius, (radius + endRadius) / 2, endRadius], role, 8);
+            // Real vessels are a dull dusky colour, not the saturated preset: pull each toward a pale tissue tone.
+            vesselPart.traverse(function (node) { if (node.isMesh && node.material.color) { node.material.color.lerp(new THREE.Color(0xd8c0b4), 0.22); } });
+            treeRoot.add(vesselPart); companionVessels.push(vesselPart);
+          });
+        });
+        treeRoot.userData.companionVessels = companionVessels;
         treeRoot.userData.bronchialTree = tree;
         return addPart(treeRoot, {});
       },
@@ -4811,17 +4848,23 @@
         var dome = api.sculpt([
           { shape: "ellipsoid", at: at([0, -2.75, 0]), radii: [2.7, 1.0, 1.1], wall: 0.14, name: "muscle" },
           { shape: "box", at: at([0, -4.0, 0]), size: [8, 2.4, 4], op: "subtract" }
-        ], { blend: 0.05, role: "muscle", slice: 0.5, noise: { amp: 0.015, freq: 2, octaves: 2 } });
+        ], { blend: 0.05, role: "muscle", cutAtZ: 0, detail: 1.5, noise: { amp: 0.012, freq: 2, octaves: 2 }, colorizer: function (x, y, z) {
+          // The central tendon: a pale fibrous patch at the crown of the dome, with muscle around it.
+          var fromCrown = Math.hypot(x / 1.1, (z + 0.05) / 0.7);
+          var tendon = 1 - Math.min(1, Math.max(0, (fromCrown - 0.55) / 0.35));
+          return [1 + 0.5 * tendon, 1 + 0.95 * tendon, 1 + 0.75 * tendon];
+        } });
+        dome.traverse(function (node) { if (node.isMesh && node.userData.isSculptSurface) { node.material.userData.cutPlaneZ = 0; } });
         api.animate(dome, "oscillate", { speed: 0.5 });
         return dome;
       },
       alveoli: function (at) {
         // An inset below the right lung: a terminal bronchiole ending in seven sacs, wrapped in red and blue capillaries.
-        var origin = [3.4, -0.2, 0.4], sacRadius = 0.17, sacs = [];
+        var origin = [4.1, -0.2, 0.4], sacRadius = 0.17, sacs = [];
         var stalk = api.pipe({ path: [at([origin[0], origin[1] + 0.7, origin[2]]), at([origin[0], origin[1] + 0.2, origin[2]])], radius: 0.05, flanges: false, role: "body" });
         for (var sacIndex = 0; sacIndex < 7; sacIndex += 1) {
           var angle = sacIndex / 7 * Math.PI * 2, ring = sacIndex === 0 ? 0 : 0.3;
-          sacs.push(api.sphere(sacRadius, { role: "accent", at: at([origin[0] + Math.cos(angle) * ring, origin[1] + Math.sin(angle) * ring * 0.9, origin[2] + (sacIndex % 2) * 0.08]) }));
+          sacs.push(api.sphere(sacRadius, { role: "organic", at: at([origin[0] + Math.cos(angle) * ring, origin[1] + Math.sin(angle) * ring * 0.9, origin[2] + (sacIndex % 2) * 0.08]) }));
         }
         api.tube([at([origin[0] - 0.55, origin[1] - 0.2, origin[2]]), at([origin[0] - 0.2, origin[1] + 0.05, origin[2] + 0.2]), at([origin[0] + 0.25, origin[1] - 0.05, origin[2] + 0.2]), at([origin[0] + 0.55, origin[1] - 0.25, origin[2]])], 0.03, { role: "artery" });
         api.tube([at([origin[0] - 0.55, origin[1] + 0.25, origin[2]]), at([origin[0] - 0.2, origin[1] - 0.2, origin[2] + 0.2]), at([origin[0] + 0.25, origin[1] + 0.15, origin[2] + 0.2]), at([origin[0] + 0.55, origin[1] + 0.3, origin[2]])], 0.03, { role: "vein" });

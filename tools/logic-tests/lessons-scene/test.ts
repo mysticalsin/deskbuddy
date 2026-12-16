@@ -2723,3 +2723,40 @@ describe("R8 heart pass 10 to 12: tissue vessels, continuous fat, one coronal se
     expect(fatMeshes.length).toBeLessThanOrEqual(2);
   });
 });
+
+describe("R8 lungs passes 1 to 4: pleural pink, sponge cut face, companion vessels", () => {
+  function buildLungs() {
+    const scene = new THREE.Scene();
+    const world = LessonParts.createWorld(scene);
+    const built = scope.LessonApi.create({ scene, world, hooks: { say() {}, photo() {}, label() {}, highlight() {}, view() {} } });
+    const lungs = built.api.lungs({});
+    ["trachea", "lungs", "bronchi", "diaphragm", "alveoli"].forEach((stage) => built.api.reveal(lungs, stage));
+    LessonParts.finishSculptRefinements();
+    return scene;
+  }
+  test("the lung surface is painted pink (green and blue lifted above the muscle red preset), not muscle red", () => {
+    const lungs = buildLungs();
+    let sampled = 0; const mean = [0, 0, 0];
+    lungs.traverse((node: any) => {
+      if (!node.isMesh || !node.userData.isSculptSurface || node.material.userData.cutStyle !== "sponge") return;
+      const colours = node.geometry.attributes.color;
+      for (let index = 0; index < colours.count; index += 1) { mean[0] += colours.getX(index); mean[1] += colours.getY(index); mean[2] += colours.getZ(index); sampled += 1; }
+    });
+    expect(sampled).toBeGreaterThan(1000);
+    expect(mean[1] / sampled).toBeGreaterThan(1.1);
+    expect(mean[2] / sampled).toBeGreaterThan(1.1);
+  });
+  test("both lungs use the sponge cut style at the shared cut plane z = 0", () => {
+    const lungs = buildLungs();
+    const lungMeshes: any[] = [];
+    lungs.traverse((node: any) => { if (node.isMesh && node.userData.isSculptSurface && node.material.userData.cutStyle === "sponge") lungMeshes.push(node); });
+    expect(lungMeshes.length).toBe(2);
+    lungMeshes.forEach((node) => expect(node.material.userData.cutPlaneZ).toBe(0));
+  });
+  test("a pulmonary artery and vein run beside the bronchi of the first three generations", () => {
+    const lungs = buildLungs();
+    let companions = 0;
+    lungs.traverse((node: any) => { if (node.userData?.companionVessels) companions = node.userData.companionVessels.length; });
+    expect(companions).toBe(2 * 17);
+  });
+});
