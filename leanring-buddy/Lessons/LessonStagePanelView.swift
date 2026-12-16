@@ -7,8 +7,10 @@
 //  `lesson-hologram.js`). This view adds exactly two things on top of it:
 //    - the step's photo, when the lesson has one: borderless, no caption, a
 //      soft shadow, in the lower-right corner;
-//    - a close "x" and a drag handle that fade in at the top-right corner only
-//      while the pointer is over the lesson.
+//    - a pill-shaped grab bar centred on the top edge and a close "x" in the
+//      top-right corner, both fading in only while the pointer is over the lesson.
+//      The bar moves the whole panel (so does a plain drag on the empty space
+//      around the object); it shows an open hand, and a closed one while dragging.
 //  The page fades in over 250 ms when it is ready (a plain cross-fade, with no
 //  scale, under Reduce Motion).
 //
@@ -57,8 +59,6 @@ struct LessonStagePanelView: View {
                 }
 
                 LessonHoverControlsView(isVisible: pointerHover.isPointerOverLesson, pointerHover: pointerHover, onClose: onClose)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                    .padding(10)
             }
             .animation(.easeInOut(duration: Self.photoFadeDuration), value: narrator.stepImage.map(ObjectIdentifier.init))
         }
@@ -97,7 +97,7 @@ private struct LessonFloatingPhotoView: View {
 
 // MARK: - Hover controls
 
-/// Close and drag handle, in the top-right corner. Invisible (and click-through)
+/// The grab bar (centred on the top edge) and the close button (top-right corner). Invisible (and click-through)
 /// until the pointer is over the lesson, so the object is all that shows.
 private struct LessonHoverControlsView: View {
     let isVisible: Bool
@@ -105,14 +105,18 @@ private struct LessonHoverControlsView: View {
     let onClose: () -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
-            LessonDragHandleView(pointerHover: pointerHover)
+        ZStack(alignment: .top) {
+            LessonGrabBarView(pointerHover: pointerHover)
+                .padding(.top, 8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
             Button(action: onClose) {
                 Image(systemName: "xmark")
             }
             .dsIconButtonStyle(size: 26, isDestructiveOnHover: true, tooltip: "Close", tooltipAlignment: .trailing)
             .accessibilityLabel("Close lesson")
+            .padding(10)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
         }
         .opacity(isVisible ? 1 : 0)
         .allowsHitTesting(isVisible)
@@ -120,44 +124,66 @@ private struct LessonHoverControlsView: View {
     }
 }
 
-/// A round handle that moves the whole panel when dragged. Brightens on hover
-/// and shows the pointer cursor, like the other controls.
-private struct LessonDragHandleView: View {
+/// A wide pill with a grip that moves the whole panel when dragged (the drag itself is started by the panel
+/// manager's mouse-down monitor, which finds the pill by its frame). Brightens on hover and shows an open hand.
+private struct LessonGrabBarView: View {
     let pointerHover: LessonPointerHoverModel
     @State private var isHovered = false
 
+    private static let barWidth: CGFloat = 76
+    private static let barHeight: CGFloat = 20
+
     var body: some View {
-        Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundColor(isHovered ? DS.Colors.textPrimary : DS.Colors.textSecondary)
-            .frame(width: 26, height: 26)
-            .background(Circle().fill(isHovered ? DS.Colors.surface4 : DS.Colors.surface3))
-            .overlay(Circle().stroke(DS.Colors.borderSubtle, lineWidth: 1))
-            // Marks where the handle is, so the panel manager's mouse-down
-            // monitor can start the window drag when it is pressed.
+        Capsule()
+            .fill(isHovered ? DS.Colors.surface4 : DS.Colors.surface3)
+            .overlay(Capsule().stroke(DS.Colors.borderSubtle, lineWidth: 1))
+            .overlay(
+                // Three short grip lines: reads as "hold and drag".
+                HStack(spacing: 4) {
+                    ForEach(0..<3, id: \.self) { _ in
+                        Capsule()
+                            .fill(isHovered ? DS.Colors.textPrimary : DS.Colors.textSecondary)
+                            .frame(width: 14, height: 3)
+                    }
+                }
+            )
+            .frame(width: Self.barWidth, height: Self.barHeight)
+            // Marks where the bar is, so the panel manager's mouse-down monitor can start the
+            // window drag when it is pressed, and gives it the open-hand cursor.
             .background(LessonMoveHandleFrameMarker(pointerHover: pointerHover))
-            .contentShape(Circle())
-            .pointerCursor()
+            .contentShape(Capsule())
             .onHover { isHovered = $0 }
             .animation(.easeOut(duration: DS.Animation.fast), value: isHovered)
-            .help("Move")
+            .help("Drag to move")
             .accessibilityLabel("Move lesson")
     }
 }
 
-/// An invisible AppKit view the size of the move handle. It does not take the
-/// press itself (`mouseDownCanMoveWindow` is ignored for this panel, and SwiftUI
-/// hit-tests on its own); it only gives the manager the handle's frame.
+/// An invisible AppKit view the size of the grab bar. It does not take the press itself (`mouseDownCanMoveWindow`
+/// is ignored for this panel, and SwiftUI hit-tests on its own); it gives the manager the bar's frame, and shows an
+/// open hand over it. A tracking area with `.activeAlways` is used for the cursor because SwiftUI's hover and
+/// ordinary cursor rects only work while the app is active, and this panel never activates it.
 private struct LessonMoveHandleFrameMarker: NSViewRepresentable {
     let pointerHover: LessonPointerHoverModel
 
     func makeNSView(context: Context) -> NSView {
-        let markerView = NSView()
+        let markerView = OpenHandCursorView()
         pointerHover.moveHandleView = markerView
         return markerView
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
         pointerHover.moveHandleView = nsView
+    }
+
+    private final class OpenHandCursorView: NSView {
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            trackingAreas.forEach(removeTrackingArea)
+            addTrackingArea(NSTrackingArea(rect: .zero, options: [.cursorUpdate, .mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil))
+        }
+
+        override func cursorUpdate(with event: NSEvent) { NSCursor.openHand.set() }
+        override func mouseEntered(with event: NSEvent) { NSCursor.openHand.set() }
     }
 }

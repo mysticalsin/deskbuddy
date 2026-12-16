@@ -76,6 +76,9 @@ enum LessonPageMessage: Equatable {
     case livePhoto(beatIndex: Int, query: String)
     /// Live lessons: the page scanned the last of the model's text; every beat it will ever make has been reported.
     case liveFinished
+    /// The pointer moved on to or off a solid part of the object. The panel manager caches it so a mouse-down can be
+    /// told apart (orbit the object, or move the panel) without asking the page and waiting for the answer.
+    case pointerOverObject(isOver: Bool)
 
     /// Parses the body of a `deskbuddyLesson` script message. Anything that
     /// is not one of the known shapes returns nil and is dropped.
@@ -103,6 +106,9 @@ enum LessonPageMessage: Equatable {
             return .livePhoto(beatIndex: beatIndex, query: query)
         case "liveFinished":
             return .liveFinished
+        case "pointerOverObject":
+            guard let isOver = (fields["isOver"] as? NSNumber)?.boolValue else { return nil }
+            return .pointerOverObject(isOver: isOver)
         default:
             return nil
         }

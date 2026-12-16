@@ -42,8 +42,8 @@ final class LessonStagePanel: NSPanel {
         lessonPanel.isReleasedWhenClosed = false
         lessonPanel.isExcludedFromWindowsMenu = true
         lessonPanel.isMovable = true
-        // Plain left-drag on the page orbits the model; moving the panel is
-        // Option + drag or the hover move handle, both started by the app with
+        // A left-drag on the object orbits it; a left-drag on the empty space around it,
+        // on the grab bar, or Option + drag anywhere moves the panel, all started by the app with
         // `performDrag` (see `LessonStagePanelManager.installMouseDownMonitor`).
         lessonPanel.isMovableByWindowBackground = false
         lessonPanel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
@@ -57,18 +57,20 @@ final class LessonStagePanel: NSPanel {
 /// in tools/logic-tests/lessons-panel; the panel manager feeds it from its pointer poll.
 nonisolated enum LessonPanelHitTesting {
     /// The new value for `ignoresMouseEvents`. The pointer is "over" the object when the page says a part is
-    /// under it; the close and move controls count as interactive too. While a mouse button is held the state
+    /// under it, and the empty space just around it is the grab area for moving the panel; the grab bar and the
+    /// close button count as interactive too. Beyond that the panel stays click-through. While a mouse button is held the state
     /// is frozen, so an orbit drag that leaves the object is not cut off, and a drag that starts outside is not
     /// grabbed half way. Outside the panel nothing reaches it, so the state is left alone.
     static func shouldIgnoreMouseEvents(
         isPointerInsidePanel: Bool,
         isPointerOverObject: Bool,
+        isPointerNearObject: Bool,
         isPointerOverControls: Bool,
         isMouseButtonHeld: Bool,
         isCurrentlyIgnoring: Bool
     ) -> Bool {
         guard isPointerInsidePanel, !isMouseButtonHeld else { return isCurrentlyIgnoring }
-        return !(isPointerOverObject || isPointerOverControls)
+        return !(isPointerOverObject || isPointerNearObject || isPointerOverControls)
     }
 
     /// View point (AppKit, origin bottom-left unless the view is flipped) to page CSS pixels (origin top-left).
@@ -76,9 +78,11 @@ nonisolated enum LessonPanelHitTesting {
         CGPoint(x: viewPoint.x, y: isViewFlipped ? viewPoint.y : viewHeight - viewPoint.y)
     }
 
-    /// The hover controls (move handle, then the close button) sit in the top-right corner: from the handle's
-    /// left edge to the panel's right edge, over the handle's height.
-    static func controlsRegion(moveHandleFrame: CGRect, panelWidth: CGFloat) -> CGRect {
-        CGRect(x: moveHandleFrame.minX, y: moveHandleFrame.minY, width: max(0, panelWidth - moveHandleFrame.minX), height: moveHandleFrame.height)
+    /// The hover controls: the grab bar (centred on the top edge) and the close button in the top-right corner
+    /// (a 26 pt button with 10 pt padding, so 56 x 46 pt of corner is generous). Window coordinates, origin bottom-left.
+    static func controlsRegions(moveHandleFrame: CGRect, panelSize: CGSize) -> [CGRect] {
+        let closeCornerSize = CGSize(width: 56, height: 46)
+        let closeCorner = CGRect(x: panelSize.width - closeCornerSize.width, y: panelSize.height - closeCornerSize.height, width: closeCornerSize.width, height: closeCornerSize.height)
+        return [moveHandleFrame, closeCorner]
     }
 }

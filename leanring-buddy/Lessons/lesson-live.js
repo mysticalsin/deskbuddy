@@ -1532,6 +1532,18 @@
     return false;
   }
 
+  // Where a pointer is, for moving the panel: "object" over a solid part (the airflow, plume and flame volumes do not
+  // count: they are large and would make most of the panel the object), "near" inside the solids' projected bounds
+  // widened by marginNdc (the empty space around the object, which a drag moves the panel from), else "outside".
+  function pointerZoneAt(parts, camera, ndcX, ndcY, marginNdc) {
+    var solids = solidPartsOf(parts);
+    if (!solids.length) { return "outside"; }
+    if (objectAtPoint(solids, camera, ndcX, ndcY)) { return "object"; }
+    var bounds = projectedBounds(solids, camera);
+    var inside = ndcX >= bounds.minX - marginNdc && ndcX <= bounds.maxX + marginNdc && ndcY >= bounds.minY - marginNdc && ndcY <= bounds.maxY + marginNdc;
+    return inside ? "near" : "outside";
+  }
+
   // Parts whose bounding box is farther than `ratio` of the scene radius from every other part's box.
   function floatingParts(parts, ratio) {
     var entries = parts.map(function (part) { return { part: part, box: partBounds(part) }; }).filter(function (entry) { return !entry.box.isEmpty(); });
@@ -3398,7 +3410,7 @@
     cutaway: cutaway, applyGhost: applyGhost, clearGhost: clearGhost, applyMotion: applyMotion, createFlow: createFlow, flowMedia: FLOW_MEDIA, createWorld: createWorld,
     ownMeshes: ownMeshes, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR,
     fitCamera: fitCamera, fitOrthographic: fitOrthographic, HERO_VIEW_DIRECTION: HERO_VIEW_DIRECTION, ORTHOGRAPHIC_FRUSTUM_HEIGHT: ORTHOGRAPHIC_FRUSTUM_HEIGHT, projectedBounds: projectedBounds, floatingParts: floatingParts, attach: attach, partBounds: partBounds, triangleCount: triangleCount,
-    frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, fillFraction: fillFraction, solidFill: solidFill, solidPartsOf: solidPartsOf, flowSphereMarkers: flowSphereMarkers, contrastProbe: contrastProbe, darkPixelShare: darkPixelShare, labelDotOwnership: labelDotOwnership, escapingParts: escapingParts, inside: inside, snapshotMotion: snapshotMotion, changedParts: changedParts, motionParts: motionParts, glassEnclosures: glassEnclosures, edgeSourceGeometry: edgeSourceGeometry, openShell: openShell, airfoilBladeGeometry: airfoilBladeGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
+    frameStatistics: frameStatistics, objectAtPoint: objectAtPoint, pointerZoneAt: pointerZoneAt, fillFraction: fillFraction, solidFill: solidFill, solidPartsOf: solidPartsOf, flowSphereMarkers: flowSphereMarkers, contrastProbe: contrastProbe, darkPixelShare: darkPixelShare, labelDotOwnership: labelDotOwnership, escapingParts: escapingParts, inside: inside, snapshotMotion: snapshotMotion, changedParts: changedParts, motionParts: motionParts, glassEnclosures: glassEnclosures, edgeSourceGeometry: edgeSourceGeometry, openShell: openShell, airfoilBladeGeometry: airfoilBladeGeometry, cutawayLog: cutawayLog, flowSizeScaleForRadius: flowSizeScaleForRadius, clampPathToBounds: clampPathToBounds
   };
 })(typeof window !== "undefined" ? window : globalThis);
 
@@ -3755,6 +3767,30 @@
     try { window.webkit.messageHandlers.deskbuddyLesson.postMessage(message); } catch (ignored) { /* not inside the app */ }
   }
 
+  // Which zone a point of the page is in (CSS pixels, top-left origin). The margin is a tenth of the panel.
+  function pointerZoneOf(clientX, clientY) {
+    var width = canvas.clientWidth, height = canvas.clientHeight;
+    if (!width || !height) { return "outside"; }
+    return Parts.pointerZoneAt(world.parts, camera, (clientX / width) * 2 - 1, 1 - (clientY / height) * 2, 0.2);
+  }
+
+  // The app decides at mouse-down, before the page sees the press, whether a left-drag orbits the object or moves the
+  // panel, so it needs to know in advance whether the pointer is over the object: tell it whenever that changes. The
+  // cursor follows: a rotate cursor over the object, an open hand over the empty space that moves the panel.
+  var ROTATE_CURSOR = "url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='28' height='28' viewBox='0 0 28 28'><path d='M6 14a8 8 0 0 1 14-5.3M22 14a8 8 0 0 1-14 5.3' fill='none' stroke='white' stroke-width='4.2' stroke-linecap='round'/><path d='M6 14a8 8 0 0 1 14-5.3M22 14a8 8 0 0 1-14 5.3' fill='none' stroke='%232d3036' stroke-width='2' stroke-linecap='round'/><path d='M21.5 4.5v5.5h-5.5M6.5 23.5V18h5.5' fill='none' stroke='%232d3036' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/></svg>\") 14 14, move";
+  var lastPostedPointerOverObject = null;
+  function trackPointerZone(event) {
+    var zone = pointerZoneOf(event.clientX, event.clientY);
+    var isOverObject = zone === "object";
+    document.documentElement.style.cursor = isOverObject ? ROTATE_CURSOR : "grab";
+    if (isOverObject !== lastPostedPointerOverObject) {
+      lastPostedPointerOverObject = isOverObject;
+      postToApp({ type: "pointerOverObject", isOver: isOverObject });
+    }
+  }
+  window.addEventListener("pointermove", trackPointerZone, true);
+  window.addEventListener("pointerdown", trackPointerZone, true);
+
   // ---- Statements: run one, in order, each inside its own try/catch ----------------------
 
   var sandbox = null;
@@ -4050,11 +4086,9 @@
     },
     // The app asks this (CSS pixels, top-left origin) to decide whether the panel takes mouse events here or lets
     // them through to the app underneath: only the object itself is interactive.
-    isObjectAt: function (clientX, clientY) {
-      var width = canvas.clientWidth, height = canvas.clientHeight;
-      if (!width || !height) { return false; }
-      return Parts.objectAtPoint(world.parts, camera, (clientX / width) * 2 - 1, 1 - (clientY / height) * 2);
-    },
+    isObjectAt: function (clientX, clientY) { return pointerZoneOf(clientX, clientY) === "object"; },
+    // "object", "near" (the empty space around it: a drag there moves the panel) or "outside" (click-through).
+    pointerZone: function (clientX, clientY) { return pointerZoneOf(clientX, clientY); },
     partCount: function () { return world.parts.length; },
     labelCount: function () { return labels.length; },
     // For the harness: for every label showing now, whether the camera ray through its dot hits the part it names.

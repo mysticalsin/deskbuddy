@@ -12,20 +12,24 @@
 //
 //  It appears the instant a lesson opens, so the spoken intro can start at
 //  once; the page fades in when it reports ready. Default size is about 55% of
-//  the pointer's screen width, centred just under the notch. A close "x" and a
-//  drag handle fade in at the top-right corner only while the pointer is over
-//  the lesson.
+//  the pointer's screen width, centred just under the notch. A close "x" (top-right)
+//  and a pill-shaped grab bar (centred on the top edge) fade in only while the
+//  pointer is over the lesson.
 //
-//  Only the object is interactive: over the panel's transparent area the panel
-//  ignores mouse events (see `updateClickThrough`), so a scroll or click there
-//  reaches the app underneath.
+//  Only the object and the empty space just around it are interactive: farther
+//  out the panel ignores mouse events (see `updateClickThrough`), so a scroll
+//  or click there reaches the app underneath.
 //
-//  Moving it: left-drag orbits the object (the page), right-drag pans it inside
-//  the panel, and Option + left-drag anywhere on the object, or a drag on the
-//  hover move-handle, moves the whole panel (`LessonPointerGesture` maps the
-//  gestures; `performDrag(with:)` does the move). The moved position is kept
-//  for the rest of that lesson. The first click on the inactive panel reaches
-//  the page too (`LessonWebView.acceptsFirstMouse`).
+//  Moving it: a plain left-drag on the empty space around the object, a drag on
+//  the grab bar, or Option + left-drag anywhere moves the whole panel
+//  (`LessonPointerGesture` maps the gestures; `performDrag(with:)` does the
+//  move, then `LessonPanelPlacement` keeps at least 80 pt of it on a display).
+//  A left-drag on the object itself orbits it (the page), right-drag pans it
+//  inside the panel. The moved position, on any display, is kept for the rest
+//  of that lesson. The page tells the app whether the pointer is over the
+//  object (`pointerOverObject`), so a press is decided without asking the page.
+//  The first click on the inactive panel reaches the page too
+//  (`LessonWebView.acceptsFirstMouse`).
 //
 //  Live lessons (L2) open through `presentLive`: the same panel, with the
 //  page `lesson-live.html` and a `LiveLessonAuthor` stream feeding beats to
@@ -50,6 +54,8 @@ final class LessonStagePanelManager {
     private static let panelHeightToWidthRatio: CGFloat = 0.62
     private static let gapBelowTopInset: CGFloat = 10
     private static let pointerPollInterval: TimeInterval = 0.1
+    /// However far it is dragged, this much of the panel (each way) stays on a visible display.
+    private static let minimumVisiblePanelLength: CGFloat = 80
 
     /// Called whenever the panel goes away for any reason.
     var onDismissed: (() -> Void)?
@@ -63,6 +69,9 @@ final class LessonStagePanelManager {
     private let pointerHover = LessonPointerHoverModel()
     private var pointerPollTimer: Timer?
     private var isObjectHitTestInFlight = false
+    /// Whether a solid part was last reported under the pointer, by the page (`pointerOverObject`) or the poll. Unknown
+    /// (a page that never says) counts as over the object, so a drag never moves the panel by mistake.
+    private var isPointerOverObjectCached = true
     private var previouslyFrontmostApplication: NSRunningApplication?
     private var localEscapeKeyMonitor: Any?
     private var globalEscapeKeyMonitor: Any?
@@ -154,11 +163,16 @@ final class LessonStagePanelManager {
         narrator.onLessonFailed = { [weak self] in
             self?.dismiss()
         }
-        webViewController.onPageMessage = { [weak narrator] pageMessage in
+        webViewController.onPageMessage = { [weak self, weak narrator] pageMessage in
+            if case .pointerOverObject(let isOver) = pageMessage {
+                self?.isPointerOverObjectCached = isOver
+                return
+            }
             narrator?.handlePageMessage(pageMessage)
         }
 
         pointerHover.isPointerOverLesson = false
+        isPointerOverObjectCached = true
         let lessonStageView = LessonStagePanelView(
             narrator: narrator,
             pointerHover: pointerHover,
@@ -335,19 +349,21 @@ final class LessonStagePanelManager {
             isViewFlipped: webView.isFlipped
         )
         let moveHandleFrameInWindow = pointerHover.moveHandleView.map { $0.convert($0.bounds, to: nil) }
-        let isOverControls = moveHandleFrameInWindow.map {
-            LessonPanelHitTesting.controlsRegion(moveHandleFrame: $0, panelWidth: lessonPanel.frame.width).contains(pointerInWindow)
+        let isOverControls = moveHandleFrameInWindow.map { moveHandleFrame in
+            LessonPanelHitTesting.controlsRegions(moveHandleFrame: moveHandleFrame, panelSize: lessonPanel.frame.size).contains { $0.contains(pointerInWindow) }
         } ?? false
         isObjectHitTestInFlight = true
-        let hitTestScript = "window.__live && window.__live.isObjectAt ? window.__live.isObjectAt(\(pagePoint.x), \(pagePoint.y)) : true"
+        let hitTestScript = "window.__live && window.__live.pointerZone ? window.__live.pointerZone(\(pagePoint.x), \(pagePoint.y)) : (window.__live && window.__live.isObjectAt ? window.__live.isObjectAt(\(pagePoint.x), \(pagePoint.y)) : true)"
         webView.evaluateJavaScript(hitTestScript) { [weak self, weak lessonPanel] result, _ in
             MainActor.assumeIsolated {
                 self?.isObjectHitTestInFlight = false
                 guard let lessonPanel, self?.lessonPanel === lessonPanel else { return }
-                let isOverObject = (result as? Bool) ?? true
+                let pointerZone = LessonPointerZone(pageResult: result)
+                self?.isPointerOverObjectCached = pointerZone == .object
                 lessonPanel.ignoresMouseEvents = LessonPanelHitTesting.shouldIgnoreMouseEvents(
                     isPointerInsidePanel: lessonPanel.frame.contains(NSEvent.mouseLocation),
-                    isPointerOverObject: isOverObject,
+                    isPointerOverObject: pointerZone == .object,
+                    isPointerNearObject: pointerZone == .near,
                     isPointerOverControls: isOverControls,
                     isMouseButtonHeld: NSEvent.pressedMouseButtons != 0,
                     isCurrentlyIgnoring: lessonPanel.ignoresMouseEvents
@@ -364,12 +380,13 @@ final class LessonStagePanelManager {
 
     // MARK: - Moving the panel
 
-    /// Option + left-drag anywhere on the panel, or a left-drag on the hover
-    /// move handle, moves it. The monitor sees the
-    /// mouse-down before the web view does, asks `LessonPointerGesture` what the
-    /// gesture means and, for a move, hands the drag to AppKit (`performDrag`),
-    /// which keeps tracking until the button is released. Every other gesture
-    /// (orbit, pan, zoom) is left to the page.
+    /// A left-drag on the empty space around the object, on the grab bar, or
+    /// with Option anywhere moves the panel. The monitor sees the mouse-down
+    /// before the web view does, asks `LessonPointerGesture` what the gesture
+    /// means (using the cached "is the pointer over the object" answer) and, for
+    /// a move, hands the drag to AppKit (`performDrag`), which keeps tracking
+    /// until the button is released; the closed hand shows while it does. Every
+    /// other gesture (orbit, pan) is left to the page.
     private func installMouseDownMonitor() {
         removeMouseDownMonitor()
         localMouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
@@ -385,12 +402,28 @@ final class LessonStagePanelManager {
             let gestureAction = LessonPointerGesture.action(
                 forButton: .left,
                 optionKeyHeld: event.modifierFlags.contains(.option),
-                isOverMoveHandle: isOverMoveHandle
+                isOverMoveHandle: isOverMoveHandle,
+                isOverObject: self.isPointerOverObjectCached
             )
             guard LessonPointerGesture.shouldHandleNatively(gestureAction) else { return event }
+            NSCursor.closedHand.push()
             lessonPanel.performDrag(with: event)
+            NSCursor.pop()
+            self.keepPanelReachable(lessonPanel)
             return nil
         }
+    }
+
+    /// After a move: pulls the panel back if less than 80 pt of it is left on a display. Moving it to another
+    /// display, or half way between two, is fine.
+    private func keepPanelReachable(_ lessonPanel: LessonStagePanel) {
+        let reachableFrame = LessonPanelPlacement.clampedFrame(
+            lessonPanel.frame,
+            visibleScreenFrames: NSScreen.screens.map(\.visibleFrame),
+            minimumVisibleLength: Self.minimumVisiblePanelLength
+        )
+        guard reachableFrame != lessonPanel.frame else { return }
+        lessonPanel.setFrame(reachableFrame, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
     }
 
     private func removeMouseDownMonitor() {

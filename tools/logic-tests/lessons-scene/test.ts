@@ -1932,3 +1932,38 @@ describe("sculpt finish (round 5 item 7)", () => {
     expect(LessonParts.isPaletteMaterial(artery.userData.mesh.material)).toBe(true);
   });
 });
+
+describe("pointer zones for moving the panel", () => {
+  function sceneWithBoxAndAirflow() {
+    const scene = new THREE.Scene();
+    const world = LessonParts.createWorld(scene);
+    const built = scope.LessonApi.create({ scene, world, hooks: { say() {}, photo() {}, label() {}, highlight() {}, view() {} } });
+    built.api.box(1, 1, 1, { at: [0, 0, 0] });
+    built.api.airflow({ axis: "x", length: 14, radius: 3, at: [0, 0, 0] });
+    const camera = new THREE.OrthographicCamera(-3.2, 3.2, 3.2, -3.2, 0.1, 100);
+    camera.position.set(0, 0, 10); camera.lookAt(0, 0, 0); camera.updateMatrixWorld(true); camera.updateProjectionMatrix();
+    return { world, camera };
+  }
+
+  test("the airflow volume around a part is not 'the object': a point inside only the volume is not over it", () => {
+    const { world, camera } = sceneWithBoxAndAirflow();
+    expect(LessonParts.pointerZoneAt(world.parts, camera, 0, 0, 0.1)).toBe("object");
+    // 2.2 units above the box is inside the airflow (radius 3) but nowhere near the solid box
+    expect(LessonParts.pointerZoneAt(world.parts, camera, 0, 2.2 / 3.2, 0.1)).toBe("outside");
+  });
+
+  test("a point just beside the object, inside its inflated bounds, is the grab zone", () => {
+    const { world, camera } = sceneWithBoxAndAirflow();
+    // the box spans +-0.5 units (+-0.156 NDC); 0.2 NDC is just outside it, inside a 0.1 margin
+    expect(LessonParts.pointerZoneAt(world.parts, camera, 0.2, 0, 0.1)).toBe("near");
+    expect(LessonParts.pointerZoneAt(world.parts, camera, 0.6, 0, 0.1)).toBe("outside");
+  });
+
+  test("with no solid part, nothing is a zone", () => {
+    const scene = new THREE.Scene();
+    const world = LessonParts.createWorld(scene);
+    const camera = new THREE.OrthographicCamera(-3.2, 3.2, 3.2, -3.2, 0.1, 100);
+    camera.position.set(0, 0, 10); camera.updateMatrixWorld(true);
+    expect(LessonParts.pointerZoneAt(world.parts, camera, 0, 0, 0.1)).toBe("outside");
+  });
+});

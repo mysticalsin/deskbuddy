@@ -179,6 +179,10 @@ final class LessonNarrator: ObservableObject {
             guard isStreamingLesson, steps.indices.contains(beatIndex) else { return }
             applyImageTimeline(.queryAvailable(stepIndex: beatIndex, query: query))
 
+        case .pointerOverObject:
+            // Only the panel manager uses this (it is intercepted before it gets here).
+            break
+
         case .liveFinished:
             guard isStreamingLesson else { return }
             apply(narrationPlan.handle(.beatStreamEnded))

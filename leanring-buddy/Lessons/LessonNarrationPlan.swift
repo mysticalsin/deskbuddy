@@ -367,20 +367,23 @@ enum LessonLabelTiming {
 enum LessonPointerGesture {
     enum Button: Equatable { case left, right }
     enum Action: Equatable {
-        /// Left-drag: orbit the object inside the panel (the page's controls).
+        /// Left-drag on the object: orbit it inside the panel (the page's controls).
         case rotateObject
         /// Right-drag: pan the object inside the panel (the page's controls).
         case panObject
-        /// Option + left-drag anywhere, or a left-drag on the hover move handle: move the whole panel.
+        /// A left-drag on empty transparent space or on the grab bar, or Option + left-drag anywhere: move the whole panel.
         case moveWindow
     }
 
-    static func action(forButton button: Button, optionKeyHeld: Bool, isOverMoveHandle: Bool) -> Action {
+    /// `isOverObject` is the page's last report of whether a solid part is under the pointer (cached, because the
+    /// press must be decided before the page sees it). Right-drag always pans; a left-drag moves the panel unless
+    /// it starts on the object.
+    static func action(forButton button: Button, optionKeyHeld: Bool, isOverMoveHandle: Bool, isOverObject: Bool) -> Action {
         switch button {
         case .right:
             return .panObject
         case .left:
-            return (optionKeyHeld || isOverMoveHandle) ? .moveWindow : .rotateObject
+            return (optionKeyHeld || isOverMoveHandle || !isOverObject) ? .moveWindow : .rotateObject
         }
     }
 
@@ -397,5 +400,54 @@ enum LessonPointerGesture {
     static func isPointOverMoveHandle(_ pointInWindow: CGPoint, moveHandleFrameInWindow: CGRect?, isMoveHandleVisible: Bool) -> Bool {
         guard isMoveHandleVisible, let moveHandleFrameInWindow else { return false }
         return moveHandleFrameInWindow.contains(pointInWindow)
+    }
+}
+
+/// Where the pointer is over the lesson panel, as the page reports it: on a solid part, in the empty space around
+/// it (a drag there moves the panel), or well outside it (click-through).
+enum LessonPointerZone: Equatable {
+    case object, near, outside
+
+    /// The page's answer to `__live.pointerZone`. Older pages (the sample lessons) answer `isObjectAt` with a plain
+    /// true or false, or not at all. Anything unclear counts as the object: a wrong guess must never turn an
+    /// orbit drag into a panel move.
+    init(pageResult: Any?) {
+        switch pageResult {
+        case let zoneName as String where zoneName == "near": self = .near
+        case let zoneName as String where zoneName == "outside": self = .outside
+        case let hasObject as Bool: self = hasObject ? .object : .outside
+        default: self = .object
+        }
+    }
+}
+
+/// Keeps a panel the user moved reachable. Pure so the clamp is tested.
+enum LessonPanelPlacement {
+    /// `proposedFrame` moved by the smallest amount that leaves at least `minimumVisibleLength` points of it (in each
+    /// direction) on one of the displays' visible areas. A frame that already shows that much, on any display or
+    /// across two, is returned unchanged, so moving to another display is free. A panel smaller than the minimum
+    /// must be fully visible.
+    static func clampedFrame(_ proposedFrame: CGRect, visibleScreenFrames: [CGRect], minimumVisibleLength: CGFloat) -> CGRect {
+        guard !visibleScreenFrames.isEmpty else { return proposedFrame }
+        let requiredWidth = min(minimumVisibleLength, proposedFrame.width)
+        let requiredHeight = min(minimumVisibleLength, proposedFrame.height)
+        let isShownEnough = visibleScreenFrames.contains { screenFrame in
+            let overlap = screenFrame.intersection(proposedFrame)
+            return !overlap.isNull && overlap.width >= requiredWidth && overlap.height >= requiredHeight
+        }
+        if isShownEnough { return proposedFrame }
+
+        let proposedCenter = CGPoint(x: proposedFrame.midX, y: proposedFrame.midY)
+        let nearestScreenFrame = visibleScreenFrames.min { firstScreen, secondScreen in
+            hypot(firstScreen.midX - proposedCenter.x, firstScreen.midY - proposedCenter.y)
+                < hypot(secondScreen.midX - proposedCenter.x, secondScreen.midY - proposedCenter.y)
+        } ?? visibleScreenFrames[0]
+
+        var clampedFrame = proposedFrame
+        clampedFrame.origin.x = min(max(proposedFrame.origin.x, nearestScreenFrame.minX - proposedFrame.width + requiredWidth),
+                                    nearestScreenFrame.maxX - requiredWidth)
+        clampedFrame.origin.y = min(max(proposedFrame.origin.y, nearestScreenFrame.minY - proposedFrame.height + requiredHeight),
+                                    nearestScreenFrame.maxY - requiredHeight)
+        return clampedFrame
     }
 }

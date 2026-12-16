@@ -561,16 +561,33 @@ do {
     check(LessonLabelTiming.labelRevealOffsets(narration: "the the the", callouts: [LessonCallout(target: "x", label: "The")], speechDurationSeconds: nil) == [0], "a label made only of filler words is not matched on the filler")
 }
 
+// MARK: - Pointer message from the page
+
+print("== pointer message")
+do {
+    check(LessonPageMessage.parse(body: ["type": "pointerOverObject", "isOver": true]) == .pointerOverObject(isOver: true), "the page reports the pointer is over the object")
+    check(LessonPageMessage.parse(body: ["type": "pointerOverObject", "isOver": false]) == .pointerOverObject(isOver: false), "the page reports the pointer is off the object")
+    check(LessonPageMessage.parse(body: ["type": "pointerOverObject"]) == nil, "a pointer message without a value is dropped")
+}
+
 // MARK: - Pointer gestures
 
 print("== pointer gestures")
 do {
-    check(LessonPointerGesture.action(forButton: .left, optionKeyHeld: false, isOverMoveHandle: false) == .rotateObject, "left-drag rotates the object")
-    check(LessonPointerGesture.action(forButton: .left, optionKeyHeld: true, isOverMoveHandle: false) == .moveWindow, "option + left-drag anywhere moves the whole panel")
-    check(LessonPointerGesture.action(forButton: .right, optionKeyHeld: false, isOverMoveHandle: false) == .panObject, "right-drag pans the object inside the panel")
-    check(LessonPointerGesture.action(forButton: .right, optionKeyHeld: true, isOverMoveHandle: false) == .panObject, "option does not change right-drag")
-    check(LessonPointerGesture.action(forButton: .left, optionKeyHeld: false, isOverMoveHandle: true) == .moveWindow, "dragging the move handle moves the panel")
-    check(LessonPointerGesture.action(forButton: .right, optionKeyHeld: false, isOverMoveHandle: true) == .panObject, "only a left-drag on the handle moves the panel")
+    // (button, Option held, over the grab bar, over the object) -> what the drag does
+    func gesture(_ button: LessonPointerGesture.Button, option: Bool = false, handle: Bool = false, object: Bool) -> LessonPointerGesture.Action {
+        LessonPointerGesture.action(forButton: button, optionKeyHeld: option, isOverMoveHandle: handle, isOverObject: object)
+    }
+    check(gesture(.left, object: true) == .rotateObject, "left-drag on the object rotates it")
+    check(gesture(.left, object: false) == .moveWindow, "left-drag on empty transparent space moves the whole panel")
+    check(gesture(.left, option: true, object: true) == .moveWindow, "option + left-drag on the object moves the whole panel")
+    check(gesture(.left, option: true, object: false) == .moveWindow, "option + left-drag on empty space moves the whole panel")
+    check(gesture(.left, handle: true, object: true) == .moveWindow, "dragging the grab bar moves the panel even where the object is behind it")
+    check(gesture(.left, handle: true, object: false) == .moveWindow, "dragging the grab bar over empty space moves the panel")
+    check(gesture(.right, object: true) == .panObject, "right-drag on the object pans it inside the panel")
+    check(gesture(.right, object: false) == .panObject, "right-drag on empty space still goes to the page (pan)")
+    check(gesture(.right, option: true, object: false) == .panObject, "option does not change right-drag")
+    check(gesture(.right, handle: true, object: false) == .panObject, "only a left-drag on the grab bar moves the panel")
     check(LessonPointerGesture.shouldHandleNatively(.moveWindow), "moving the panel is handled by the app")
     check(!LessonPointerGesture.shouldHandleNatively(.rotateObject) && !LessonPointerGesture.shouldHandleNatively(.panObject), "rotate and pan go to the page")
 
@@ -582,6 +599,38 @@ do {
     check(!LessonPointerGesture.isPointOverMoveHandle(CGPoint(x: 500, y: 300), moveHandleFrameInWindow: moveHandleFrame, isMoveHandleVisible: true), "a press on the object is not over the handle")
     check(!LessonPointerGesture.isPointOverMoveHandle(CGPoint(x: 913, y: 573), moveHandleFrameInWindow: moveHandleFrame, isMoveHandleVisible: false), "a hidden handle cannot be grabbed")
     check(!LessonPointerGesture.isPointOverMoveHandle(CGPoint(x: 913, y: 573), moveHandleFrameInWindow: nil, isMoveHandleVisible: true), "no handle on screen yet, nothing to grab")
+
+    // What the page reports about the pointer: a zone name; an older page's plain true / false; nothing at all.
+    check(LessonPointerZone(pageResult: "object") == .object && LessonPointerZone(pageResult: "near") == .near && LessonPointerZone(pageResult: "outside") == .outside, "the page's zone names map to zones")
+    check(LessonPointerZone(pageResult: true) == .object && LessonPointerZone(pageResult: false) == .outside, "a sample page's true / false still works")
+    check(LessonPointerZone(pageResult: nil) == .object && LessonPointerZone(pageResult: "garbage") == .object, "an unknown answer counts as over the object: never steal a drag by guessing")
+}
+
+// MARK: - Panel placement (moved panel stays reachable)
+
+print("== panel placement")
+do {
+    let leftScreen = CGRect(x: 0, y: 0, width: 1440, height: 875)
+    let rightScreen = CGRect(x: 1440, y: -100, width: 1920, height: 1055)
+    let screens = [leftScreen, rightScreen]
+    let panelSize = CGSize(width: 800, height: 500)
+    func clamped(_ origin: CGPoint) -> CGRect {
+        LessonPanelPlacement.clampedFrame(CGRect(origin: origin, size: panelSize), visibleScreenFrames: screens, minimumVisibleLength: 80)
+    }
+    check(clamped(CGPoint(x: 300, y: 200)) == CGRect(x: 300, y: 200, width: 800, height: 500), "a panel well inside a screen is left alone")
+    check(clamped(CGPoint(x: 1300, y: 200)) == CGRect(x: 1300, y: 200, width: 800, height: 500), "a panel straddling two displays is left alone")
+    check(clamped(CGPoint(x: 2400, y: 300)) == CGRect(x: 2400, y: 300, width: 800, height: 500), "moving to the other display is allowed")
+    check(clamped(CGPoint(x: -720, y: 200)).minX == -720, "exactly 80 pt still on screen at the left edge is allowed")
+    check(clamped(CGPoint(x: -760, y: 200)).minX == -720, "dragged further off the left edge: pulled back so 80 pt stays visible")
+    check(clamped(CGPoint(x: 3400, y: 200)).minX == 3280, "dragged off the right edge of the last display: 80 pt stays visible")
+    check(clamped(CGPoint(x: 300, y: 5000)).minY == 795, "dragged far above the screen: pulled back so 80 pt of its height stays")
+    check(clamped(CGPoint(x: 300, y: -900)).minY == -420, "dragged far below the screen: pulled back so 80 pt of its height stays")
+    // The corner between screens that no display covers: pulled to the nearest display, not left stranded.
+    let strandedFrame = clamped(CGPoint(x: 1350, y: -540))
+    check(strandedFrame.size == panelSize && screens.contains { screen in screen.intersection(strandedFrame).width >= 80 && screen.intersection(strandedFrame).height >= 80 }, "a frame no display shows enough of is moved onto a display")
+    let tinyPanel = LessonPanelPlacement.clampedFrame(CGRect(x: -500, y: 100, width: 60, height: 60), visibleScreenFrames: screens, minimumVisibleLength: 80)
+    check(tinyPanel.minX == 0, "a panel smaller than 80 pt must be fully visible")
+    check(LessonPanelPlacement.clampedFrame(CGRect(x: 5, y: 5, width: 800, height: 500), visibleScreenFrames: [], minimumVisibleLength: 80) == CGRect(x: 5, y: 5, width: 800, height: 500), "no screens known: leave the frame alone")
 }
 
 // MARK: - Streaming narration plan (live lessons)
