@@ -385,7 +385,7 @@ describe("parts library", () => {
   });
 
   test("flow particles exist for every medium, stay bounded and update without throwing", () => {
-    expect(LessonParts.flowMedia).toEqual(["air", "liquid", "gas", "heat", "electric"]);
+    expect(LessonParts.flowMedia).toEqual(["air", "liquid", "gas", "heat", "electric", "blood_red", "blood_blue"]);
     for (const medium of LessonParts.flowMedia) {
       const flow = LessonParts.createFlow([[-2, 0, 0], [0, 0, 0], [0, 2, 0], [2, 2, 1]], medium);
       expect(flow.group.isObject3D).toBe(true);
@@ -748,11 +748,12 @@ describe("flow size and placement", () => {
     const flow = LessonParts.createFlow([[0, 0, 0], [3, 0, 0]], "liquid");
     flow.update(0);
     flow.setSizeScale(1);
-    const dot = flow.group.children.find((child: any) => child.isMesh && child.geometry.type === "SphereGeometry");
-    const before = dot.scale.x;
+    const streaks = flow.group.children.find((child: any) => child.isInstancedMesh);
+    const scaleOf = () => { const matrix = new THREE.Matrix4(), position = new THREE.Vector3(), rotation = new THREE.Quaternion(), scale = new THREE.Vector3(); streaks.getMatrixAt(0, matrix); matrix.decompose(position, rotation, scale); return scale.x; };
+    const before = scaleOf();
     flow.setSizeScale(2);
     flow.update(16);
-    expect(dot.scale.x).toBeCloseTo(before * 2, 5);
+    expect(scaleOf()).toBeCloseTo(before * 2, 4);
   });
 
   test("flow marker size is tied to the scene radius, not to the path", () => {
@@ -1620,7 +1621,8 @@ describe("design metrics", () => {
     const built = scope.LessonApi.create({ scene, world, hooks: { say() {}, photo() {}, label() {}, highlight() {}, view() {} } });
     expect(LessonParts.flowSphereMarkers(scene)).toBe(0);
     built.api.flow([[0, 0, 0], [3, 0, 0]], "liquid");
-    expect(LessonParts.flowSphereMarkers(scene)).toBeGreaterThanOrEqual(6);
+    // Flow markers are stretched instanced streaks now (round 5), never opaque beads.
+    expect(LessonParts.flowSphereMarkers(scene)).toBe(0);
   });
 
   test("contrastProbe is the ratio of the lightest large material to the darkest one with real surface", () => {
@@ -1824,5 +1826,57 @@ describe("turbofan recipe and reveal()", () => {
     function bladeColor(part: any) { let best = 0, found = 0; part.traverse((node: any) => { if (node.isMesh) { const count = node.geometry.attributes.position.count; if (count > best) { best = count; found = node.material.color.getHex(); } } }); return found; }
     expect(bladeColor(dark)).toBe(0x4b4e54);
     expect(bladeColor(light)).not.toBe(0x4b4e54);
+  });
+});
+
+describe("flow streaks and plume sparks", () => {
+  function makeApi() {
+    const scene = new THREE.Scene();
+    const world = LessonParts.createWorld(scene);
+    const built = scope.LessonApi.create({ scene, world, hooks: { say() {}, photo() {}, label() {}, highlight() {}, view() {} } });
+    return { api: built.api, scene, world };
+  }
+  function instancedMeshes(root: any) { const found: any[] = []; root.traverse((node: any) => { if (node.isInstancedMesh) found.push(node); }); return found; }
+
+  test("a flow is one instanced streak mesh: stretched along its path, 0.68 opaque, no guide line, no arrow cone", () => {
+    const { api, scene } = makeApi();
+    const group = api.flow([[0, 0, 0], [4, 0, 0]], "liquid");
+    const streaks = instancedMeshes(group);
+    expect(streaks.length).toBe(1);
+    expect(streaks[0].material.opacity).toBeCloseTo(0.68, 2);
+    let lines = 0, cones = 0;
+    group.traverse((node: any) => { if (node.isLine) lines += 1; if (node.geometry && node.geometry.type === "ConeGeometry") cones += 1; });
+    expect(lines).toBe(0);
+    expect(cones).toBe(0);
+    expect(LessonParts.flowSphereMarkers(scene)).toBe(0);
+  });
+
+  test("blood_red and blood_blue are flow media with the reference's reds and blues", () => {
+    expect(LessonParts.flowMedia).toContain("blood_red");
+    expect(LessonParts.flowMedia).toContain("blood_blue");
+    const { api } = makeApi();
+    const red = instancedMeshes(api.flow([[0, 0, 0], [2, 0, 0]], "blood_red"))[0];
+    const blue = instancedMeshes(api.flow([[0, 1, 0], [2, 1, 0]], "blood_blue"))[0];
+    expect(red.material.color.getHex()).toBe(0xef4444);
+    expect(blue.material.color.getHex()).toBe(0x2563eb);
+  });
+
+  test("a flow that lies inside an airflow volume is skipped: the volume already shows that motion", () => {
+    const { api, scene } = makeApi();
+    api.airflow({ axis: "x", length: 6, radius: 1.2, at: [0, 0, 0] });
+    const inside = api.flow([[-2, 0, 0], [2, 0, 0]], "air");
+    expect(instancedMeshes(inside).length).toBe(0);
+    const outside = api.flow([[-2, 3, 0], [2, 3, 0]], "air");
+    expect(instancedMeshes(outside).length).toBe(1);
+    expect(instancedMeshes(scene).length).toBe(1);
+  });
+
+  test("jetPlume carries 44 instanced sparks in the reference's colours", () => {
+    const plume = LessonParts.build("jetPlume", {}, null);
+    const sparks = instancedMeshes(plume);
+    expect(sparks.length).toBe(1);
+    expect(sparks[0].count).toBe(44);
+    expect(sparks[0].material.opacity).toBeCloseTo(0.68, 2);
+    plume.userData.applyPhase ? plume.userData.applyPhase(1) : null;
   });
 });

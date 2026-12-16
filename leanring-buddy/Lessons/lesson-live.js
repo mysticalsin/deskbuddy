@@ -1725,13 +1725,15 @@
 
   // ---- Flow: particles travelling along a path -----------------------------------------
 
-  var FLOW_MEDIA = ["air", "liquid", "gas", "heat", "electric"];
+  var FLOW_MEDIA = ["air", "liquid", "gas", "heat", "electric", "blood_red", "blood_blue"];
   var FLOW_LOOK = {
     air: { color: 0xf1f0ea, radius: 0.045, speed: 1.1, opacity: 0.85, wobble: 0 },
     liquid: { color: 0x0d9488, radius: 0.06, speed: 0.9, opacity: 1, wobble: 0 },
     gas: { color: 0xd6d4cc, radius: 0.1, speed: 0.75, opacity: 0.45, wobble: 0.06 },
     heat: { color: 0xe05a1e, radius: 0.07, speed: 0.7, opacity: 0.9, wobble: 0.08 },
-    electric: { color: 0xd69624, radius: 0.04, speed: 2.2, opacity: 1, wobble: 0.02 }
+    electric: { color: 0xd69624, radius: 0.04, speed: 2.2, opacity: 1, wobble: 0.02 },
+    blood_red: { color: 0xef4444, radius: 0.05, speed: 0.9, opacity: 1, wobble: 0.02 },
+    blood_blue: { color: 0x2563eb, radius: 0.05, speed: 0.9, opacity: 1, wobble: 0.02 }
   };
 
   function createFlow(rawPath, medium) {
@@ -1743,34 +1745,23 @@
     // Marker size follows the scene (setSizeScale), not this path: see flowSizeScaleForRadius.
     var sizeScale = 1;
     var group = new THREE.Group();
-    var material = new THREE.MeshBasicMaterial({ color: look.color, transparent: look.opacity < 1, opacity: look.opacity });
-    var sharedGeometry = new THREE.SphereGeometry(look.radius, 12, 8);
-    var particles = [];
-    for (var index = 0; index < particleCount; index += 1) {
-      var particle = new THREE.Mesh(sharedGeometry, material);
-      particle.userData.isFlowMarker = true;
-      group.add(particle);
-      particles.push(particle);
-    }
-    // A faint guide line and an arrowhead show the direction even when particles are sparse.
-    var guideMaterial = new THREE.LineBasicMaterial({ color: look.color, transparent: true, opacity: 0.32 });
-    var guide = new THREE.Line(new THREE.BufferGeometry().setFromPoints(vectors), guideMaterial);
-    group.add(guide);
-    var headMaterial = new THREE.MeshBasicMaterial({ color: look.color });
-    var head = new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.2, 16), headMaterial);
-    var last = vectors[vectors.length - 1], beforeLast = vectors[vectors.length - 2];
-    var direction = new THREE.Vector3().subVectors(last, beforeLast).normalize();
-    head.position.copy(last);
-    head.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction);
-    group.add(head);
+    // The markers are streaks, as in the reference: one instanced, stretched sphere per particle, turned along the path.
+    // (Opaque round beads, a guide line and an arrow cone read as a diagram, not as motion.)
+    var material = new THREE.MeshBasicMaterial({ color: look.color, transparent: true, opacity: look.opacity < 1 ? Math.min(look.opacity, 0.68) : 0.68, depthWrite: false });
+    var streaks = new THREE.InstancedMesh(new THREE.SphereGeometry(look.radius, 10, 8), material, particleCount);
+    streaks.frustumCulled = false; // the instances move; the base geometry's bounds would hide them
+    streaks.userData.isFlowMarker = true;
+    group.add(streaks);
+    var STREAK_STRETCH = new THREE.Vector3(3.8, 0.38, 0.38);
+    var alongX = new THREE.Vector3(1, 0, 0), streakQuaternion = new THREE.Quaternion(), streakScale = new THREE.Vector3(), streakMatrix = new THREE.Matrix4();
     var scratch = new THREE.Vector3();
     var ahead = new THREE.Vector3();
     var side = new THREE.Vector3();
 
     function update(timeMilliseconds) {
       var travelled = (timeMilliseconds / 1000) * look.speed / Math.max(length, 0.5);
-      for (var particleIndex = 0; particleIndex < particles.length; particleIndex += 1) {
-        var fraction = travelled + particleIndex / particles.length;
+      for (var particleIndex = 0; particleIndex < particleCount; particleIndex += 1) {
+        var fraction = travelled + particleIndex / particleCount;
         sampler(fraction, scratch);
         if (look.wobble) {
           sampler(fraction + 0.01, ahead);
@@ -1779,18 +1770,23 @@
           side.normalize().multiplyScalar(Math.sin(timeMilliseconds / 260 + particleIndex * 1.7) * look.wobble * sizeScale);
           scratch.add(side);
         }
-        particles[particleIndex].position.copy(scratch);
-        particles[particleIndex].scale.setScalar(sizeScale);
+        sampler(fraction + 0.012, ahead);
+        ahead.sub(scratch);
+        if (ahead.lengthSq() < 1e-10) { ahead.copy(alongX); }
+        streakQuaternion.setFromUnitVectors(alongX, ahead.normalize());
+        streakScale.copy(STREAK_STRETCH).multiplyScalar(sizeScale);
+        streakMatrix.compose(scratch, streakQuaternion, streakScale);
+        streaks.setMatrixAt(particleIndex, streakMatrix);
       }
+      streaks.instanceMatrix.needsUpdate = true;
     }
     update(0);
 
     function dispose() {
       group.traverse(function (node) { if (node.geometry) { node.geometry.dispose(); } });
-      material.dispose(); guideMaterial.dispose(); headMaterial.dispose();
+      streaks.dispose(); material.dispose();
     }
-    function setSizeScale(scale) { sizeScale = scale; head.scale.setScalar(scale); head.position.copy(last).addScaledVector(direction, -0.1 * scale); }
-    setSizeScale(1);
+    function setSizeScale(scale) { sizeScale = scale; }
     return { group: group, particleCount: particleCount, update: update, dispose: dispose, setSizeScale: setSizeScale };
   }
 
@@ -2987,7 +2983,31 @@
       var inner = new THREE.Mesh(shell(0.86, startRadius * 0.54, endRadius * 0.26), shaderMaterial("hot", PLUME_VERTEX, PLUME_FRAGMENT, uniformsFor(0.92 * 0.88, 1, startRadius * 0.06)));
       inner.renderOrder = 6; inner.position.y = -L / 2 + L * 0.43;
       c.body.add(outer); c.body.add(inner);
+      // 44 stretched sparks stream down the plume in the reference's three fire colours.
+      var sparkCount = 44, sparkColors = [0xfff1c2, 0xff5e14, 0xdc2626];
+      var sparks = new THREE.InstancedMesh(new THREE.SphereGeometry(startRadius * 0.05, 8, 6), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.68, depthWrite: false }), sparkCount);
+      sparks.frustumCulled = false; sparks.renderOrder = 7;
+      sparks.material.userData.role = "hot";
+      var sparkSeeds = [];
+      for (var sparkIndex = 0; sparkIndex < sparkCount; sparkIndex += 1) {
+        sparks.setColorAt(sparkIndex, new THREE.Color(sparkColors[sparkIndex % 3]));
+        var seed = (sparkIndex * 0.6180339887) % 1;
+        sparkSeeds.push({ start: seed, speed: 0.55 + ((sparkIndex * 0.37) % 1) * 0.6, angle: sparkIndex * 2.399963, reach: 0.15 + ((sparkIndex * 0.73) % 1) * 0.7 });
+      }
+      c.body.add(sparks);
+      var sparkMatrix = new THREE.Matrix4(), sparkQuaternion = new THREE.Quaternion(), sparkPosition = new THREE.Vector3(), sparkScale = new THREE.Vector3(0.38, 3.8, 0.38);
+      function moveSparks(phase) {
+        sparkSeeds.forEach(function (spark, index) {
+          var along = (spark.start + phase * 0.5 * spark.speed) % 1;
+          var radius = (startRadius + (endRadius - startRadius) * along) * spark.reach;
+          sparkPosition.set(Math.cos(spark.angle) * radius, -L / 2 + along * L * 0.95, Math.sin(spark.angle) * radius);
+          sparkMatrix.compose(sparkPosition, sparkQuaternion, sparkScale);
+          sparks.setMatrixAt(index, sparkMatrix);
+        });
+        sparks.instanceMatrix.needsUpdate = true;
+      }
       c.updaters.push(shaderTime([outer.material, inner.material], 2.5)); c.updaters[0](0);
+      c.updaters.push(moveSparks); moveSparks(0);
       c.anchor("nozzle", 0, -L / 2, 0); c.anchor("core", 0, -L * 0.2, 0); c.anchor("tip", 0, L / 2, 0);
     }
   });
@@ -3481,6 +3501,13 @@
         var sceneBounds = world.bounds();
         var sceneRadius = sceneBounds.isEmpty() ? 3 : sceneBounds.getSize(new THREE.Vector3()).length() / 2;
         var cleanedPath = Array.isArray(path) ? Parts.clampPathToBounds(path.filter(function (point) { return Array.isArray(point) && point.length >= 3 && point.every(function (value) { return typeof value === "number" && isFinite(value); }); }), sceneBounds, 0.12 * sceneRadius) : path;
+        // A flow that lies wholly inside a volume of air or plume would draw on top of that volume's own motion: skip it.
+        var volumes = world.parts.filter(function (part) { return part.userData.kind === "airflow" || part.userData.kind === "jetPlume"; });
+        var insideVolume = cleanedPath.length > 0 && volumes.some(function (volume) {
+          var volumeBox = new THREE.Box3().setFromObject(volume);
+          return cleanedPath.every(function (point) { return volumeBox.containsPoint(new THREE.Vector3(point[0], point[1], point[2])); });
+        });
+        if (insideVolume) { return new THREE.Group(); }
         var created = Parts.createFlow(cleanedPath, Parts.flowMedia.indexOf(medium) >= 0 ? medium : "air");
         scene.add(created.group);
         flows.push({ flow: created });
