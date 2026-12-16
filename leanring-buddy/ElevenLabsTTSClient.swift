@@ -31,6 +31,23 @@ final class ElevenLabsTTSClient {
     /// Sends `text` to ElevenLabs TTS and plays the resulting audio.
     /// Throws on network or decoding errors. Cancellation-safe.
     func speakText(_ text: String) async throws {
+        let audioData = try await fetchSpeechAudio(for: text)
+
+        try Task.checkCancellation()
+
+        let player = try AVAudioPlayer(data: audioData)
+        self.audioPlayer = player
+        // "Speech speed" setting. Rate has to be enabled before playback starts.
+        player.enableRate = true
+        player.rate = Float(HomeSettingsStore.shared.voiceSpeed)
+        player.play()
+        print("🔊 ElevenLabs TTS: playing \(audioData.count / 1024)KB audio")
+    }
+
+    /// Downloads the spoken audio for `text` without playing it. `speakText`
+    /// uses it, and live lessons call it ahead of time so the next line can
+    /// start the moment the current one ends.
+    func fetchSpeechAudio(for text: String) async throws -> Data {
         var request = URLRequest(url: proxyURL)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -61,15 +78,29 @@ final class ElevenLabsTTSClient {
                           userInfo: [NSLocalizedDescriptionKey: "TTS API error (\(httpResponse.statusCode)): \(errorBody)"])
         }
 
-        try Task.checkCancellation()
+        return data
+    }
 
-        let player = try AVAudioPlayer(data: data)
-        self.audioPlayer = player
-        // "Speech speed" setting. Rate has to be enabled before playback starts.
+    /// Plays already-downloaded audio and returns when it ends: true when it
+    /// played to the end, false when `stopPlayback()` (or anything else)
+    /// interrupted it. Live lessons use this to know when to start the next
+    /// line. `speakText` does not wait and is unchanged.
+    func playAudioUntilFinished(_ audioData: Data) async throws -> Bool {
+        let player = try AVAudioPlayer(data: audioData)
+        // Anyone still waiting on an earlier clip is told it was interrupted.
+        stopPlayback()
+
+        audioPlayer = player
         player.enableRate = true
         player.rate = Float(HomeSettingsStore.shared.voiceSpeed)
-        player.play()
-        print("🔊 ElevenLabs TTS: playing \(data.count / 1024)KB audio")
+        player.delegate = playbackFinishedDelegate
+
+        return await withCheckedContinuation { continuation in
+            playbackFinishedContinuation = continuation
+            if !player.play() {
+                resolvePlaybackWaiter(finishedNaturally: false)
+            }
+        }
     }
 
     /// Whether TTS audio is currently playing back.
@@ -81,5 +112,39 @@ final class ElevenLabsTTSClient {
     func stopPlayback() {
         audioPlayer?.stop()
         audioPlayer = nil
+        resolvePlaybackWaiter(finishedNaturally: false)
+    }
+
+    // MARK: - Completion-aware playback (live lessons)
+
+    /// Resumed once when the clip passed to `playAudioUntilFinished` ends or is stopped.
+    private var playbackFinishedContinuation: CheckedContinuation<Bool, Never>?
+
+    private lazy var playbackFinishedDelegate: PlaybackFinishedDelegate = {
+        let delegate = PlaybackFinishedDelegate()
+        delegate.onPlayerFinished = { [weak self] finishedPlayer, finishedSuccessfully in
+            // A callback from a clip that was already replaced or stopped must
+            // not end the clip that is playing now.
+            guard let self, finishedPlayer === self.audioPlayer else { return }
+            self.resolvePlaybackWaiter(finishedNaturally: finishedSuccessfully)
+        }
+        return delegate
+    }()
+
+    private func resolvePlaybackWaiter(finishedNaturally: Bool) {
+        guard let continuation = playbackFinishedContinuation else { return }
+        playbackFinishedContinuation = nil
+        continuation.resume(returning: finishedNaturally)
+    }
+
+    /// AVAudioPlayer reports completion through a delegate, which needs an NSObject.
+    private final class PlaybackFinishedDelegate: NSObject, AVAudioPlayerDelegate {
+        var onPlayerFinished: (@MainActor (AVAudioPlayer, Bool) -> Void)?
+
+        func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+            Task { @MainActor in
+                self.onPlayerFinished?(player, flag)
+            }
+        }
     }
 }

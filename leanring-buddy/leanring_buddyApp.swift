@@ -67,6 +67,8 @@ final class CompanionAppDelegate: NSObject, NSApplicationDelegate {
     func application(_ application: NSApplication, open urls: [URL]) {
         for openedURL in urls {
             if AuthManager.shared.handleOpenURL(openedURL) { continue }
+            // deskbuddy://lesson/sample/<turbofan|lru> opens a bundled live lesson.
+            if companionManager.handleLessonDeepLink(openedURL) { continue }
             // deskbuddy://settings/<page> (the browser extension's "Open Deskbuddy"
             // uses settings/browser; the paywall uses settings/billing).
             if companionManager.handleSettingsDeepLink(openedURL) { continue }

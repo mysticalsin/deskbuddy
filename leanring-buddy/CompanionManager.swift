@@ -177,6 +177,22 @@ final class CompanionManager: ObservableObject {
         return ElevenLabsTTSClient(proxyURL: "\(Self.workerBaseURL)/tts")
     }()
 
+    /// The live lesson panel and its own voice client. A separate client so the
+    /// companion's `stopPlayback()` calls (every new turn) never cut a lesson
+    /// line off behind the narrator's back; push-to-talk pauses the lesson explicitly.
+    private lazy var lessonStagePanelManager: LessonStagePanelManager = {
+        let lessonStagePanelManager = LessonStagePanelManager()
+        // Hologram mode has no text box: a muted Mac's narration (and a lesson
+        // failure) is shown in the notch instead.
+        lessonStagePanelManager.onNarrationNotice = { [weak self] noticeText, noticeDuration in
+            self?.notchViewModel.showTransientMessage(noticeText, duration: noticeDuration)
+        }
+        return lessonStagePanelManager
+    }()
+    private lazy var lessonTextToSpeechClient: ElevenLabsTTSClient = {
+        return ElevenLabsTTSClient(proxyURL: "\(Self.workerBaseURL)/tts")
+    }()
+
     /// Conversation history so Claude remembers prior exchanges within a session.
     /// Each entry is the user's transcript and Claude's response.
     private var conversationHistory: [(userTranscript: String, assistantResponse: String)] = []
@@ -438,6 +454,7 @@ final class CompanionManager: ObservableObject {
         localMCP.stop()
         screenDrawingController.clearAll()
         dismissImageCard()
+        lessonStagePanelManager.dismiss()
         buddyDictationManager.cancelCurrentDictation()
         overlayWindowManager.hideOverlay()
         transientHideTask?.cancel()
@@ -639,6 +656,9 @@ final class CompanionManager: ObservableObject {
             guard !dictationController.isDictating else { return }
             guard !selectedDictationShortcut.conflictsWithPushToTalk else { return }
 
+            // Talking over an open lesson pauses its voice; the lesson stays open.
+            lessonStagePanelManager.pauseNarration()
+
             // Talking to Deskbuddy while it is driving the Mac means "stop, I've got it".
             if takeoverSession.state.isRunning {
                 takeoverSession.handBack(reason: "the user started talking")
@@ -761,6 +781,7 @@ final class CompanionManager: ObservableObject {
             ScreenDrawingController.modelDrawingInstructions,
             TakeoverSession.modelTakeoverInstructions,
             AgentJobsController.modelJobInstructions,
+            LiveLessonTagParser.modelLessonInstructions,
             RoutinesController.modelRoutineInstructions,
             ImageGalleryCardWindowManager.modelImageInstructions
         ]
@@ -822,7 +843,9 @@ final class CompanionManager: ObservableObject {
                         // shows the reply as it streams, minus any pointing tag.
                         let liveSpokenText = DrawingProgramExtractor.liveSpokenText(fromStreamingResponse: accumulatedResponseText)
                         let liveSpokenTextWithoutTakeoverTags = TakeoverTagParser.parse(liveSpokenText).textWithoutTakeoverTags
-                        let liveSpokenTextWithoutJobTags = AgentJobTagParser.parse(liveSpokenTextWithoutTakeoverTags).spokenText
+                        let liveSpokenTextWithoutJobTags = LiveLessonTagParser.liveSpokenText(
+                            fromStreamingResponse: AgentJobTagParser.parse(liveSpokenTextWithoutTakeoverTags).spokenText
+                        )
                         // Also hides an [IMAGES:…] or [REMEMBER:…] tag that has only partly arrived.
                         let liveSpokenTextWithoutImageTags =
                             ImageCardTagParser.liveSpokenText(fromStreamingResponse: liveSpokenTextWithoutJobTags)
@@ -854,8 +877,13 @@ final class CompanionManager: ObservableObject {
 
                 let agentJobTagParseResult = AgentJobTagParser.parse(memoryTagParseResult.spokenText)
 
+                // [LESSON:<topic>] starts a live lesson (a floating 3D hologram built
+                // while it talks). Never spoken; the lesson opens once this reply's
+                // audio has finished so the two voices do not overlap.
+                let lessonTagParseResult = LiveLessonTagParser.parse(agentJobTagParseResult.spokenText)
+
                 // [IMAGES:<query>] shows a card of pictures; like the other tags it is never spoken.
-                let imageCardTagParseResult = ImageCardTagParser.parse(agentJobTagParseResult.spokenText)
+                let imageCardTagParseResult = ImageCardTagParser.parse(lessonTagParseResult.spokenText)
                 if let imageSearchQuery = imageCardTagParseResult.imageSearchQueries.first {
                     showImageCard(forSearchQuery: imageSearchQuery)
                 }
@@ -961,6 +989,10 @@ final class CompanionManager: ObservableObject {
                         print("⚠️ ElevenLabs TTS error: \(error)")
                         speakCreditsErrorFallback()
                     }
+                }
+
+                if let requestedLessonTopic = lessonTagParseResult.lessonTopics.first {
+                    startLiveLessonAfterReplyFinishes(topic: requestedLessonTopic)
                 }
             } catch is CancellationError {
                 // User spoke again — response was interrupted
@@ -1842,6 +1874,98 @@ final class CompanionManager: ObservableObject {
     /// for pages that understand one (for example `browser` on Integrations).
     func showSettings(page: HomeSettingsPage? = nil, anchor: String? = nil) {
         homeWindowManager.show(page: page, anchor: anchor)
+    }
+
+    // MARK: - Live lessons (L1)
+
+    /// Handles `deskbuddy://lesson/sample/<turbofan|lru>`: opens the lesson
+    /// panel and starts narrating at once. Returns false for any other URL.
+    @discardableResult
+    func handleLessonDeepLink(_ lessonURL: URL) -> Bool {
+        guard let lessonDeepLink = LessonDeepLink.parse(lessonURL) else { return false }
+        switch lessonDeepLink {
+        case .staticSample(let lessonSample):
+            lessonStagePanelManager.present(sample: lessonSample, textToSpeechClient: lessonTextToSpeechClient)
+        case .liveSample(let liveLessonSample):
+            startBundledLiveSampleLesson(liveLessonSample)
+        case .liveTopic(let lessonTopic):
+            startLiveLesson(topic: lessonTopic)
+        }
+        return true
+    }
+
+    // MARK: - Live lessons (L2)
+
+    /// Opens a live lesson on `topic`: the model authors it through the worker
+    /// (`/agent/anthropic/v1/messages`, model from UserDefaults `liveLessonModel`,
+    /// default `claude-haiku-4-5`) while the panel narrates it.
+    private func startLiveLesson(topic lessonTopic: String) {
+        guard let workerBaseURL = URL(string: Self.workerBaseURL) else {
+            notchViewModel.showTransientMessage("The lesson service address is not set up.", duration: 5)
+            return
+        }
+        // The worker auth headers are read here, on the main actor, and replayed on the stream's request.
+        var authenticationProbeRequest = URLRequest(url: workerBaseURL)
+        AppBundleConfiguration.applyWorkerAuthentication(to: &authenticationProbeRequest)
+        let workerAuthenticationHeaders = authenticationProbeRequest.allHTTPHeaderFields ?? [:]
+
+        let lessonProvider = WorkerAnthropicLessonProvider(
+            workerBaseURL: workerBaseURL,
+            configureRequest: { lessonRequest in
+                for (headerName, headerValue) in workerAuthenticationHeaders {
+                    lessonRequest.setValue(headerValue, forHTTPHeaderField: headerName)
+                }
+            },
+            onNonSuccessResponse: { statusCode, responseBody in
+                // A 402 from the worker opens the paywall, like every other metered call.
+                Task { @MainActor in
+                    _ = PlanController.shared.handleWorkerResponse(statusCode: statusCode, responseBody: responseBody)
+                }
+            }
+        )
+        let configuredModel = UserDefaults.standard.string(forKey: LiveLessonAuthor.modelDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lessonAuthor = LiveLessonAuthor(
+            provider: lessonProvider,
+            model: configuredModel.isEmpty ? LiveLessonAuthor.defaultModel : configuredModel
+        )
+        lessonStagePanelManager.presentLive(
+            topic: lessonTopic,
+            displayTitle: lessonTopic,
+            author: lessonAuthor,
+            textToSpeechClient: lessonTextToSpeechClient
+        )
+    }
+
+    /// `deskbuddy://lesson/sample/bicycle`: the hand-written fixture, streamed
+    /// through the same path as a model-authored lesson, with no API key.
+    private func startBundledLiveSampleLesson(_ liveLessonSample: LiveLessonSample) {
+        guard let fixtureURL = Bundle.main.url(forResource: liveLessonSample.fixtureFileName, withExtension: "js"),
+              let fixtureText = try? String(contentsOf: fixtureURL, encoding: .utf8) else {
+            print("⚠️ Live lesson: the bundled sample \(liveLessonSample.fixtureFileName).js is missing")
+            return
+        }
+        lessonStagePanelManager.presentLive(
+            topic: liveLessonSample.topic,
+            displayTitle: liveLessonSample.topic,
+            author: LiveLessonAuthor(provider: LiveLessonFixtureProvider(programText: fixtureText), model: "fixture"),
+            textToSpeechClient: lessonTextToSpeechClient
+        )
+    }
+
+    /// The companion's own short reply ("let me show you") is still playing when a
+    /// `[LESSON:]` tag is parsed; wait for it (at most 15 s) so the lesson's intro
+    /// does not talk over it.
+    private func startLiveLessonAfterReplyFinishes(topic lessonTopic: String) {
+        Task { @MainActor [weak self] in
+            var waitedSeconds = 0.0
+            while let self, self.elevenLabsTTSClient.isPlaying, waitedSeconds < 15 {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                waitedSeconds += 0.2
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.startLiveLesson(topic: lessonTopic)
+        }
     }
 
     /// Handles `deskbuddy://settings[/<page>[/<anchor>]]`. Returns false for
