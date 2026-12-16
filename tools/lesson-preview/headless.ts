@@ -56,6 +56,7 @@ export function checkProgram(programText: string): HeadlessReport {
     if (outcome.ok) run += 1;
     else skippedReasons.push(`${outcome.error}  <-  ${statement.slice(0, 80)}`);
     world.checkHousings();
+    Parts.finishSculptRefinements(); // the dense organ builds swap in a few ms a frame in the page; here they finish at once
   }
   const floating = Parts.floatingParts(world.parts).map((part: any) => part.userData.kind);
   const box = world.frameBounds();
@@ -90,7 +91,7 @@ export function checkProgram(programText: string): HeadlessReport {
     escapingParts: Parts.escapingParts(world.parts).map((part: any) => part.userData.kind),
     glassEnclosures: Parts.glassEnclosures(world.parts).map((part: any) => part.userData.kind),
     motionParts: Parts.motionParts(world),
-    sculptMs: Parts.sculptLog.map((entry: any) => entry.ms),
+    sculptMs: Parts.sculptLog.filter((entry: any) => !entry.refined).map((entry: any) => entry.ms),
     cutaways: Parts.cutawayLog.length, fitsPanelAtAspects, fillFractionAtAspects, solidFillAtAspects, flowSphereMarkers: Parts.flowSphereMarkers(scene), jetDensity: Parts.jetDensity(world.parts), contrast: Parts.contrastProbe(world.parts), labelDots, sceneRadius: box.getSize(new THREE.Vector3()).length() / 2,
   };
 }

@@ -887,6 +887,7 @@ describe("studio look needs", () => {
   });
 
   test("the bundle carries the R8 quality kit (Neutral tone mapping, render targets, BVH rays, half floats)", () => {
+    expect(typeof THREE.ShapeUtils.triangulateShape).toBe("function");
     for (const name of ["WebGLRenderTarget", "DepthTexture", "DataTexture", "MeshDepthMaterial", "InstancedBufferAttribute", "MeshBVH", "Triangle", "Ray"]) {
       expect(typeof THREE[name], name).toBe("function");
     }
@@ -2151,16 +2152,21 @@ describe("sliced sculpts show tissue on the cut face", () => {
     expect(colors).toBeTruthy();
     let darkest = 1, lightest = 0;
     for (let vertex = 0; vertex < colors.count; vertex++) { darkest = Math.min(darkest, colors.getX(vertex)); lightest = Math.max(lightest, colors.getX(vertex)); }
-    expect(lightest).toBe(1);
+    expect(lightest, "skin stays near the material colour (R8: with a soft variation)").toBeGreaterThan(0.94);
+    expect(lightest).toBeLessThan(1.12);
     expect(darkest).toBeLessThan(0.8);
     expect(mesh.material.vertexColors).toBe(true);
   });
 
-  test("an unsliced sculpt has no vertex colours", () => {
+  test("an unsliced organic sculpt has only the gentle variation, no cut-face tint", () => {
     const part = LessonParts.sculpt([{ shape: "sphere", at: [0, 0, 0], radius: 1 }], {}, "organic");
     let mesh: any = null;
     part.traverse((node: any) => { if (node.isMesh && !mesh) mesh = node; });
-    expect(mesh.geometry.attributes.color).toBeUndefined();
+    const colors = mesh.geometry.attributes.color;
+    let darkest = 9, lightest = 0;
+    for (let vertex = 0; vertex < colors.count; vertex++) { darkest = Math.min(darkest, colors.getX(vertex)); lightest = Math.max(lightest, colors.getX(vertex)); }
+    expect(darkest).toBeGreaterThan(0.85);
+    expect(lightest).toBeLessThan(1.15);
   });
 });
 
@@ -2321,5 +2327,105 @@ describe("R8 step 3: physical material presets", () => {
   test("each preset is distinct enough to tell apart (colour or finish)", () => {
     const signatures = new Set(roleNames.map((role) => { const m = LessonParts.makeMaterial(role); return [m.color.getHex(), m.roughness, m.metalness, m.clearcoat].join("/"); }));
     expect(signatures.size).toBe(roleNames.length);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// R8 step 4: sculpt v2 (resolution, time-sliced build, shell walls, field noise, exact slice with a cap, colour variation)
+// ---------------------------------------------------------------------------
+
+describe("R8 step 4: sculpt v2", () => {
+  const ellipsoid = [{ shape: "ellipsoid", at: [0, 0, 0], radii: [1.2, 1.8, 0.9] }];
+  const radiusOf = (positions: ArrayLike<number>, index: number) => Math.hypot(positions[index * 3], positions[index * 3 + 1], positions[index * 3 + 2]);
+  function makeApi() {
+    const scene = new THREE.Scene();
+    const world = LessonParts.createWorld(scene);
+    const built = scope.LessonApi.create({ scene, world, hooks: { say() {}, photo() {}, label() {}, highlight() {}, view() {} } });
+    return { api: built.api, world, scene };
+  }
+
+  test("an exact slice: nothing above the plane, the rim lies on the plane and on the true cross-section, a flat cap closes it", () => {
+    const built = LessonParts.sculptGeometry(ellipsoid, { slice: 0.4 });
+    const cutZ = built.cutPlaneZ as number;
+    const positions = built.geometry.attributes.position.array as Float32Array, normals = built.geometry.attributes.normal.array as Float32Array;
+    let above = 0, onPlane = 0, offEllipse = 0;
+    for (let index = 0; index < positions.length / 3; index += 1) {
+      const z = positions[index * 3 + 2];
+      if (z > cutZ + 1e-5) above += 1;
+      if (Math.abs(z - cutZ) < 1e-5) {
+        onPlane += 1;
+        const x = positions[index * 3], y = positions[index * 3 + 1];
+        const level = Math.sqrt((x / 1.2) ** 2 + (y / 1.8) ** 2 + (z / 0.9) ** 2);
+        if (Math.abs(level - 1) > 0.03) offEllipse += 1;
+      }
+    }
+    expect(above, "vertices above the cut plane").toBe(0);
+    expect(onPlane, "vertices on the cut plane").toBeGreaterThanOrEqual(60);
+    expect(offEllipse, "rim vertices off the true ellipse").toBe(0);
+    let capTriangles = 0;
+    const indices = built.geometry.index.array as Uint32Array | Uint16Array;
+    for (let triangle = 0; triangle < indices.length; triangle += 3) {
+      const a = indices[triangle], b = indices[triangle + 1], c = indices[triangle + 2];
+      const flat = [a, b, c].every((vertex) => Math.abs(positions[vertex * 3 + 2] - cutZ) < 1e-5 && normals[vertex * 3 + 2] > 0.99);
+      if (flat) capTriangles += 1;
+    }
+    expect(capTriangles, "triangles of the flat cap").toBeGreaterThanOrEqual(20);
+  });
+
+  test("wall makes a hollow shell with an outer and an inner surface", () => {
+    const built = LessonParts.sculptGeometry([{ shape: "sphere", at: [0, 0, 0], radius: 1, wall: 0.12 }], { detail: 1.6 });
+    const positions = built.geometry.attributes.position.array as Float32Array;
+    let inner = 0, outer = 0;
+    for (let index = 0; index < positions.length / 3; index += 1) { const r = radiusOf(positions, index); if (r < 0.93) inner += 1; else if (r > 0.97) outer += 1; }
+    expect(inner, "inner surface vertices").toBeGreaterThan(150);
+    expect(outer, "outer surface vertices").toBeGreaterThan(150);
+  });
+
+  test("field noise lumps the surface; without noise a sphere stays round", () => {
+    const spread = (options: any) => {
+      const positions = LessonParts.sculptGeometry([{ shape: "sphere", at: [0, 0, 0], radius: 1 }], options).geometry.attributes.position.array as Float32Array;
+      const radii: number[] = []; for (let index = 0; index < positions.length / 3; index += 1) radii.push(radiusOf(positions, index));
+      const mean = radii.reduce((a, b) => a + b, 0) / radii.length;
+      return Math.sqrt(radii.reduce((sum, r) => sum + (r - mean) ** 2, 0) / radii.length);
+    };
+    expect(spread({})).toBeLessThan(0.004);
+    expect(spread({ noise: { amp: 0.06, freq: 2.5, octaves: 3 } })).toBeGreaterThan(0.012);
+  });
+
+  test("an organic sculpt carries gentle vertex colour variation (lightness and hue); a metal one does not", () => {
+    const organic = LessonParts.sculpt(ellipsoid, {}, "organic");
+    let colours: any = null; organic.traverse((node: any) => { if (node.isMesh && node.geometry.attributes.color) colours = node.geometry.attributes.color.array; });
+    expect(colours, "colour attribute").not.toBeNull();
+    const reds: number[] = []; for (let index = 0; index < colours.length; index += 3) reds.push(colours[index]);
+    const mean = reds.reduce((a, b) => a + b, 0) / reds.length;
+    const sd = Math.sqrt(reds.reduce((sum, v) => sum + (v - mean) ** 2, 0) / reds.length);
+    expect(mean).toBeGreaterThan(0.92); expect(mean).toBeLessThan(1.08);
+    expect(sd).toBeGreaterThan(0.01); expect(sd).toBeLessThan(0.1);
+    const metal = LessonParts.sculpt(ellipsoid, {}, "metal");
+    let metalColours = false; metal.traverse((node: any) => { if (node.isMesh && node.geometry.attributes.color) metalColours = true; });
+    expect(metalColours).toBe(false);
+  });
+
+  test("full quality is much denser than the draft, inside the triangle cap, and builds in short slices", () => {
+    const heartScale = [{ shape: "ellipsoid", at: [0, 0, 0], radii: [1.6, 2.0, 1.4] }, { shape: "ellipsoid", at: [0.9, 0.5, 0.2], radii: [0.9, 1.1, 0.8] }, { shape: "capsule", from: [-0.8, 1.0, 0], to: [-0.6, 2.4, 0.2], radius: 0.35 }];
+    const draft = LessonParts.sculptGeometry(heartScale, {});
+    const slices: number[] = [];
+    const full = LessonParts.sculptBuildSlices(heartScale, { quality: "full" }, slices);
+    expect(full.triangles).toBeGreaterThan(draft.triangles * 2.5);
+    expect(full.triangles).toBeLessThanOrEqual(60000);
+    expect(slices.length, "the build is cut into slices").toBeGreaterThan(8);
+    expect(Math.max(...slices), "longest slice in ms (loose: the test machine is loaded)").toBeLessThan(120);
+  });
+
+  test("api.sculpt returns a draft at once and refines it in place; refinements finish on request", () => {
+    const { api, world } = makeApi();
+    LessonParts.sculptLog.length = 0;
+    const part = api.sculpt(ellipsoid, { role: "organic" });
+    const draftTriangles = LessonParts.sculptLog.at(-1).triangles;
+    expect(LessonParts.pendingSculptRefinements()).toBeGreaterThanOrEqual(1);
+    LessonParts.finishSculptRefinements();
+    expect(LessonParts.pendingSculptRefinements()).toBe(0);
+    let meshTriangles = 0; part.traverse((node: any) => { if (node.isMesh) meshTriangles += node.geometry.index.count / 3; });
+    expect(meshTriangles).toBeGreaterThan(draftTriangles * 2);
   });
 });

@@ -809,11 +809,14 @@
   // stacked blobs. The mesher is plain JavaScript (no library); cell size adapts to the shape's size and to its
   // thinnest feature, and the triangle count is capped.
 
-  var SCULPT_MAX_PRIMITIVES = 24;
+  var SCULPT_MAX_PRIMITIVES = 48;
   // Cell size is chosen so the chord sag is far under a pixel (normals come from the field, not the facets): fewer cells
   // means a cheaper build and a much cheaper cutaway, which keeps every frame short.
   var SCULPT_MAX_SAMPLES = 24000;
   var SCULPT_MAX_TRIANGLES = 36000;
+  // The dense build (R8): about 150k grid samples and up to 60k triangles per organ, built in short slices.
+  var SCULPT_FULL_SAMPLES = 150000;
+  var SCULPT_FULL_TRIANGLES = 60000;
   // One entry per sculpt: how long it took to build, the cell size and the triangles. Read by the preview and the tests.
   var sculptLog = [];
 
@@ -827,7 +830,7 @@
     if (!raw || typeof raw !== "object") { return null; }
     var shape = raw.shape;
     var blend = typeof raw.blend === "number" && isFinite(raw.blend) ? clampNumber(raw.blend, 0, 6) : defaultBlend;
-    var primitiveDefinition = { shape: shape, blend: blend, subtract: raw.op === "subtract" || raw.subtract === true, name: typeof raw.name === "string" ? raw.name.slice(0, 24) : null, rotation: null };
+    var primitiveDefinition = { wall: typeof raw.wall === "number" && isFinite(raw.wall) && shape !== "box" ? clampNumber(raw.wall, 0.02, 2) : 0, shape: shape, blend: blend, subtract: raw.op === "subtract" || raw.subtract === true, name: typeof raw.name === "string" ? raw.name.slice(0, 24) : null, rotation: null };
     var at = cleanPoint(raw.at) || [0, 0, 0];
     if (shape === "sphere") {
       primitiveDefinition.center = at; primitiveDefinition.radius = positive(raw.radius, 0.5, 10);
@@ -907,6 +910,8 @@
         var item = additive[index];
         if (index > 0 && boundsDistance(item, x, y, z) > distance + item.blend) { continue; }
         var next = primitiveDistance(item, x, y, z);
+        // wall: a hollow shell of that thickness just inside the surface (outside surface unchanged).
+        if (item.wall) { next = Math.abs(next + item.wall / 2) - item.wall / 2; }
         distance = index === 0 ? next : smoothMinimum(distance, next, item.blend);
       }
       for (var cutIndex = 0; cutIndex < cutters.length; cutIndex++) {
@@ -918,67 +923,232 @@
     };
   }
 
-  // Surface nets: one vertex per grid cell the surface passes through (the mean of its edge crossings), one quad per
-  // grid edge that crosses it. Returns positions and triangle indices in world units.
-  function surfaceNets(field, origin, cellSize, cellsX, cellsY, cellsZ) {
+  // ---- Value noise, for lumpy organs and for colour variation (deterministic, no textures) ----------------------------
+  function hashUnit(ix, iy, iz) {
+    var hash = (Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(iz, 1442695041)) | 0;
+    hash = Math.imul(hash ^ (hash >>> 13), 1274126177);
+    return ((hash ^ (hash >>> 16)) >>> 0) / 4294967296;
+  }
+  function valueNoise3(x, y, z) {
+    var cellX = Math.floor(x), cellY = Math.floor(y), cellZ = Math.floor(z);
+    var localX = x - cellX, localY = y - cellY, localZ = z - cellZ;
+    localX = localX * localX * (3 - 2 * localX); localY = localY * localY * (3 - 2 * localY); localZ = localZ * localZ * (3 - 2 * localZ);
+    function lerp(from, to, amount) { return from + (to - from) * amount; }
+    var lowerFace = lerp(lerp(hashUnit(cellX, cellY, cellZ), hashUnit(cellX + 1, cellY, cellZ), localX), lerp(hashUnit(cellX, cellY + 1, cellZ), hashUnit(cellX + 1, cellY + 1, cellZ), localX), localY);
+    var upperFace = lerp(lerp(hashUnit(cellX, cellY, cellZ + 1), hashUnit(cellX + 1, cellY, cellZ + 1), localX), lerp(hashUnit(cellX, cellY + 1, cellZ + 1), hashUnit(cellX + 1, cellY + 1, cellZ + 1), localX), localY);
+    return lerp(lowerFace, upperFace, localZ);
+  }
+  // Several octaves of value noise, in -1..1.
+  function fractalNoise3(x, y, z, octaves) {
+    var sum = 0, amplitude = 1, total = 0, frequency = 1;
+    for (var octave = 0; octave < octaves; octave += 1) {
+      sum += amplitude * (valueNoise3(x * frequency + octave * 17.1, y * frequency + octave * 5.3, z * frequency - octave * 9.7) - 0.5) * 2;
+      total += amplitude; amplitude *= 0.5; frequency *= 2.03;
+    }
+    return sum / total;
+  }
+
+  // Surface nets as a generator: one vertex per grid cell the surface passes through (the mean of its edge crossings),
+  // one quad per grid edge that crosses it. Every `yield` is a safe place to pause (the page builds an organ a few
+  // milliseconds per frame). A coarse pass first finds the blocks that are far from the surface; their samples are
+  // interpolated instead of evaluated, which is most of the grid. Returns positions and triangle indices in world units.
+  function* surfaceNetsSteps(field, origin, cellSize, cellsX, cellsY, cellsZ, noiseReach) {
     var samplesX = cellsX + 1, samplesY = cellsY + 1, samplesZ = cellsZ + 1;
     var values = new Float32Array(samplesX * samplesY * samplesZ);
     function sampleIndex(i, j, k) { return i + samplesX * (j + samplesY * k); }
-    for (var k = 0; k < samplesZ; k++) { for (var j = 0; j < samplesY; j++) { for (var i = 0; i < samplesX; i++) {
-      values[sampleIndex(i, j, k)] = field(origin[0] + i * cellSize, origin[1] + j * cellSize, origin[2] + k * cellSize);
-    } } }
+    var coarseX = (samplesX >> 1) + 2, coarseY = (samplesY >> 1) + 2, coarseZ = (samplesZ >> 1) + 2;
+    var coarse = new Float32Array(coarseX * coarseY * coarseZ);
+    function coarseIndex(i, j, k) { return i + coarseX * (j + coarseY * k); }
+    for (var coarseK = 0; coarseK < coarseZ; coarseK++) {
+      for (var coarseJ = 0; coarseJ < coarseY; coarseJ++) { for (var coarseI = 0; coarseI < coarseX; coarseI++) {
+        coarse[coarseIndex(coarseI, coarseJ, coarseK)] = field(origin[0] + coarseI * 2 * cellSize, origin[1] + coarseJ * 2 * cellSize, origin[2] + coarseK * 2 * cellSize);
+      } }
+      yield;
+    }
+    // A block (2 cells wide) whose eight corners are all farther from the surface than this holds no surface.
+    var safeDistance = 2.7 * cellSize + 2 * noiseReach;
+    for (var k = 0; k < samplesZ; k++) {
+      var blockK = k >> 1, weightK = (k & 1) * 0.5;
+      for (var j = 0; j < samplesY; j++) {
+        var blockJ = j >> 1, weightJ = (j & 1) * 0.5;
+        for (var i = 0; i < samplesX; i++) {
+          var blockI = i >> 1, weightI = (i & 1) * 0.5;
+          var near = false, interpolated = 0;
+          for (var corner = 0; corner < 8; corner++) {
+            var cornerValue = coarse[coarseIndex(blockI + (corner & 1), blockJ + ((corner >> 1) & 1), blockK + ((corner >> 2) & 1))];
+            if (Math.abs(cornerValue) <= safeDistance) { near = true; break; }
+            var weight = ((corner & 1) ? weightI : 1 - weightI) * (((corner >> 1) & 1) ? weightJ : 1 - weightJ) * (((corner >> 2) & 1) ? weightK : 1 - weightK);
+            interpolated += cornerValue * weight;
+          }
+          values[sampleIndex(i, j, k)] = near ? field(origin[0] + i * cellSize, origin[1] + j * cellSize, origin[2] + k * cellSize) : interpolated;
+        }
+      }
+      yield;
+    }
     var cellVertex = new Int32Array(cellsX * cellsY * cellsZ).fill(-1);
     function cellIndex(i, j, k) { return i + cellsX * (j + cellsY * k); }
     var positions = [];
     var cornerValues = new Float32Array(8);
     var edgePairs = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
-    for (var cellZ = 0; cellZ < cellsZ; cellZ++) { for (var cellY = 0; cellY < cellsY; cellY++) { for (var cellX = 0; cellX < cellsX; cellX++) {
-      var mask = 0;
-      for (var corner = 0; corner < 8; corner++) {
-        var value = values[sampleIndex(cellX + (corner & 1), cellY + ((corner >> 1) & 1), cellZ + ((corner >> 2) & 1))];
-        cornerValues[corner] = value;
-        if (value < 0) { mask |= 1 << corner; }
-      }
-      if (mask === 0 || mask === 255) { continue; }
-      var sumX = 0, sumY = 0, sumZ = 0, crossings = 0;
-      for (var edge = 0; edge < 12; edge++) {
-        var cornerA = edgePairs[edge][0], cornerB = edgePairs[edge][1];
-        if (((mask >> cornerA) & 1) === ((mask >> cornerB) & 1)) { continue; }
-        var valueA = cornerValues[cornerA], valueB = cornerValues[cornerB];
-        var crossing = valueA / (valueA - valueB);
-        sumX += (cornerA & 1) + ((cornerB & 1) - (cornerA & 1)) * crossing;
-        sumY += ((cornerA >> 1) & 1) + (((cornerB >> 1) & 1) - ((cornerA >> 1) & 1)) * crossing;
-        sumZ += ((cornerA >> 2) & 1) + (((cornerB >> 2) & 1) - ((cornerA >> 2) & 1)) * crossing;
-        crossings += 1;
-      }
-      cellVertex[cellIndex(cellX, cellY, cellZ)] = positions.length / 3;
-      positions.push(origin[0] + (cellX + sumX / crossings) * cellSize, origin[1] + (cellY + sumY / crossings) * cellSize, origin[2] + (cellZ + sumZ / crossings) * cellSize);
-    } } }
+    for (var cellZ = 0; cellZ < cellsZ; cellZ++) {
+      for (var cellY = 0; cellY < cellsY; cellY++) { for (var cellX = 0; cellX < cellsX; cellX++) {
+        var mask = 0;
+        for (var cornerIndex = 0; cornerIndex < 8; cornerIndex++) {
+          var value = values[sampleIndex(cellX + (cornerIndex & 1), cellY + ((cornerIndex >> 1) & 1), cellZ + ((cornerIndex >> 2) & 1))];
+          cornerValues[cornerIndex] = value;
+          if (value < 0) { mask |= 1 << cornerIndex; }
+        }
+        if (mask === 0 || mask === 255) { continue; }
+        var sumX = 0, sumY = 0, sumZ = 0, crossings = 0;
+        for (var edge = 0; edge < 12; edge++) {
+          var cornerA = edgePairs[edge][0], cornerB = edgePairs[edge][1];
+          if (((mask >> cornerA) & 1) === ((mask >> cornerB) & 1)) { continue; }
+          var valueA = cornerValues[cornerA], valueB = cornerValues[cornerB];
+          var crossing = valueA / (valueA - valueB);
+          sumX += (cornerA & 1) + ((cornerB & 1) - (cornerA & 1)) * crossing;
+          sumY += ((cornerA >> 1) & 1) + (((cornerB >> 1) & 1) - ((cornerA >> 1) & 1)) * crossing;
+          sumZ += ((cornerA >> 2) & 1) + (((cornerB >> 2) & 1) - ((cornerA >> 2) & 1)) * crossing;
+          crossings += 1;
+        }
+        cellVertex[cellIndex(cellX, cellY, cellZ)] = positions.length / 3;
+        positions.push(origin[0] + (cellX + sumX / crossings) * cellSize, origin[1] + (cellY + sumY / crossings) * cellSize, origin[2] + (cellZ + sumZ / crossings) * cellSize);
+      } }
+      if ((cellZ & 3) === 3) { yield; }
+    }
     var indices = [];
     function addQuad(cellA, cellB, cellC, cellD, startInside) {
       var a = cellVertex[cellA], b = cellVertex[cellB], c = cellVertex[cellC], d = cellVertex[cellD];
       if (a < 0 || b < 0 || c < 0 || d < 0) { return; }
       if (startInside) { indices.push(a, b, c, a, c, d); } else { indices.push(a, d, c, a, c, b); }
     }
-    for (var gridZ = 0; gridZ < samplesZ; gridZ++) { for (var gridY = 0; gridY < samplesY; gridY++) { for (var gridX = 0; gridX < samplesX; gridX++) {
-      var here = values[sampleIndex(gridX, gridY, gridZ)] < 0;
-      if (gridX < cellsX && gridY > 0 && gridY < cellsY && gridZ > 0 && gridZ < cellsZ && here !== (values[sampleIndex(gridX + 1, gridY, gridZ)] < 0)) {
-        addQuad(cellIndex(gridX, gridY - 1, gridZ - 1), cellIndex(gridX, gridY, gridZ - 1), cellIndex(gridX, gridY, gridZ), cellIndex(gridX, gridY - 1, gridZ), here);
-      }
-      if (gridY < cellsY && gridX > 0 && gridX < cellsX && gridZ > 0 && gridZ < cellsZ && here !== (values[sampleIndex(gridX, gridY + 1, gridZ)] < 0)) {
-        addQuad(cellIndex(gridX - 1, gridY, gridZ - 1), cellIndex(gridX - 1, gridY, gridZ), cellIndex(gridX, gridY, gridZ), cellIndex(gridX, gridY, gridZ - 1), here);
-      }
-      if (gridZ < cellsZ && gridX > 0 && gridX < cellsX && gridY > 0 && gridY < cellsY && here !== (values[sampleIndex(gridX, gridY, gridZ + 1)] < 0)) {
-        addQuad(cellIndex(gridX - 1, gridY - 1, gridZ), cellIndex(gridX, gridY - 1, gridZ), cellIndex(gridX, gridY, gridZ), cellIndex(gridX - 1, gridY, gridZ), here);
-      }
-    } } }
+    for (var gridZ = 0; gridZ < samplesZ; gridZ++) {
+      for (var gridY = 0; gridY < samplesY; gridY++) { for (var gridX = 0; gridX < samplesX; gridX++) {
+        var here = values[sampleIndex(gridX, gridY, gridZ)] < 0;
+        if (gridX < cellsX && gridY > 0 && gridY < cellsY && gridZ > 0 && gridZ < cellsZ && here !== (values[sampleIndex(gridX + 1, gridY, gridZ)] < 0)) {
+          addQuad(cellIndex(gridX, gridY - 1, gridZ - 1), cellIndex(gridX, gridY, gridZ - 1), cellIndex(gridX, gridY, gridZ), cellIndex(gridX, gridY - 1, gridZ), here);
+        }
+        if (gridY < cellsY && gridX > 0 && gridX < cellsX && gridZ > 0 && gridZ < cellsZ && here !== (values[sampleIndex(gridX, gridY + 1, gridZ)] < 0)) {
+          addQuad(cellIndex(gridX - 1, gridY, gridZ - 1), cellIndex(gridX - 1, gridY, gridZ), cellIndex(gridX, gridY, gridZ), cellIndex(gridX, gridY, gridZ - 1), here);
+        }
+        if (gridZ < cellsZ && gridX > 0 && gridX < cellsX && gridY > 0 && gridY < cellsY && here !== (values[sampleIndex(gridX, gridY, gridZ + 1)] < 0)) {
+          addQuad(cellIndex(gridX - 1, gridY - 1, gridZ), cellIndex(gridX, gridY - 1, gridZ), cellIndex(gridX, gridY, gridZ), cellIndex(gridX - 1, gridY, gridZ), here);
+        }
+      } }
+      if ((gridZ & 7) === 7) { yield; }
+    }
     return { positions: positions, indices: indices };
   }
 
-  // The geometry of a sculpt: { geometry, anchors: {name: [x,y,z]}, cellSize, triangles }. Used by sculptShape and by
-  // library parts (the chamber's hollow shell).
-  function sculptGeometry(rawPrimitives, options) {
+  // Cut a closed triangle mesh with the plane z = cutZ, keeping z <= cutZ, exactly: triangles are split on the plane (so the
+  // rim is a crisp line, not a staircase of cells), and a flat cap closes the cut. The cap is triangulated from the loops
+  // the cut leaves in the skin, so it meets the skin with no gap. Returns new arrays plus where the cap's vertices start.
+  function clipMeshAtPlaneZ(positionArray, normalArray, indexArray, cutZ) {
+    var positions = Array.prototype.slice.call(positionArray), normals = Array.prototype.slice.call(normalArray), indices = [];
+    var edgeVertex = new Map(), segments = [];
+    function crossingVertex(inside, outside) {
+      var key = inside < outside ? inside + "_" + outside : outside + "_" + inside;
+      var existing = edgeVertex.get(key);
+      if (existing !== undefined) { return existing; }
+      var zInside = positions[inside * 3 + 2], zOutside = positions[outside * 3 + 2];
+      var amount = (cutZ - zInside) / (zOutside - zInside);
+      var created = positions.length / 3;
+      positions.push(positions[inside * 3] + (positions[outside * 3] - positions[inside * 3]) * amount, positions[inside * 3 + 1] + (positions[outside * 3 + 1] - positions[inside * 3 + 1]) * amount, cutZ);
+      var normalX = normals[inside * 3] + (normals[outside * 3] - normals[inside * 3]) * amount, normalY = normals[inside * 3 + 1] + (normals[outside * 3 + 1] - normals[inside * 3 + 1]) * amount, normalZ = normals[inside * 3 + 2] + (normals[outside * 3 + 2] - normals[inside * 3 + 2]) * amount;
+      var normalLength = Math.sqrt(normalX * normalX + normalY * normalY + normalZ * normalZ) || 1;
+      normals.push(normalX / normalLength, normalY / normalLength, normalZ / normalLength);
+      edgeVertex.set(key, created);
+      return created;
+    }
+    for (var triangle = 0; triangle < indexArray.length; triangle += 3) {
+      var corners = [indexArray[triangle], indexArray[triangle + 1], indexArray[triangle + 2]];
+      var insideFlags = corners.map(function (vertex) { return positions[vertex * 3 + 2] <= cutZ; });
+      var insideCount = (insideFlags[0] ? 1 : 0) + (insideFlags[1] ? 1 : 0) + (insideFlags[2] ? 1 : 0);
+      if (insideCount === 3) { indices.push(corners[0], corners[1], corners[2]); continue; }
+      if (insideCount === 0) { continue; }
+      // Rotate so the lone vertex (the one on its own side of the plane) comes first, keeping the winding.
+      var lone = insideCount === 1 ? insideFlags.indexOf(true) : insideFlags.indexOf(false);
+      var first = corners[lone], second = corners[(lone + 1) % 3], third = corners[(lone + 2) % 3];
+      if (insideCount === 1) {
+        var crossingSecond = crossingVertex(first, second), crossingThird = crossingVertex(first, third);
+        indices.push(first, crossingSecond, crossingThird);
+        segments.push([crossingSecond, crossingThird]);
+      } else {
+        var crossingFirstSecond = crossingVertex(second, first), crossingFirstThird = crossingVertex(third, first);
+        indices.push(second, third, crossingFirstThird, second, crossingFirstThird, crossingFirstSecond);
+        segments.push([crossingFirstThird, crossingFirstSecond]);
+      }
+    }
+    // Chain the cut segments into closed loops.
+    var nextFrom = new Map();
+    segments.forEach(function (segment) { if (!nextFrom.has(segment[0])) { nextFrom.set(segment[0], []); } nextFrom.get(segment[0]).push(segment[1]); });
+    var loops = [];
+    nextFrom.forEach(function (_, startVertex) {
+      while (nextFrom.get(startVertex) && nextFrom.get(startVertex).length) {
+        var loop = [startVertex], current = nextFrom.get(startVertex).pop();
+        var guard = 0;
+        while (current !== startVertex && guard++ < 100000) {
+          loop.push(current);
+          var options = nextFrom.get(current);
+          if (!options || !options.length) { loop = null; break; }
+          current = options.pop();
+        }
+        if (loop && loop.length >= 3) { loops.push(loop); }
+      }
+    });
+    // Which loops are holes: those inside an odd number of other loops.
+    function pointInLoop(x, y, loop) {
+      var inside = false;
+      for (var index = 0, previous = loop.length - 1; index < loop.length; previous = index++) {
+        var ax = positions[loop[index] * 3], ay = positions[loop[index] * 3 + 1], bx = positions[loop[previous] * 3], by = positions[loop[previous] * 3 + 1];
+        if ((ay > y) !== (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax) { inside = !inside; }
+      }
+      return inside;
+    }
+    var depths = loops.map(function (loop, loopIndex) {
+      var count = 0;
+      loops.forEach(function (other, otherIndex) { if (otherIndex !== loopIndex && pointInLoop(positions[loop[0] * 3], positions[loop[0] * 3 + 1], other)) { count += 1; } });
+      return count;
+    });
+    var capVertexStart = positions.length / 3;
+    loops.forEach(function (loop, loopIndex) {
+      if (depths[loopIndex] % 2 === 1) { return; }
+      // Holes of this outer loop: loops one level deeper that sit inside it.
+      var holes = loops.filter(function (other, otherIndex) { return depths[otherIndex] === depths[loopIndex] + 1 && pointInLoop(positions[other[0] * 3], positions[other[0] * 3 + 1], loop); });
+      var contourPoints = loop.map(function (vertex) { return new THREE.Vector2(positions[vertex * 3], positions[vertex * 3 + 1]); });
+      var holePoints = holes.map(function (hole) { return hole.map(function (vertex) { return new THREE.Vector2(positions[vertex * 3], positions[vertex * 3 + 1]); }); });
+      var faces = THREE.ShapeUtils.triangulateShape(contourPoints, holePoints);
+      var every = contourPoints.concat.apply(contourPoints, holePoints);
+      var base = positions.length / 3;
+      every.forEach(function (point) { positions.push(point.x, point.y, cutZ); normals.push(0, 0, 1); });
+      faces.forEach(function (face) {
+        var a = every[face[0]], b = every[face[1]], c = every[face[2]];
+        var facingUp = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) > 0;
+        if (facingUp) { indices.push(base + face[0], base + face[1], base + face[2]); } else { indices.push(base + face[0], base + face[2], base + face[1]); }
+      });
+    });
+    // Drop the vertices the cut left unused (everything above the plane), keeping the cap's vertices last.
+    var remap = new Int32Array(positions.length / 3).fill(-1), keptPositions = [], keptNormals = [], keptCapStart = -1;
+    var compactedIndices = indices.map(function (vertex) {
+      if (remap[vertex] < 0) {
+        remap[vertex] = keptPositions.length / 3;
+        keptPositions.push(positions[vertex * 3], positions[vertex * 3 + 1], positions[vertex * 3 + 2]);
+        keptNormals.push(normals[vertex * 3], normals[vertex * 3 + 1], normals[vertex * 3 + 2]);
+      }
+      return remap[vertex];
+    });
+    // Cap vertices were appended after capVertexStart; give them their own tail so colour passes can find them.
+    var skinCount = 0;
+    for (var originalVertex = 0; originalVertex < capVertexStart; originalVertex += 1) { if (remap[originalVertex] >= 0) { skinCount += 1; } }
+    keptCapStart = skinCount;
+    return { positions: new Float32Array(keptPositions), normals: new Float32Array(keptNormals), indices: compactedIndices, capVertexStart: keptCapStart };
+  }
+
+  // Everything that depends only on the shapes and the options: the field (with wall and noise), the grid and the
+  // slice plane. `quality` "draft" is the cheap first build (the budget the library parts always used); "full" is the
+  // dense mesh the page swaps in a few milliseconds per frame.
+  function prepareSculpt(rawPrimitives, options, quality) {
     var settings = options || {};
+    var isFull = quality === "full";
     var defaultBlend = typeof settings.blend === "number" && isFinite(settings.blend) ? clampNumber(settings.blend, 0, 6) : 0.3;
     var primitives = (Array.isArray(rawPrimitives) ? rawPrimitives : []).slice(0, SCULPT_MAX_PRIMITIVES).map(function (raw) { return normalizeSculptPrimitive(raw, defaultBlend); }).filter(Boolean);
     var additive = primitives.filter(function (item) { return !item.subtract; });
@@ -989,32 +1159,40 @@
       var corners = item.shape === "capsule" ? [item.from, item.to] : [item.center];
       corners.forEach(function (point) { for (var axis = 0; axis < 3; axis++) { minimum[axis] = Math.min(minimum[axis], point[axis] - reach); maximum[axis] = Math.max(maximum[axis], point[axis] + reach); } });
       largestBlend = Math.max(largestBlend, item.blend);
-      thinnest = Math.min(thinnest, item.thinnest);
+      thinnest = Math.min(thinnest, item.wall ? Math.max(item.wall, item.thinnest * 0.15) : item.thinnest);
     });
-    var padding = largestBlend * 0.3 + 0.02;
+    var noise = settings.noise && typeof settings.noise === "object" ? { amp: clampNumber(Number(settings.noise.amp) || 0, 0, 0.3), freq: clampNumber(Number(settings.noise.freq) || 2.5, 0.3, 12), octaves: clampNumber(Math.round(Number(settings.noise.octaves) || 3), 1, 4) } : null;
+    if (noise && noise.amp <= 0) { noise = null; }
+    var noiseReach = noise ? noise.amp : 0;
+    var padding = largestBlend * 0.3 + 0.02 + noiseReach * 1.2;
     var longest = Math.max(maximum[0] - minimum[0], maximum[1] - minimum[1], maximum[2] - minimum[2]) + 2 * padding;
     var volumeEstimate = Math.max((maximum[0] - minimum[0] + 2 * padding) * (maximum[1] - minimum[1] + 2 * padding) * (maximum[2] - minimum[2] + 2 * padding), 1e-6);
     var detail = clampNumber(typeof settings.detail === "number" && isFinite(settings.detail) ? settings.detail : 1, 0.4, 2.5);
+    var sampleBudget = isFull ? SCULPT_FULL_SAMPLES : SCULPT_MAX_SAMPLES;
     // Fine enough for the thinnest primitive and for a smooth outline, never more samples than the budget allows.
-    var wantedCell = typeof settings.cellSize === "number" && isFinite(settings.cellSize) && settings.cellSize > 0 ? settings.cellSize : Math.min(thinnest / 2.5, longest / 30);
-    var cellSize = Math.max(wantedCell, Math.cbrt(volumeEstimate / (SCULPT_MAX_SAMPLES * detail * detail * detail)), 0.004) / detail;
+    var wantedCell = typeof settings.cellSize === "number" && isFinite(settings.cellSize) && settings.cellSize > 0 ? settings.cellSize : Math.min(thinnest / 2.5, longest / (isFull ? 72 : 30));
+    var cellSize = Math.max(wantedCell, Math.cbrt(volumeEstimate / (sampleBudget * detail * detail * detail)), 0.004) / detail;
     // slice: take the front part of the form away with a flat cut so what is inside shows (the organ equivalent of an open housing).
     var slice = typeof settings.slice === "number" && isFinite(settings.slice) ? clampNumber(settings.slice, 0, 0.9) : 0;
-    var cutPlaneZ = null;
-    if (slice > 0.03) {
-      cutPlaneZ = maximum[2] - slice * (maximum[2] - minimum[2]); var reachOfCutter = 20;
-      primitives.push(normalizeSculptPrimitive({ shape: "box", at: [(minimum[0] + maximum[0]) / 2, (minimum[1] + maximum[1]) / 2, cutPlaneZ + reachOfCutter / 2], size: [reachOfCutter, reachOfCutter, reachOfCutter], op: "subtract", blend: 0, round: 0 }, defaultBlend));
-    }
-    var field = createSculptField(primitives);
+    var cutPlaneZ = slice > 0.03 ? maximum[2] - slice * (maximum[2] - minimum[2]) : null;
+    var baseField = createSculptField(primitives);
+    var field = noise ? function (x, y, z) { return baseField(x, y, z) + noise.amp * fractalNoise3(x * noise.freq, y * noise.freq, z * noise.freq, noise.octaves); } : baseField;
+    return { primitives: primitives, field: field, minimum: minimum, maximum: maximum, padding: padding, cellSize: cellSize, cutPlaneZ: cutPlaneZ, noiseReach: noiseReach,
+      sampleBudget: sampleBudget, triangleBudget: isFull ? SCULPT_FULL_TRIANGLES : SCULPT_MAX_TRIANGLES };
+  }
+
+  // The geometry of a sculpt as a generator (see surfaceNetsSteps): { geometry, anchors, cellSize, triangles, cutPlaneZ, capVertexStart }.
+  function* sculptBuildSteps(prepared) {
+    var field = prepared.field, minimum = prepared.minimum, maximum = prepared.maximum, padding = prepared.padding, cellSize = prepared.cellSize;
     // Coarsen until the grid fits the sample budget and the mesh fits the triangle cap; always ends with a mesh.
     var mesh = null, attempts = 0;
-    while (!mesh || (mesh.indices.length / 3 > SCULPT_MAX_TRIANGLES && attempts < 40)) {
+    while (!mesh || (mesh.indices.length / 3 > prepared.triangleBudget && attempts < 40)) {
       attempts += 1;
       var origin = [minimum[0] - padding - cellSize, minimum[1] - padding - cellSize, minimum[2] - padding - cellSize];
       var cells = [0, 1, 2].map(function (axis) { return Math.ceil((maximum[axis] - minimum[axis] + 2 * padding + 2 * cellSize) / cellSize) + 1; });
-      if (cells[0] * cells[1] * cells[2] > SCULPT_MAX_SAMPLES * 1.6 && attempts < 40) { cellSize *= 1.15; mesh = null; continue; }
-      mesh = surfaceNets(field, origin, cellSize, cells[0], cells[1], cells[2]);
-      if (mesh.indices.length / 3 > SCULPT_MAX_TRIANGLES) { cellSize *= Math.sqrt(mesh.indices.length / 3 / SCULPT_MAX_TRIANGLES) * 1.05; }
+      if (cells[0] * cells[1] * cells[2] > prepared.sampleBudget * 1.6 && attempts < 40) { cellSize *= 1.15; mesh = null; continue; }
+      mesh = yield* surfaceNetsSteps(field, origin, cellSize, cells[0], cells[1], cells[2], prepared.noiseReach);
+      if (mesh.indices.length / 3 > prepared.triangleBudget) { cellSize *= Math.sqrt(mesh.indices.length / 3 / prepared.triangleBudget) * 1.05; }
     }
     var vertexCount = mesh.positions.length / 3;
     var positionArray = new Float32Array(mesh.positions);
@@ -1029,20 +1207,97 @@
       var pull = clampNumber(surfaceDistance, -cellSize * 0.5, cellSize * 0.5);
       positionArray[vertex * 3] = x - gradientX / gradientLength * pull; positionArray[vertex * 3 + 1] = y - gradientY / gradientLength * pull; positionArray[vertex * 3 + 2] = z - gradientZ / gradientLength * pull;
       normalArray[vertex * 3] = gradientX / gradientLength; normalArray[vertex * 3 + 1] = gradientY / gradientLength; normalArray[vertex * 3 + 2] = gradientZ / gradientLength;
+      if ((vertex & 2047) === 2047) { yield; }
+    }
+    var finalPositions = positionArray, finalNormals = normalArray, finalIndices = mesh.indices, capVertexStart = vertexCount;
+    if (prepared.cutPlaneZ !== null) {
+      var clipped = clipMeshAtPlaneZ(positionArray, normalArray, mesh.indices, prepared.cutPlaneZ);
+      finalPositions = clipped.positions; finalNormals = clipped.normals; finalIndices = clipped.indices; capVertexStart = clipped.capVertexStart;
+      yield;
     }
     var geometry = new THREE.BufferGeometry();
-    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positionArray, 3));
-    geometry.setAttribute("normal", new THREE.Float32BufferAttribute(normalArray, 3));
-    geometry.setAttribute("uv", new THREE.Float32BufferAttribute(new Float32Array(vertexCount * 2), 2));
-    geometry.setIndex(mesh.indices);
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(finalPositions, 3));
+    geometry.setAttribute("normal", new THREE.Float32BufferAttribute(finalNormals, 3));
+    geometry.setAttribute("uv", new THREE.Float32BufferAttribute(new Float32Array(finalPositions.length / 3 * 2), 2));
+    geometry.setIndex(finalIndices);
     geometry.computeBoundingBox();
     var anchors = {};
-    primitives.forEach(function (item) { if (item.name) { anchors[item.name] = item.center.slice(); } });
+    prepared.primitives.forEach(function (item) { if (item.name) { anchors[item.name] = item.center.slice(); } });
     var bounds = geometry.boundingBox;
     var middleX = (bounds.min.x + bounds.max.x) / 2, middleZ = (bounds.min.z + bounds.max.z) / 2;
     if (!anchors.top) { anchors.top = [middleX, bounds.max.y, middleZ]; }
     if (!anchors.bottom) { anchors.bottom = [middleX, bounds.min.y, middleZ]; }
-    return { geometry: geometry, anchors: anchors, cellSize: cellSize, triangles: mesh.indices.length / 3, cutPlaneZ: cutPlaneZ };
+    return { geometry: geometry, anchors: anchors, cellSize: cellSize, triangles: finalIndices.length / 3, cutPlaneZ: prepared.cutPlaneZ, capVertexStart: capVertexStart };
+  }
+
+  // The geometry of a sculpt, built to the end at once: { geometry, anchors: {name: [x,y,z]}, cellSize, triangles, ... }. Used by
+  // sculptShape (the draft) and by library parts (the chamber's hollow shell). options.quality "full" asks for the dense build.
+  function sculptGeometry(rawPrimitives, options) {
+    var steps = sculptBuildSteps(prepareSculpt(rawPrimitives, options, options && options.quality));
+    var step = steps.next();
+    while (!step.done) { step = steps.next(); }
+    return step.value;
+  }
+
+  // For the tests: the same build, timing the stretch between pauses (what one frame would pay).
+  function sculptBuildSlices(rawPrimitives, options, sliceMilliseconds) {
+    var steps = sculptBuildSteps(prepareSculpt(rawPrimitives, options, options && options.quality));
+    var sliceStartedAt = performance.now(), step = steps.next();
+    while (!step.done) { sliceMilliseconds.push(performance.now() - sliceStartedAt); sliceStartedAt = performance.now(); step = steps.next(); }
+    sliceMilliseconds.push(performance.now() - sliceStartedAt);
+    return step.value;
+  }
+
+  // Dense rebuilds waiting to replace a sculpt's first (draft) mesh. The page runs a few milliseconds of them per frame.
+  var sculptRefinements = [];
+  function pendingSculptRefinements() { return sculptRefinements.length; }
+  function isInScene(node) { var top = node; while (top.parent) { top = top.parent; } return !!top.isScene; }
+  function runSculptRefinements(budgetMilliseconds) {
+    var deadline = performance.now() + budgetMilliseconds;
+    while (sculptRefinements.length && performance.now() < deadline) {
+      var job = sculptRefinements[0];
+      // A part that was removed (or never added to a scene) needs no dense mesh.
+      if (!isInScene(job.mesh)) { sculptRefinements.shift(); continue; }
+      if (!job.steps) { job.steps = sculptBuildSteps(prepareSculpt(job.rawPrimitives, job.options, "full")); job.spentMilliseconds = 0; }
+      var sliceStartedAt = performance.now(), step;
+      do { step = job.steps.next(); } while (!step.done && performance.now() < deadline);
+      job.spentMilliseconds += performance.now() - sliceStartedAt;
+      if (step.done) {
+        sculptRefinements.shift();
+        var built = step.value;
+        job.mesh.geometry.dispose();
+        job.mesh.geometry = built.geometry;
+        finishSculptMesh(job.mesh, built, job.role);
+        sculptLog.push({ ms: Math.round(job.spentMilliseconds * 10) / 10, cellSize: built.cellSize, triangles: built.triangles, refined: true });
+      }
+    }
+  }
+  function finishSculptRefinements() { while (sculptRefinements.length) { runSculptRefinements(1e9); } }
+
+  // Vertex colours for an organic sculpt: a soft lightness and hue drift (lumpy flesh is never one flat colour), and,
+  // on the flat cap of a sliced organ, the darker cut-tissue colour. The material colour multiplies these.
+  function finishSculptMesh(mesh, built, role) {
+    var isOrganic = !ROLES[role] || role === "organic";
+    if (!isOrganic) { return; }
+    var skinColor = new THREE.Color(ROLES.organic.color), tissueColor = new THREE.Color(ROLES.tissue.color);
+    var positions = built.geometry.attributes.position, vertexColors = new Float32Array(positions.count * 3);
+    for (var vertexIndex = 0; vertexIndex < positions.count; vertexIndex += 1) {
+      var x = positions.getX(vertexIndex), y = positions.getY(vertexIndex), z = positions.getZ(vertexIndex);
+      var lightness = 1 + 0.06 * fractalNoise3(x * 0.9 + 3.1, y * 0.9 - 1.7, z * 0.9 + 8.3, 2);
+      var hueRadians = 4 * Math.PI / 180 * fractalNoise3(x * 0.7 - 6.4, y * 0.7 + 2.2, z * 0.7 - 0.9, 2);
+      var cosine = Math.cos(hueRadians), sine = Math.sin(hueRadians);
+      var onCap = built.cutPlaneZ !== null && vertexIndex >= built.capVertexStart;
+      var base = onCap ? tissueColor : skinColor;
+      var red = base.r * lightness, green = base.g * lightness, blue = base.b * lightness;
+      // Hue rotation about the grey axis (the standard colour matrix).
+      var rotatedRed = (0.213 + cosine * 0.787 - sine * 0.213) * red + (0.715 - cosine * 0.715 - sine * 0.715) * green + (0.072 - cosine * 0.072 + sine * 0.928) * blue;
+      var rotatedGreen = (0.213 - cosine * 0.213 + sine * 0.143) * red + (0.715 + cosine * 0.285 + sine * 0.140) * green + (0.072 - cosine * 0.072 - sine * 0.283) * blue;
+      var rotatedBlue = (0.213 - cosine * 0.213 - sine * 0.787) * red + (0.715 - cosine * 0.715 + sine * 0.715) * green + (0.072 + cosine * 0.928 + sine * 0.072) * blue;
+      vertexColors[vertexIndex * 3] = rotatedRed / skinColor.r; vertexColors[vertexIndex * 3 + 1] = rotatedGreen / skinColor.g; vertexColors[vertexIndex * 3 + 2] = rotatedBlue / skinColor.b;
+    }
+    built.geometry.setAttribute("color", new THREE.BufferAttribute(vertexColors, 3));
+    mesh.material.vertexColors = true;
+    mesh.material.needsUpdate = true;
   }
 
   function sculptShape(rawPrimitives, options, role) {
@@ -1050,21 +1305,7 @@
     var built = sculptGeometry(rawPrimitives, options);
     var mesh = new THREE.Mesh(built.geometry, makeMaterial(ROLES[role] ? role : "organic"));
     mesh.userData.isSculptSurface = true;
-    // A sliced organ's flat cut face shows darker tissue: the skin stays white and the face is tinted by vertex colour (the
-    // tissue colour as a share of the skin colour), so the one mesh needs no second material.
-    if (built.cutPlaneZ !== null && (!ROLES[role] || role === "organic")) {
-      var skinColor = new THREE.Color(ROLES.organic.color), tissueColor = new THREE.Color(ROLES.tissue.color);
-      var positions = built.geometry.attributes.position, vertexColors = new Float32Array(positions.count * 3);
-      for (var vertexIndex = 0; vertexIndex < positions.count; vertexIndex += 1) {
-        var distanceToCut = Math.abs(positions.getZ(vertexIndex) - built.cutPlaneZ);
-        var onCutFace = 1 - clampNumber((distanceToCut - built.cellSize * 0.4) / (built.cellSize * 0.9), 0, 1);
-        vertexColors[vertexIndex * 3] = 1 + (tissueColor.r / skinColor.r - 1) * onCutFace;
-        vertexColors[vertexIndex * 3 + 1] = 1 + (tissueColor.g / skinColor.g - 1) * onCutFace;
-        vertexColors[vertexIndex * 3 + 2] = 1 + (tissueColor.b / skinColor.b - 1) * onCutFace;
-      }
-      built.geometry.setAttribute("color", new THREE.BufferAttribute(vertexColors, 3));
-      mesh.material.vertexColors = true;
-    }
+    finishSculptMesh(mesh, built, role);
     // Flesh cut open shows darker tissue; every other sculpt (a bone, a shell, fruit) keeps the neutral cut colour.
     if (!ROLES[role] || role === "organic") { mesh.userData.capRole = "tissue"; }
     var root = wrapMesh(mesh, "sculpt", role, true);
@@ -1075,6 +1316,8 @@
       root.add(node); root.userData.anchors[name] = node;
     });
     sculptLog.push({ ms: Math.round((performance.now() - startedAt) * 10) / 10, cellSize: built.cellSize, triangles: built.triangles });
+    // The dense build replaces this draft a few milliseconds per frame (immediately in the headless checks).
+    if (!(options && options.refine === false) && !(options && options.quality === "full")) { sculptRefinements.push({ mesh: mesh, rawPrimitives: rawPrimitives, options: options, role: role }); }
     return root;
   }
 
@@ -3595,7 +3838,7 @@
 
   global.LessonParts = {
     kinds: kinds, roles: ROLE_NAMES, build: build, clampParams: clampParams, describe: describe, isPaletteMaterial: isPaletteMaterial,
-    primitive: primitive, sculpt: sculptShape, sculptGeometry: sculptGeometry, sculptLog: sculptLog, lathe: latheShape, extrude: extrudeShape, tube: tubeShape, sweep: sweepShape, surface: surfaceShape, subtract: subtract,
+    primitive: primitive, sculpt: sculptShape, sculptGeometry: sculptGeometry, sculptBuildSlices: sculptBuildSlices, pendingSculptRefinements: pendingSculptRefinements, runSculptRefinements: runSculptRefinements, finishSculptRefinements: finishSculptRefinements, sculptLog: sculptLog, lathe: latheShape, extrude: extrudeShape, tube: tubeShape, sweep: sweepShape, surface: surfaceShape, subtract: subtract,
     cutaway: cutaway, applyGhost: applyGhost, clearGhost: clearGhost, applyMotion: applyMotion, createFlow: createFlow, flowMedia: FLOW_MEDIA, createWorld: createWorld,
     ownMeshes: ownMeshes, owningPart: outermostPartOf, addEdges: addEdges, makeMaterial: makeMaterial, EDGE_COLOR: EDGE_COLOR,
     fitCamera: fitCamera, fitOrthographic: fitOrthographic, HERO_VIEW_DIRECTION: HERO_VIEW_DIRECTION, ORTHOGRAPHIC_FRUSTUM_HEIGHT: ORTHOGRAPHIC_FRUSTUM_HEIGHT, projectedBounds: projectedBounds, floatingParts: floatingParts, attach: attach, partBounds: partBounds, triangleCount: triangleCount,
@@ -4027,6 +4270,14 @@
         warmGroup.add(warmMesh);
       });
     });
+    // Organic sculpts carry vertex colours (soft variation, the cut face tint): that is its own program for the tissue presets.
+    var colouredGeometry = new THREE.BoxGeometry(0.01, 0.01, 0.01);
+    colouredGeometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(24 * 3).fill(1), 3));
+    ["organic", "tissue", "muscle"].forEach(function (roleName) {
+      var material = Parts.makeMaterial(roleName);
+      material.vertexColors = true;
+      warmGroup.add(new THREE.Mesh(colouredGeometry, material));
+    });
     // The flame, plume and airflow shaders are the heaviest on the page: compile them now. Their materials are kept alive
     // (disposing the last user of a program would drop it again).
     var keptShaderParts = ["flame", "jetPlume", "airflow"].map(function (kindName) { return Parts.build(kindName, {}, null); });
@@ -4358,6 +4609,8 @@
     resizeIfNeeded();
     var cutsPendingBefore = world.pendingCuts();
     world.update(nowMilliseconds);
+    // A few milliseconds a frame go to swapping in the dense organ meshes (the draft shows meanwhile).
+    Parts.runSculptRefinements(5);
     var updateFinishedAt = performance.now();
     built.updateFlows(nowMilliseconds);
     tweens = tweens.filter(function (tween) {
