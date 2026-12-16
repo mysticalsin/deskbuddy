@@ -97,7 +97,7 @@
     if (current) {
       wrapRenderer(current);
       var p = current.camera.position, t = current.controls.target;
-      var key = [p.x, p.y, p.z, t.x, t.y, t.z].map(function (value) { return value.toFixed(4); }).join(",");
+      var key = [p.x, p.y, p.z, t.x, t.y, t.z, current.camera.zoom].map(function (value) { return value.toFixed(4); }).join(",");
       stableFrames = key === lastCameraKey ? stableFrames + 1 : 0;
       lastCameraKey = key;
     }
