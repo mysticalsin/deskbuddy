@@ -36,7 +36,7 @@ final class LessonStagePanel: NSPanel {
         lessonPanel.isFloatingPanel = true
         lessonPanel.isOpaque = false
         lessonPanel.backgroundColor = .clear
-        // No box, so no window shadow either: the page draws its own soft drop shadow under the object.
+        // No box and no shadow of any kind: the object separates from the desktop by the scene's cool rim light.
         lessonPanel.hasShadow = false
         lessonPanel.hidesOnDeactivate = false
         lessonPanel.isReleasedWhenClosed = false

@@ -196,8 +196,9 @@ describe("hologram script behaviour that the app relies on", () => {
     expect(hologramScriptText).toContain("enableRotate = true");
   });
 
-  test("adds a drop shadow and an SVG text outline", () => {
-    expect(hologramScriptText).toContain("drop-shadow");
+  test("puts no shadow or filter on the stage (Tony's call) and still outlines SVG text", () => {
+    expect(hologramScriptText).not.toMatch(/\.sd-stage \{[^}]*(drop-shadow|filter)/);
+    expect(hologramScriptText).not.toMatch(/\.sd-stage[^"]*"[^]*?drop-shadow\(0 10px/);
     expect(hologramScriptText).toContain("paint-order: stroke fill");
   });
 });

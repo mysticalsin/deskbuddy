@@ -6,7 +6,7 @@
 //  floats over the user's real screen (the page itself is transparent; see
 //  `lesson-hologram.js`). This view adds exactly two things on top of it:
 //    - the step's photo, when the lesson has one: borderless, no caption, a
-//      soft shadow, in the lower-right corner;
+//      no shadow, in the lower-right corner;
 //    - a pill-shaped grab bar centred on the top edge and a close "x" in the
 //      top-right corner, both fading in only while the pointer is over the lesson.
 //      The bar moves the whole panel (so does a plain drag on the empty space
@@ -78,8 +78,7 @@ private struct LessonWebViewHost: NSViewRepresentable {
 
 // MARK: - Photo
 
-/// A real photo beside the object: no frame, no caption, only a soft shadow so
-/// it separates from a busy screen.
+/// A real photo beside the object: no frame, no caption and no shadow (Tony's call).
 private struct LessonFloatingPhotoView: View {
     let image: NSImage
     let maximumWidth: CGFloat
@@ -90,7 +89,6 @@ private struct LessonFloatingPhotoView: View {
             .scaledToFit()
             .frame(maxWidth: maximumWidth, maxHeight: maximumWidth * 0.8)
             .clipShape(RoundedRectangle(cornerRadius: DS.CornerRadius.medium, style: .continuous))
-            .shadow(color: .black.opacity(0.45), radius: 16, x: 0, y: 8)
             .accessibilityHidden(true)
     }
 }

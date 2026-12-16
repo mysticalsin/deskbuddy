@@ -65,11 +65,7 @@
     "  background-color: transparent !important;",
     "  background-image: none !important;",
     "}",
-    // One filter on the stage (canvas and SVG together): a faint light rim
-    // glow, then a soft shadow so the object separates from a busy screen.
-    ".sd-stage {",
-    "  filter: drop-shadow(0 0 1.5px rgba(255, 255, 255, 0.7)) drop-shadow(0 10px 24px rgba(0, 0, 0, 0.42));",
-    "}",
+    // No filter and no shadow on the stage (Tony's call): the object separates from a busy screen by the scene's cool rim light.
     // Part labels (callouts): a light pill with a dark outline and a leader
     // line, readable on any desktop. The director positions them every frame
     // from the part's projected position, so they follow the part when the
