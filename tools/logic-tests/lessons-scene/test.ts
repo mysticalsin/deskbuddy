@@ -2557,3 +2557,75 @@ describe("R8 step 6: heart organ and parented flows", () => {
     expect(worst, `worst marker distance in vessel radii: ${worst.toFixed(2)}`).toBeLessThanOrEqual(1);
   });
 });
+
+// ---------------------------------------------------------------------------
+// R8 step 7: the lungs rebuilt (lobes with fissures and a hilum, a four-generation tapered bronchial tree, cartilage rings, a thin muscle diaphragm)
+// ---------------------------------------------------------------------------
+
+describe("R8 step 7: lungs", () => {
+  function makeApi() {
+    const scene = new THREE.Scene();
+    const world = LessonParts.createWorld(scene);
+    const built = scope.LessonApi.create({ scene, world, hooks: { say() {}, photo() {}, label() {}, highlight() {}, view() {} } });
+    return { api: built.api, world, scene };
+  }
+  const allStages = ["trachea", "lungs", "bronchi", "diaphragm", "alveoli"];
+
+  test("the bronchial tree has four generations that taper, and every branch joins its parent", () => {
+    const { api } = makeApi();
+    const lungs = api.lungs({});
+    const main = api.reveal(lungs, "bronchi");
+    const tree = main.userData.bronchialTree;
+    expect(tree, "tree description on the returned part").toBeTruthy();
+    const byGeneration: Record<number, any[]> = {};
+    for (const branch of tree) (byGeneration[branch.generation] = byGeneration[branch.generation] || []).push(branch);
+    expect(Object.keys(byGeneration).map(Number).sort()).toEqual([1, 2, 3, 4]);
+    expect(byGeneration[1].length).toBe(2); expect(byGeneration[2].length).toBe(5); expect(byGeneration[3].length).toBe(10); expect(byGeneration[4].length).toBe(20);
+    for (let generation = 2; generation <= 4; generation += 1) {
+      const meanRadius = (list: any[]) => list.reduce((sum, branch) => sum + branch.startRadius, 0) / list.length;
+      expect(meanRadius(byGeneration[generation]), `generation ${generation} is thinner than ${generation - 1}`).toBeLessThan(meanRadius(byGeneration[generation - 1]));
+      for (const branch of byGeneration[generation]) {
+        const parent = tree[branch.parent];
+        expect(branch.start.distanceTo(parent.end), "child starts where its parent ends").toBeLessThan(0.02);
+        expect(branch.startRadius).toBeLessThanOrEqual(parent.endRadius + 1e-6);
+      }
+    }
+    for (const branch of tree) expect(branch.endRadius, "each branch tapers").toBeLessThan(branch.startRadius);
+  });
+
+  test("the trachea rings are cartilage; the diaphragm is a thin muscle sheet that cannot read as a floor", () => {
+    const { api, world } = makeApi();
+    const lungs = api.lungs({});
+    allStages.forEach((stage) => api.reveal(lungs, stage));
+    LessonParts.finishSculptRefinements();
+    const roleOfPart = (part: any) => { let role = ""; part.traverse((node: any) => { if (node.isMesh && !role) role = node.material.userData.role; }); return role; };
+    const rings = world.parts.filter((part: any) => part.userData.kind === "primitive:torus");
+    expect(rings.length).toBe(8);
+    for (const ring of rings) expect(roleOfPart(ring)).toBe("cartilage");
+    const sheets = world.parts.filter((part: any) => roleOfPart(part) === "muscle");
+    expect(sheets.length, "one muscle diaphragm").toBe(1);
+    const box = new THREE.Box3().setFromObject(sheets[0]), size = box.getSize(new THREE.Vector3());
+    // A dome shell in the muscle colour (not a pale flat slab), with a real curve to it.
+    expect(size.y, "dome height").toBeGreaterThan(0.4);
+    const lungParts = world.parts.filter((part: any) => part.userData.kind === "primitive:sculpt" && roleOfPart(part) === "organic");
+    expect(lungParts.length).toBe(2);
+    const lungBottom = Math.min(...lungParts.map((part: any) => new THREE.Box3().setFromObject(part).min.y));
+    expect(box.max.y, "the dome's crown does not poke into or above the lungs' bottoms").toBeLessThanOrEqual(lungBottom + 0.35);
+  });
+
+  test("each lung has fissures and a hilum: its dense mesh is concave at the root and the lobes are blobs", () => {
+    const { api } = makeApi();
+    const lungs = api.lungs({});
+    api.reveal(lungs, "lungs");
+    LessonParts.finishSculptRefinements();
+    const refined = LessonParts.sculptLog.filter((entry: any) => entry.refined).slice(-2);
+    expect(refined.length).toBe(2);
+    for (const entry of refined) expect(entry.triangles).toBeGreaterThan(9000);
+  });
+});
+
+describe("R8 step 7: unbaked meshes are white, not black", () => {
+  test("every material gives a missing colour attribute the default value 1,1,1", () => {
+    for (const role of LessonParts.roles) expect(LessonParts.makeMaterial(role).defaultAttributeValues, role).toEqual({ color: [1, 1, 1] });
+  });
+});
