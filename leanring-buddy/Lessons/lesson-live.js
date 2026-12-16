@@ -3535,6 +3535,8 @@
 
   // ---- Visualize kit kinds: open casing, combustor with flames, flame, jet plume, airflow -------------------
 
+  // A casing is turned from 88 segments (the reference engine uses 84 to 88), so its rim and wall read as smooth round metal.
+  var CASING_RADIAL_SEGMENTS = 88;
   define("cutawayShell", {
     axis: "x", container: true, enclosure: true, anchors: ["start", "end", "wall", "interior"],
     params: { length: number(2.4, 0.3, 8), radius: number(1, 0.2, 3), endRadius: number(0, 0, 3), wall: number(0.12, 0.02, 0.5), openDeg: number(130, 0, 300) },
@@ -3542,8 +3544,8 @@
       var L = p.length, R = p.radius, endRadius = p.endRadius > 0.05 ? p.endRadius : R;
       var wall = Math.min(p.wall, Math.min(R, endRadius) * 0.6);
       c.opened = true;
-      c.body.add(new THREE.Mesh(openShell([[R, -L / 2], [endRadius, L / 2], [endRadius - wall, L / 2], [R - wall, -L / 2]], { openDeg: p.openDeg, facing: c.facingAngle, segments: 72 }), c.main("shell")));
-      c.radialSegments = 72;
+      c.body.add(new THREE.Mesh(openShell([[R, -L / 2], [endRadius, L / 2], [endRadius - wall, L / 2], [R - wall, -L / 2]], { openDeg: p.openDeg, facing: c.facingAngle, segments: CASING_RADIAL_SEGMENTS }), c.main("shell")));
+      c.radialSegments = CASING_RADIAL_SEGMENTS;
       var farWall = (R + endRadius) / 2 - wall / 2;
       c.anchor("start", 0, -L / 2, 0); c.anchor("end", 0, L / 2, 0); c.anchor("wall", -Math.sin(c.facingAngle) * farWall, 0, -Math.cos(c.facingAngle) * farWall); c.anchor("interior", 0, 0, 0);
     }
@@ -4294,7 +4296,7 @@
       fan: function (at) { return api.bladeRing({ axis: "x", blades: 18, radius: 1.56, hub: 0.28, nose: true, twist: 0.8, tone: "shell", at: at([-2.14, 0, 0]) }); },
       bypass: function (at) { return api.airflow({ axis: "x", length: 7, radius: 1.56, hollow: 0.62, endRadius: 0.8, color: "cold", at: at([0, 0, 0]) }); },
       compressor: function (at) {
-        var rows = [[-1.05, 24, 0.74, 0.35], [-0.7, 26, 0.71, 0.4], [-0.35, 30, 0.67, 0.5], [0, 34, 0.63, 0.59]], made = [];
+        var rows = [[-1.05, 24, 0.74, 0.35], [-0.7, 28, 0.71, 0.4], [-0.35, 32, 0.67, 0.5], [0, 34, 0.63, 0.59]], made = [];
         rows.forEach(function (row) { made.push(api.bladeRing({ axis: "x", blades: row[1], radius: row[2], hub: row[3], twist: 0.5, tone: "body", at: at([row[0], 0, 0]) })); });
         return made[1];
       },
@@ -4310,9 +4312,14 @@
         segments([[-1.05, 0.94, 0.9, "body"], [0.1, 0.9, 0.78, "body"], [1.25, 0.78, 0.64, "metal"], [2.4, 0.64, 0.5, "dark"]].map(function (segment) {
           return api.cutawayShell({ axis: "x", length: 1.15, radius: segment[1], endRadius: segment[2], wall: 0.12, openDeg: 148, role: segment[3], at: at([segment[0], 0, 0]) });
         }));
-        // Struts tie the core to the nacelle behind the opening.
-        [[0.9, 1.27, 0, 0.1, 0.66, 0.14], [0.9, -1.27, 0, 0.1, 0.66, 0.14], [0.9, 0, -1.27, 0.1, 0.14, 0.66]].forEach(function (strut) {
-          api.box(strut[3], strut[4], strut[5], { role: "body", at: at([strut[0], strut[1], strut[2]]) }).userData.strut = true;
+        // Struts tie the core to the nacelle: a set of five behind the combustor and a set of four behind the turbine, all on the
+        // closed side of the casings (the opening faces the camera, so a strut there would hang in the air).
+        [[0.9, 0.72, 1.5, [95, 135, 180, 225, 265]], [1.3, 0.68, 1.4, [105, 160, 200, 255]]].forEach(function (strutSet) {
+          var stationX = strutSet[0], innerRadius = strutSet[1], outerRadius = strutSet[2], centreRadius = (innerRadius + outerRadius) / 2;
+          strutSet[3].forEach(function (degreesFromCamera) {
+            var radians = degreesFromCamera * Math.PI / 180;
+            api.box(0.08, outerRadius - innerRadius, 0.12, { role: "body", rot: [Math.PI / 2 - radians, 0, 0], at: at([stationX, centreRadius * Math.sin(radians), centreRadius * Math.cos(radians)]) }).userData.strut = true;
+          });
         });
         return spool;
       },
