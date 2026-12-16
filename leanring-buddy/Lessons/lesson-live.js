@@ -3668,6 +3668,10 @@
       outer.renderOrder = 5;
       var inner = new THREE.Mesh(shell(0.86, startRadius * 0.54, endRadius * 0.26), shaderMaterial("hot", PLUME_VERTEX, PLUME_FRAGMENT, uniformsFor(0.92 * 0.88, 1, startRadius * 0.06)));
       inner.renderOrder = 6; inner.position.y = -L / 2 + L * 0.43;
+      // A wide, faint mixing layer around the jet: hot gas shearing into the cold air, so the plume has a soft volumetric edge
+      // that widens and fades with distance instead of ending at the outer shell.
+      var mixing = new THREE.Mesh(shell(1.12, startRadius * 1.35, endRadius * 2.1), shaderMaterial("hot", PLUME_VERTEX, PLUME_FRAGMENT, uniformsFor(0.92 * 0.22, 0, startRadius * 0.3)));
+      mixing.renderOrder = 4; c.body.add(mixing);
       c.body.add(outer); c.body.add(inner);
       // 44 stretched sparks stream down the plume in the reference's three fire colours.
       var sparkCount = 44, sparkColors = [0xfff1c2, 0xff5e14, 0xdc2626];
@@ -3692,7 +3696,7 @@
         });
         sparks.instanceMatrix.needsUpdate = true;
       }
-      c.updaters.push(shaderTime([outer.material, inner.material], 2.5)); c.updaters[0](0);
+      c.updaters.push(shaderTime([outer.material, inner.material, mixing.material], 2.5)); c.updaters[0](0);
       c.updaters.push(moveSparks); moveSparks(0);
       c.anchor("nozzle", 0, -L / 2, 0); c.anchor("core", 0, -L * 0.2, 0); c.anchor("tip", 0, L / 2, 0);
     }
@@ -4509,7 +4513,7 @@
       cyl: function (radius, height, options) { return addPart(Parts.primitive("cylinder", [radius, height], roleOf(options)), options); },
       cone: function (radius, height, options) { return addPart(Parts.primitive("cone", [radius, height], roleOf(options)), options); },
       torus: function (radius, tube, options) { return addPart(Parts.primitive("torus", [radius, tube], roleOf(options)), options); },
-      lathe: function (profile, options) { return addPart(Parts.lathe(profile, roleOf(options)), options); },
+      lathe: function (profile, options) { return addPart(Parts.lathe(profile, roleOf(options), options && options.segments), options); },
       extrude: function (outline, depth, options) { return addPart(Parts.extrude(outline, depth, options, roleOf(options)), options); },
       sculpt: function (shapes, options) { return addPart(Parts.sculpt(shapes, options && typeof options === "object" ? options : {}, roleOf(options)), options); },
       tube: function (path, radius, options) { return addPart(Parts.tube(path, radius, roleOf(options)), options); },
@@ -4661,8 +4665,10 @@
       },
       combustor: function (at) { return api.combustor({ axis: "x", radius: 0.64, length: 0.72, cans: 10, at: at([0.78, 0, 0]) }); },
       turbine: function (at) {
-        var first = api.bladeRing({ axis: "x", blades: 26, radius: 0.6, hub: 0.45, twist: -0.5, tone: "metal", at: at([1.46, 0, 0]) });
-        api.bladeRing({ axis: "x", blades: 22, radius: 0.63, hub: 0.4, twist: -0.5, tone: "metal", at: at([1.84, 0, 0]) });
+        var first = api.bladeRing({ axis: "x", blades: 26, radius: 0.6, hub: 0.45, twist: -0.5, tone: "dark", at: at([1.46, 0, 0]) });
+        api.bladeRing({ axis: "x", blades: 22, radius: 0.63, hub: 0.4, twist: -0.5, tone: "dark", at: at([1.84, 0, 0]) });
+        // The hot section runs dull and dark, with heat glowing at the rim of the first stage right behind the burners.
+        api.torus(0.6, 0.012, { role: "hot", rot: [0, Math.PI / 2, 0], at: at([1.36, 0, 0]) });
         return first;
       },
       core: function (at) {
@@ -4683,7 +4689,9 @@
         return spool;
       },
       exhaust: function (at) {
-        api.cone(0.28, 1.1, { role: "dark", rot: [0, 0, -Math.PI / 2], at: at([2.42, 0, 0]) });
+        // The tail cone: a long ogive (rounded shoulder, slim tip) rather than a plain cone, with a rolled metal lip on the nozzle.
+        api.lathe([[0.3, -0.55], [0.295, -0.4], [0.27, -0.15], [0.21, 0.15], [0.12, 0.4], [0.05, 0.54], [0.0, 0.6]], { role: "dark", segments: 28, rot: [0, 0, -Math.PI / 2], at: at([2.45, 0, 0]) });
+        api.torus(0.5, 0.03, { role: "metal", rot: [0, Math.PI / 2, 0], at: at([2.97, 0, 0]) });
         return api.jetPlume({ axis: "x", length: 2.8, radius: 0.5, at: at([3.5, 0, 0]) });
       }
     });
